@@ -88,7 +88,6 @@ interface Props {
 }
 
 const props = defineProps<Props>()
-const { dyePanelStyle } = useCanvasPanels(props.commandStore)
 const {
   width: groupPanelWidth,
   minWidth: groupPanelMinWidth,
@@ -102,6 +101,7 @@ const {
   resetWidth,
   resizeWithKeyboard,
 } = useGroupPanelResize()
+const { dyePanelStyle } = useCanvasPanels(props.commandStore, groupPanelWidth)
 
 const emit = defineEmits<{
   'update:contextMenu': [value: ContextMenuState]

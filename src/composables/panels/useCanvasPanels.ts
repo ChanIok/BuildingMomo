@@ -1,4 +1,4 @@
-import { computed, watch } from 'vue'
+import { computed, watch, type Ref } from 'vue'
 import { useUIStore } from '@/stores/uiStore'
 
 interface CanvasPanels {
@@ -6,10 +6,19 @@ interface CanvasPanels {
   showDyePanel: boolean
 }
 
+const PANEL_MARGIN = 16
+const PANEL_GAP = 12
+// 染色面板的 192px 空状态内容，加两侧内边距和边框。
+const MIN_DYE_PANEL_WIDTH = 226
+
 /** 协调面板重叠，不改变画布大小。 */
-export function useCanvasPanels(panels: CanvasPanels) {
+export function useCanvasPanels(panels: CanvasPanels, groupPanelWidth: Readonly<Ref<number>>) {
   const uiStore = useUIStore()
-  const canShowAlongside = computed(() => uiStore.editorContainerRect.width >= 640)
+  const dyePanelLeft = computed(() => PANEL_MARGIN + groupPanelWidth.value + PANEL_GAP)
+  const canShowAlongside = computed(
+    () =>
+      uiStore.editorContainerRect.width >= dyePanelLeft.value + MIN_DYE_PANEL_WIDTH + PANEL_MARGIN
+  )
 
   watch(
     () => uiStore.groupPanelOpen,
@@ -30,18 +39,29 @@ export function useCanvasPanels(panels: CanvasPanels) {
   )
 
   watch(
-    [() => panels.showDyePanel, canShowAlongside],
-    ([dye, alongside]) => {
-      if (dye && !alongside) uiStore.groupPanelOpen = false
+    () => panels.showDyePanel,
+    (open) => {
+      if (open && !canShowAlongside.value) uiStore.groupPanelOpen = false
     },
     { immediate: true, flush: 'sync' }
   )
 
-  // 为组面板预留 16 px 边距、280 px 宽度和 12 px 间隔，染色面板限于剩余空间，
-  // 超出内容由其自身的滚动区域承载。
+  // 拖宽组面板或缩小画布时，保留组面板，避免打断正在进行的拖拽。
+  watch(
+    canShowAlongside,
+    (alongside) => {
+      if (!alongside && uiStore.groupPanelOpen) panels.showDyePanel = false
+    },
+    { flush: 'sync' }
+  )
+
+  // 使用实际显示宽度（含拖拽预览），染色内容超出剩余空间时由自身滚动。
   const dyePanelStyle = computed(() =>
     uiStore.groupPanelOpen && canShowAlongside.value
-      ? { left: '308px', maxWidth: 'calc(100% - 324px)' }
+      ? {
+          left: `${dyePanelLeft.value}px`,
+          maxWidth: `calc(100% - ${dyePanelLeft.value + PANEL_MARGIN}px)`,
+        }
       : undefined
   )
 

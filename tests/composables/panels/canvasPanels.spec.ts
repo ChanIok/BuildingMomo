@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { effectScope, reactive, type EffectScope } from 'vue'
+import { effectScope, reactive, ref, type EffectScope } from 'vue'
 import { useUIStore } from '@/stores/uiStore'
 import { useCanvasPanels } from '@/composables/panels/useCanvasPanels'
 
@@ -21,7 +21,7 @@ function setup(width = 960) {
   const ui = useUIStore()
   ui.updateEditorContainerRect({ left: 8, top: 80, width, height: 800 })
   const panels = reactive({ showFurnitureLibrary: false, showDyePanel: false })
-  const layout = scope.run(() => useCanvasPanels(panels))!
+  const layout = scope.run(() => useCanvasPanels(panels, ref(280)))!
   return { ui, panels, ...layout }
 }
 
@@ -67,14 +67,15 @@ it('switches groups and dye instead of overlapping on narrow canvases', () => {
 })
 
 it('resolves an open pair on shrink without reopening tools on expansion', () => {
-  const { ui, panels, dyePanelStyle } = setup(640)
+  const { ui, panels, dyePanelStyle } = setup(550)
   ui.groupPanelOpen = true
   panels.showDyePanel = true
   expect(ui.groupPanelOpen).toBe(true)
-  ui.updateEditorContainerRect({ ...ui.editorContainerRect, width: 639 })
-  expect(ui.groupPanelOpen).toBe(false)
-  expect(panels.showDyePanel).toBe(true)
+  ui.updateEditorContainerRect({ ...ui.editorContainerRect, width: 549 })
+  expect(ui.groupPanelOpen).toBe(true)
+  expect(panels.showDyePanel).toBe(false)
   expect(dyePanelStyle.value).toBeUndefined()
   ui.updateEditorContainerRect({ ...ui.editorContainerRect, width: 960 })
-  expect(ui.groupPanelOpen).toBe(false)
+  expect(ui.groupPanelOpen).toBe(true)
+  expect(panels.showDyePanel).toBe(false)
 })
