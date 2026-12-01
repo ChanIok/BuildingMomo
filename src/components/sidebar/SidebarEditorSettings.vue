@@ -477,6 +477,22 @@ const fmt = (n: number, decimals: number = 0) => {
 
           <div class="flex items-center justify-between">
             <div class="mr-2 space-y-0.5">
+              <Label for="show-recent-furniture" class="text-xs">{{
+                t('settings.recentFurniture.label')
+              }}</Label>
+              <p id="show-recent-furniture-hint" class="text-[11px] text-muted-foreground">
+                {{ t('settings.recentFurniture.hint') }}
+              </p>
+            </div>
+            <Switch
+              id="show-recent-furniture"
+              v-model="settingsStore.settings.showRecentFurniture"
+              aria-describedby="show-recent-furniture-hint"
+            />
+          </div>
+
+          <div class="flex items-center justify-between">
+            <div class="mr-2 space-y-0.5">
               <Label for="auto-inherit-groups" class="text-xs">{{
                 t('settings.groupInheritance.label')
               }}</Label>

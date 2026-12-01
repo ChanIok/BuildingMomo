@@ -950,6 +950,10 @@ export const enLocale = {
       hint: 'Tint models with their group color',
     },
     editAssist: 'Editor Assistance',
+    recentFurniture: {
+      label: 'Show Recent Furniture',
+      hint: 'Show recently selected single furniture items. Click to add another.',
+    },
     duplicateDetection: {
       label: 'Duplicate Detection',
       hint: 'Detect fully overlapping items',
@@ -1369,6 +1373,12 @@ export const enLocale = {
     combinationColor: 'Combination color {id}',
     expand: 'Expand panel',
     collapse: 'Collapse panel',
+  },
+
+  recentFurniture: {
+    title: 'Recent',
+    empty: 'Select a single furniture item to see it here',
+    add: 'Add: {name}',
   },
 
   // Dye Panel

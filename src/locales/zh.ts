@@ -901,6 +901,10 @@ export const zhLocale = {
       hint: '模型模式下用组合配色标记同组家具',
     },
     editAssist: '编辑辅助',
+    recentFurniture: {
+      label: '显示最近物品栏',
+      hint: '显示最近单独选中的家具，点击可再次添加。',
+    },
     duplicateDetection: {
       label: '重复物品检测',
       hint: '自动检测位置、旋转、缩放完全相同的物品，在状态栏显示提示',
@@ -1310,6 +1314,12 @@ export const zhLocale = {
     combinationColor: '组合配色 {id}',
     expand: '展开面板',
     collapse: '收起面板',
+  },
+
+  recentFurniture: {
+    title: '最近物品',
+    empty: '单独选中家具后显示在这里',
+    add: '添加：{name}',
   },
 
   // 染色面板

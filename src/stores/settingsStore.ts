@@ -35,6 +35,7 @@ export interface AppSettings {
   autoUpdateFurniture: boolean
 
   // 编辑辅助
+  showRecentFurniture: boolean
   enableDuplicateDetection: boolean
   enableLimitDetection: boolean
   enableAutoSave: boolean
@@ -97,6 +98,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   sidebarWidth: '256px',
   groupPanelWidth: 280,
   autoUpdateFurniture: true,
+  showRecentFurniture: false,
   enableDuplicateDetection: true,
   enableLimitDetection: true,
   enableAutoSave: true,

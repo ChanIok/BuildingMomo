@@ -25,6 +25,7 @@ import {
 import LoadingProgress from './LoadingProgress.vue'
 import CanvasToolbar from './CanvasToolbar.vue'
 import FurnitureLibrary from '@/components/panels/FurnitureLibrary.vue'
+import RecentFurniturePanel from '@/components/panels/RecentFurniturePanel.vue'
 import DyePanel from '@/components/panels/DyePanel.vue'
 import GroupPanel from '@/components/panels/GroupPanel.vue'
 import { useCanvasPanels } from '@/composables/panels/useCanvasPanels'
@@ -220,9 +221,11 @@ function handleViewInfoClick() {
     </Button>
   </div>
   <!-- 右上角状态信息组（禁止选中文本，避免拖拽/点击时误选） -->
-  <div class="absolute top-4 right-4 z-30 flex flex-col items-end gap-2 select-none">
+  <div
+    class="absolute top-4 right-4 z-30 flex max-h-[calc(100%-5.5rem)] flex-col items-end gap-2 select-none"
+  >
     <!-- 视图信息和侧边栏控制按钮（同一行） -->
-    <div class="flex items-center gap-2">
+    <div class="flex shrink-0 items-center gap-2">
       <!-- 视图信息 -->
       <div
         class="flex items-baseline rounded-md border bg-background/90 px-3 py-2 text-xs shadow-xs backdrop-blur-sm"
@@ -305,6 +308,8 @@ function handleViewInfoClick() {
 
     <!-- 加载进度显示（右上角） -->
     <LoadingProgress />
+
+    <RecentFurniturePanel />
   </div>
 
   <!-- 画布工具栏（底部居中） -->
