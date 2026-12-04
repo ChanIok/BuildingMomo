@@ -5,6 +5,7 @@ import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useEditorItemAdd } from '@/composables/editor/useEditorItemAdd'
 import { useI18n } from '@/composables/app/useI18n'
+import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 
 const recentStore = useRecentFurnitureStore()
@@ -39,35 +40,39 @@ const items = computed(() =>
     <h3 class="shrink-0 px-1 py-2 text-center text-xs font-medium">
       {{ t('recentFurniture.title') }}
     </h3>
-    <div class="min-h-0 overflow-y-auto overscroll-contain p-1">
-      <p v-if="!items.length" class="px-1 py-3 text-center text-xs text-muted-foreground">
-        {{ t('recentFurniture.empty') }}
-      </p>
-      <TooltipProvider :delay-duration="400">
-        <div class="flex flex-col gap-1">
-          <Tooltip v-for="item in items" :key="item.id">
-            <TooltipTrigger as-child>
-              <button
-                type="button"
-                class="flex w-full flex-col items-center gap-1 rounded p-1 transition-[background-color,scale] duration-150 hover:bg-primary/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none active:scale-95 active:bg-primary/20"
-                :aria-label="t('recentFurniture.add', { name: item.name })"
-                @click="addFurnitureItem(item.id)"
-              >
-                <img
-                  :src="gameDataStore.getIconUrl(item.id)"
-                  alt=""
-                  class="h-12 w-12 rounded bg-muted object-contain"
-                  draggable="false"
-                />
-                <span class="w-full truncate text-center text-xs">{{ item.name }}</span>
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="left" class="pointer-events-none text-xs">
-              {{ item.name }}
-            </TooltipContent>
-          </Tooltip>
-        </div>
-      </TooltipProvider>
-    </div>
+    <ScrollArea
+      class="min-h-0 [&_[data-slot=scroll-area-scrollbar]]:w-1.5 [&_[data-slot=scroll-area-viewport]]:overscroll-contain"
+    >
+      <div class="p-1">
+        <p v-if="!items.length" class="px-1 py-3 text-center text-xs text-muted-foreground">
+          {{ t('recentFurniture.empty') }}
+        </p>
+        <TooltipProvider :delay-duration="400">
+          <div class="flex flex-col gap-1">
+            <Tooltip v-for="item in items" :key="item.id">
+              <TooltipTrigger as-child>
+                <button
+                  type="button"
+                  class="flex w-full flex-col items-center gap-1 rounded p-1 transition-[background-color,scale] duration-150 hover:bg-primary/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none active:scale-95 active:bg-primary/20"
+                  :aria-label="t('recentFurniture.add', { name: item.name })"
+                  @click="addFurnitureItem(item.id)"
+                >
+                  <img
+                    :src="gameDataStore.getIconUrl(item.id)"
+                    alt=""
+                    class="h-12 w-12 rounded bg-muted object-contain"
+                    draggable="false"
+                  />
+                  <span class="w-full truncate text-center text-xs">{{ item.name }}</span>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="left" class="pointer-events-none text-xs">
+                {{ item.name }}
+              </TooltipContent>
+            </Tooltip>
+          </div>
+        </TooltipProvider>
+      </div>
+    </ScrollArea>
   </section>
 </template>
