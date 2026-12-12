@@ -29,7 +29,6 @@ import { useCommandStore } from '@/stores/commandStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useTabStore } from '@/stores/tabStore'
 import { useI18n } from '@/composables/app/useI18n'
-import { Item, ItemContent } from '@/components/ui/item'
 import {
   X,
   Archive as ArchiveIcon,
@@ -38,6 +37,10 @@ import {
   Settings,
   BookOpen,
   FolderSearch,
+  FolderKey,
+  History,
+  ChevronDown,
+  Radio,
   Download,
   Trash2,
   CopyPlus,
@@ -160,7 +163,22 @@ const canRestoreWatchMode = computed(() => commandStore.fileOps.canRestoreWatchM
 const watchStartCommandId = computed(() =>
   canRestoreWatchMode.value ? 'file.restoreWatchMode' : 'file.startWatchMode'
 )
-const schemeHistory = computed(() => commandStore.fileOps.schemeHistoryState)
+const schemeHistory = computed(() => {
+  const openTabs = new Map<string, string>()
+  for (const tab of tabStore.tabs) {
+    if (tab.type === 'scheme' && tab.schemeId) openTabs.set(tab.schemeId, tab.id)
+  }
+  return commandStore.fileOps.schemeHistoryState.map((record) => {
+    const tabId = openTabs.get(record.schemeId)
+    const current = !!tabId && tabId === tabStore.activeTabId
+    const status = current
+      ? t('watchMode.history.current')
+      : tabId
+        ? t('watchMode.history.open')
+        : ''
+    return { record, tabId, current, status }
+  })
+})
 const schemeHistoryLoading = computed(() => commandStore.fileOps.schemeHistoryLoading)
 const schemeHistoryAvailable = computed(() => commandStore.fileOps.schemeHistoryAvailable)
 const showWatchButton = computed(
@@ -277,9 +295,12 @@ async function handleImportLatest() {
   await commandStore.fileOps.importFromWatchedFile()
 }
 
-// 从方案历史打开（新建标签）
-async function handleOpenFromHistory(fileName: string) {
+async function handleOpenFromHistory(fileName: string, tabId?: string) {
   watchHistoryOpen.value = false
+  if (tabId) {
+    switchTab(tabId)
+    return
+  }
   await commandStore.fileOps.openSchemeHistory(fileName)
 }
 
@@ -308,17 +329,12 @@ function handleStartWatchMode() {
 async function handleClearHistory() {
   const confirmed = await notification.confirm({
     title: t('watchMode.history.clearTitle'),
+    description: t('watchMode.history.clearDesc'),
     confirmText: t('common.delete'),
     cancelText: t('common.cancel'),
   })
   if (!confirmed) return
   await commandStore.fileOps.clearSchemeHistory()
-}
-
-// 删除单条历史文件
-async function handleDeleteHistoryRecord(fileName: string, event: Event) {
-  event.stopPropagation() // 阻止触发打开操作
-  await commandStore.fileOps.deleteSchemeHistory(fileName)
 }
 
 async function handleArchiveTab(tab: { type: string; schemeId?: string }) {
@@ -921,7 +937,7 @@ watch(
         </Button>
       </template>
 
-      <!-- 非粗指针：监控状态指示器 -->
+      <!-- 非粗指针：目录授权与方案历史 -->
       <template v-else-if="showWatchButton">
         <!-- 未监控状态：提示选择游戏目录 -->
         <Tooltip v-if="!watchState.isActive">
@@ -930,10 +946,14 @@ watch(
               variant="outline"
               size="sm"
               class="flex items-center gap-2"
+              :class="
+                canRestoreWatchMode && 'border-amber-400/60 text-amber-700 dark:text-amber-400'
+              "
               :disabled="!isEnabled(watchStartCommandId)"
               @click="handleStartWatchMode"
             >
-              <FolderSearch class="h-3.5 w-3.5" />
+              <FolderKey v-if="canRestoreWatchMode" class="size-3.5" />
+              <FolderSearch v-else class="size-3.5" />
               <span class="text-xs">{{
                 t(canRestoreWatchMode ? 'watchMode.restorePermission' : 'watchMode.clickToStart')
               }}</span>
@@ -947,17 +967,18 @@ watch(
         <!-- 已监控状态：显示历史 Popover -->
         <Popover v-else v-model:open="watchHistoryOpen">
           <PopoverTrigger as-child>
-            <button
+            <Button
               ref="watchButtonRef"
-              class="flex cursor-pointer items-center gap-2 rounded-md bg-green-50 px-3 py-1.5 transition-colors hover:bg-green-100 dark:bg-green-950/60 dark:hover:bg-green-950/80"
+              variant="outline"
+              size="sm"
+              class="cursor-default text-xs data-[state=open]:bg-accent"
               @mouseenter="isWatchTooltipVisible = true"
               @mouseleave="isWatchTooltipVisible = false"
             >
-              <div class="h-2 w-2 animate-pulse rounded-full bg-green-500 dark:bg-green-300"></div>
-              <span class="text-xs text-green-600 dark:text-green-300">
-                {{ t('watchMode.monitoring') }}
-              </span>
-            </button>
+              <History class="size-3.5" />
+              {{ t('watchMode.history.title') }}
+              <ChevronDown class="-ml-1 size-3 text-muted-foreground" />
+            </Button>
           </PopoverTrigger>
           <AnchoredHint
             :visible="isWatchTooltipVisible && !isToolbarPopoverOpen"
@@ -965,13 +986,13 @@ watch(
           >
             {{ t('watchMode.history.tooltipMonitoringButton') }}
           </AnchoredHint>
-          <PopoverContent class="w-80 p-0" align="end" :side-offset="10">
+          <PopoverContent class="w-80 max-w-[calc(100vw-1rem)] p-0" align="end" :side-offset="10">
             <div class="flex flex-col">
               <!-- 顶部操作栏 -->
               <div class="flex items-center justify-between gap-2 p-3 pb-0">
                 <Button
                   size="sm"
-                  class="h-8 cursor-pointer text-xs"
+                  class="h-8 cursor-default text-xs"
                   :disabled="!hasWatchedFiles"
                   @click="handleImportLatest"
                 >
@@ -981,7 +1002,7 @@ watch(
                 <Button
                   variant="outline"
                   size="icon"
-                  class="h-8 w-8 flex-none cursor-pointer text-muted-foreground hover:text-foreground"
+                  class="h-8 w-8 flex-none cursor-default text-muted-foreground hover:text-foreground"
                   :disabled="schemeHistory.length === 0"
                   @click="handleClearHistory"
                   :title="t('watchMode.history.clear')"
@@ -989,6 +1010,10 @@ watch(
                   <Trash2 class="h-4 w-4" />
                 </Button>
               </div>
+
+              <p v-if="!hasWatchedFiles" class="px-3 pt-2 text-xs text-muted-foreground">
+                {{ t('watchMode.history.noFiles') }}
+              </p>
 
               <!-- 方案历史列表 -->
               <ScrollArea class="max-h-64">
@@ -1011,40 +1036,58 @@ watch(
                   >
                     {{ t('watchMode.history.noHistory') }}
                   </div>
-                  <Item
-                    v-for="record in schemeHistory"
+                  <div
+                    v-for="{ record, tabId, current, status } in schemeHistory"
                     :key="record.fileName"
-                    size="sm"
-                    as="button"
-                    class="group w-full cursor-pointer p-2 text-left hover:bg-accent"
-                    @click="handleOpenFromHistory(record.fileName)"
+                    class="group relative rounded-md"
+                    :class="
+                      current
+                        ? 'bg-emerald-500/10 dark:bg-emerald-400/15'
+                        : 'focus-within:bg-accent hover:bg-accent'
+                    "
                   >
-                    <ItemContent class="flex w-full flex-row items-center gap-2 text-sm">
-                      <span class="min-w-0 flex-1 truncate text-xs">{{
-                        record.name || t('scheme.unnamed')
-                      }}</span>
-                      <div class="relative flex flex-none items-center justify-end">
-                        <span
-                          class="text-xs text-muted-foreground transition-opacity group-hover:opacity-0"
-                        >
-                          {{ t('watchMode.history.itemCount', { n: record.itemCount }) }} ·
-                          {{ formatRelativeTime(record.updatedAt) }}
-                        </span>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          class="absolute right-0 h-5 w-5 cursor-pointer rounded-sm opacity-0 transition-all group-hover:opacity-100 hover:bg-accent"
-                          @click="handleDeleteHistoryRecord(record.fileName, $event)"
-                          :title="t('common.delete')"
-                        >
-                          <X class="h-3 w-3" />
-                        </Button>
-                      </div>
-                    </ItemContent>
-                  </Item>
+                    <button
+                      class="flex w-full cursor-default items-center gap-1.5 rounded-md px-2 py-2 text-left text-xs focus-visible:ring-2 focus-visible:ring-ring"
+                      :aria-current="current ? 'true' : undefined"
+                      :title="status || undefined"
+                      @click="handleOpenFromHistory(record.fileName, tabId)"
+                    >
+                      <span class="flex w-3 shrink-0 justify-center">
+                        <span v-if="tabId" class="size-1.5 rounded-full bg-emerald-500" />
+                        <span v-if="status" class="sr-only">{{ status }}</span>
+                      </span>
+                      <span class="min-w-0 flex-1 truncate" :class="{ 'font-semibold': current }">
+                        {{ record.name || t('scheme.unnamed') }}
+                      </span>
+                      <span class="shrink-0 text-muted-foreground">
+                        {{ t('watchMode.history.itemCount', { n: record.itemCount }) }}
+                      </span>
+                      <span
+                        class="min-w-6 shrink-0 text-right text-muted-foreground group-focus-within:opacity-0 group-hover:opacity-0"
+                      >
+                        · {{ formatRelativeTime(record.updatedAt) }}
+                      </span>
+                    </button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      class="pointer-events-none absolute top-1/2 right-1 size-6 -translate-y-1/2 cursor-default text-muted-foreground opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 hover:text-destructive"
+                      :title="t('common.delete')"
+                      :aria-label="t('common.delete') + ' ' + (record.name || t('scheme.unnamed'))"
+                      @click="commandStore.fileOps.deleteSchemeHistory(record.fileName)"
+                    >
+                      <X class="size-3.5" />
+                    </Button>
+                  </div>
                 </div>
                 <ScrollBar orientation="vertical" />
               </ScrollArea>
+              <div
+                class="flex items-center gap-1.5 border-t px-3 py-2 text-xs text-muted-foreground"
+              >
+                <Radio class="size-3.5" />
+                {{ t('watchMode.monitoring') }}
+              </div>
             </div>
           </PopoverContent>
         </Popover>

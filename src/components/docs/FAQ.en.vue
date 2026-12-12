@@ -154,7 +154,7 @@
     <h3>"Save to Game" Permission Error</h3>
     <p>
       <strong>Issue:</strong> The game folder is already linked (top-right shows
-      <strong>Monitoring</strong>), but saving fails with an error like
+      <strong>Scheme History</strong>), but saving fails with an error like
       <code>...could not be modified due to the state of the underlying filesystem</code>.
     </p>
     <p>
@@ -208,17 +208,17 @@
     <ul>
       <li>
         To avoid popups, disable <strong>Watch Popup</strong> in settings and use
-        <strong>Monitoring BuildData</strong> in the top-right corner to view history and load the
-        latest scheme
+        <strong>Scheme History</strong> in the top-right corner to view history and load the latest
+        scheme
       </li>
     </ul>
 
     <h3>No Import Dialog After 'Recover from Stuck'</h3>
     <p>
       <strong>Troubleshooting:</strong> Check if the top-right corner shows
-      <strong>Monitoring BuildData</strong>. If not, click
-      <strong>File &gt; Link Game Folder</strong> to restart. Monitoring restores automatically
-      after page refresh; re-authorization is usually not needed.
+      <strong>Scheme History</strong>. If not, click <strong>File &gt; Link Game Folder</strong> to
+      restart. Monitoring restores automatically after page refresh; re-authorization is usually not
+      needed.
     </p>
 
     <h2>Data Sources</h2>
