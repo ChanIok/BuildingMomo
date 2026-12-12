@@ -242,6 +242,7 @@ const cloudSchemeDialogOpen = ref(false)
 const importCodeDialogRef = ref<InstanceType<typeof ImportCodeDialog> | null>(null)
 const watchHistoryOpen = ref(false)
 const archivePopoverOpen = ref(false)
+const archivePopoverRef = ref<InstanceType<typeof ArchivePopover> | null>(null)
 const cloudPopoverOpen = ref(false)
 const isToolbarPopoverOpen = computed(
   () => watchHistoryOpen.value || archivePopoverOpen.value || cloudPopoverOpen.value
@@ -1204,13 +1205,16 @@ watch(
           {{ t('archive.title') }}
         </AnchoredHint>
         <PopoverContent
-          class="w-[640px] p-0"
+          class="w-[600px] max-w-[calc(100vw-1rem)] overflow-hidden bg-accent/95 p-0 backdrop-blur-md dark:bg-muted/95"
           align="end"
+          sticky="always"
           :side-offset="8"
+          :collision-padding="8"
+          @escape-key-down="archivePopoverRef?.handleEscape($event)"
           @pointer-down-outside="handlePopoverInteractOutside"
           @focus-outside="handlePopoverInteractOutside"
         >
-          <ArchivePopover v-model:open="archivePopoverOpen" />
+          <ArchivePopover ref="archivePopoverRef" v-model:open="archivePopoverOpen" />
         </PopoverContent>
       </Popover>
 

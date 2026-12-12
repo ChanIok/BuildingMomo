@@ -7,6 +7,8 @@ export const ARCHIVE_DEFAULT_GROUP_ID = 'default'
 export const ARCHIVE_INDEX_FILE_NAME = 'archive-index.json'
 export const ARCHIVE_SCHEMES_DIR_NAME = 'schemes'
 
+export type ArchiveMoveTarget = 'up' | 'down' | 'top' | { id: string; position: 'before' | 'after' }
+
 export interface ArchiveGroup {
   id: string
   name: string

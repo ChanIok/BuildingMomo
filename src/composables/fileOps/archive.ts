@@ -6,6 +6,7 @@ import type {
   ArchiveEntry,
   ArchiveGroup,
   ArchiveIndexFile,
+  ArchiveMoveTarget,
   ArchiveState,
   ArchivedSchemeFile,
 } from '@/types/archive'
@@ -61,6 +62,33 @@ function compareByOrder<T extends { order: number; createdAt: number }>(left: T,
     return left.order - right.order
   }
   return left.createdAt - right.createdAt
+}
+
+// 拖拽以相邻项为锚点；先移除源项再确定插入位置，避免向下移动时偏一位。
+function reorder<T extends { id: string; order: number }>(
+  items: T[],
+  id: string,
+  target: ArchiveMoveTarget,
+  top = 0
+) {
+  const from = items.findIndex((item) => item.id === id)
+  if (from < 0) return null
+  const next = [...items]
+  const [moving] = next.splice(from, 1)
+  let to: number
+  if (typeof target === 'object') {
+    const anchor = next.findIndex((item) => item.id === target.id)
+    if (anchor < 0) return null
+    to = anchor + (target.position === 'after' ? 1 : 0)
+  } else if (target === 'top') {
+    if (from <= top) return null
+    to = top
+  } else {
+    to = from + (target === 'up' ? -1 : 1)
+  }
+  if (to === from || to < 0 || to > next.length) return null
+  next.splice(to, 0, moving!)
+  return next.map((item, order) => (item.order === order ? item : { ...item, order }))
 }
 
 function normalizeArchiveIndex(raw: unknown, defaultGroupName: string): ArchiveIndexFile {
@@ -419,14 +447,16 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
     archiveState.value.isLoading = true
     try {
       const { index, shouldInitializeFile, hasReadError } = await readIndexFromDisk()
-      if (!index) return false
-      if (hasReadError) {
+      if (!index || hasReadError) {
         archiveState.value.loadError = true
-        notification.error(t('fileOps.archive.loadFailed'))
+        if (hasReadError) notification.error(t('fileOps.archive.loadFailed'))
         return false
       }
       const reconciled = await reconcileArchiveIndexWithDisk(index)
-      if (!reconciled) return false
+      if (!reconciled) {
+        archiveState.value.loadError = true
+        return false
+      }
 
       syncState(reconciled.index)
       archiveState.value.hasLoaded = true
@@ -452,6 +482,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
   }
 
   async function ensureArchiveIndexLoaded() {
+    if (archiveState.value.isLoading || archiveState.value.loadError) return false
     if (archiveState.value.hasLoaded) {
       return true
     }
@@ -569,36 +600,27 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
     })
   }
 
-  async function moveGroup(groupId: string, direction: 'up' | 'down' | 'top') {
+  async function commitMove(index: ArchiveIndexFile) {
+    try {
+      if (!(await writeIndexToDisk(index))) return false
+    } catch (error) {
+      console.error('[Archive] Failed to move:', error)
+      notification.error(t('archive.moveFailed'))
+      return false
+    }
+    syncState(index)
+    return true
+  }
+
+  async function moveGroup(groupId: string, target: ArchiveMoveTarget) {
     return runExclusive(async () => {
       if (!(await ensureArchiveIndexLoaded())) return false
 
-      const groups = [...archiveState.value.index.groups].sort(compareByOrder)
-      const index = groups.findIndex((group) => group.id === groupId)
-      if (index === -1) return false
-
-      let targetIndex: number
-      if (direction === 'top') {
-        targetIndex = groups[0]?.id === ARCHIVE_DEFAULT_GROUP_ID ? 1 : 0
-        if (index <= targetIndex) return false
-      } else {
-        targetIndex = direction === 'up' ? index - 1 : index + 1
-      }
-
-      if (targetIndex < 0 || targetIndex >= groups.length) return false
-
-      const [group] = groups.splice(index, 1)
-      groups.splice(targetIndex, 0, group!)
-
-      const nextIndex: ArchiveIndexFile = {
-        ...archiveState.value.index,
-        updatedAt: Date.now(),
-        groups: groups.map((item, order) => ({ ...item, order })),
-      }
-
-      if (!(await writeIndexToDisk(nextIndex))) return false
-      syncState(nextIndex)
-      return true
+      const index = archiveState.value.index
+      const top = index.groups[0]?.id === ARCHIVE_DEFAULT_GROUP_ID ? 1 : 0
+      const groups = reorder(index.groups, groupId, target, top)
+      if (!groups) return false
+      return commitMove({ ...index, updatedAt: Date.now(), groups })
     })
   }
 
@@ -783,45 +805,23 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
     })
   }
 
-  async function moveEntry(entryId: string, direction: 'up' | 'down' | 'top') {
+  async function moveEntry(entryId: string, target: ArchiveMoveTarget) {
     return runExclusive(async () => {
       if (!(await ensureArchiveIndexLoaded())) return false
 
       const entry = archiveState.value.index.entries.find((item) => item.id === entryId)
       if (!entry) return false
 
-      const groupEntries = getArchiveEntries(entry.groupId)
-      const index = groupEntries.findIndex((item) => item.id === entryId)
-      if (index === -1) return false
-
-      let targetIndex: number
-      if (direction === 'top') {
-        targetIndex = 0
-        if (index === 0) return false
-      } else {
-        targetIndex = direction === 'up' ? index - 1 : index + 1
-      }
-
-      if (targetIndex < 0 || targetIndex >= groupEntries.length) return false
-
-      const reordered = [...groupEntries]
-      const [item] = reordered.splice(index, 1)
-      reordered.splice(targetIndex, 0, item!)
-
-      const orderMap = new Map(reordered.map((itemValue, order) => [itemValue.id, order]))
-      const nextIndex: ArchiveIndexFile = {
+      const reordered = reorder(getArchiveEntries(entry.groupId), entryId, target)
+      if (!reordered) return false
+      return commitMove({
         ...archiveState.value.index,
         updatedAt: Date.now(),
-        entries: archiveState.value.index.entries.map((itemValue) =>
-          itemValue.groupId === entry.groupId
-            ? { ...itemValue, order: orderMap.get(itemValue.id) ?? itemValue.order }
-            : itemValue
-        ),
-      }
-
-      if (!(await writeIndexToDisk(nextIndex))) return false
-      syncState(nextIndex)
-      return true
+        entries: [
+          ...archiveState.value.index.entries.filter((item) => item.groupId !== entry.groupId),
+          ...reordered,
+        ],
+      })
     })
   }
 
@@ -838,39 +838,20 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
       )
       if (!targetGroup) return false
 
-      const sourceGroupId = entry.groupId
       const now = Date.now()
-      const nextEntries = archiveState.value.index.entries.map((item) => {
-        if (item.id === entryId) {
-          return {
-            ...item,
-            groupId: targetGroupId,
-            order: 0,
-            updatedAt: now,
-          }
-        }
-        if (item.groupId === targetGroupId) {
-          return { ...item, order: item.order + 1 }
+      // 目标组首位留给移动项；只补齐来源组留下的空位。
+      const entries = archiveState.value.index.entries.map((item) => {
+        if (item.id === entryId)
+          return { ...item, groupId: targetGroupId, order: 0, updatedAt: now }
+        if (item.groupId === targetGroupId) return { ...item, order: item.order + 1 }
+        if (item.groupId === entry.groupId && item.order > entry.order) {
+          return { ...item, order: item.order - 1 }
         }
         return item
       })
 
-      const nextIndex: ArchiveIndexFile = {
-        ...archiveState.value.index,
-        updatedAt: now,
-        entries: nextEntries.sort(compareByOrder).map((item, _, list) => {
-          const groupItems = list.filter((entryItem) => entryItem.groupId === item.groupId)
-          const order = groupItems.findIndex((entryItem) => entryItem.id === item.id)
-          // 对来源组和目标组做组内重排，其他分组保持原顺序。
-          if (item.groupId === sourceGroupId || item.groupId === targetGroupId) {
-            return { ...item, order }
-          }
-          return item
-        }),
-      }
-
-      if (!(await writeIndexToDisk(nextIndex))) return false
-      syncState(nextIndex)
+      if (!(await commitMove({ ...archiveState.value.index, updatedAt: now, entries })))
+        return false
       notification.success(t('archive.toast.moved', { group: targetGroup.name }))
       return true
     })
