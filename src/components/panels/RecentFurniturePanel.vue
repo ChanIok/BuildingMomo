@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { History } from 'lucide-vue-next'
 import { useRecentFurnitureStore } from '@/stores/recentFurnitureStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -44,11 +45,22 @@ const items = computed(() =>
       class="min-h-0 [&_[data-slot=scroll-area-scrollbar]]:w-1.5 [&_[data-slot=scroll-area-viewport]]:overscroll-contain"
     >
       <div class="p-1">
-        <p v-if="!items.length" class="px-1 py-3 text-center text-xs text-muted-foreground">
-          {{ t('recentFurniture.empty') }}
-        </p>
         <TooltipProvider :delay-duration="400">
-          <div class="flex flex-col gap-1">
+          <Tooltip v-if="!items.length">
+            <TooltipTrigger as-child>
+              <div
+                role="img"
+                :aria-label="t('recentFurniture.empty')"
+                class="flex items-center justify-center py-2.5 text-muted-foreground/45"
+              >
+                <History class="h-5 w-5" aria-hidden="true" />
+              </div>
+            </TooltipTrigger>
+            <TooltipContent side="left" class="pointer-events-none max-w-48 text-xs">
+              {{ t('recentFurniture.empty') }}
+            </TooltipContent>
+          </Tooltip>
+          <div v-else class="flex flex-col gap-1">
             <Tooltip v-for="item in items" :key="item.id">
               <TooltipTrigger as-child>
                 <button
