@@ -702,6 +702,7 @@ export const enLocale = {
     moveToGroup: 'Move to Group',
     emptyGroup: 'No schemes in this group',
     loading: 'Loading Scheme Sets...',
+    openFailed: 'Could not read this scheme. The file may be missing or damaged.',
     loadError: 'Failed to read archive index. Writes are blocked to protect existing data.',
     retryLoad: 'Retry',
     itemCount: '{n} items',

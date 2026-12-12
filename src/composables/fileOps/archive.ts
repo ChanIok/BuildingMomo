@@ -177,19 +177,35 @@ async function verifyPermission(handle: FileSystemHandle): Promise<boolean> {
   return false
 }
 
-export function createArchiveOps(params: CreateArchiveOpsParams) {
-  const { editorStore, notification, t, isWatchActive, getRootDirHandle } = params
-  let isOperating = false
-
-  const archiveState = ref<ArchiveState>({
-    index: createDefaultArchiveIndex(t('archive.defaultGroup')),
+function createArchiveState(defaultGroupName: string): ArchiveState {
+  return {
+    index: createDefaultArchiveIndex(defaultGroupName),
     hasLoaded: false,
     isLoading: false,
     selectedGroupId: ARCHIVE_DEFAULT_GROUP_ID,
     loadError: false,
-  })
+  }
+}
+
+export function createArchiveOps(params: CreateArchiveOpsParams) {
+  const { editorStore, notification, t, isWatchActive, getRootDirHandle } = params
+  const archiveState = ref(createArchiveState(t('archive.defaultGroup')))
+  let archiveRoot = getRootDirHandle()
+  let operatingState: ArchiveState | null = null
+
+  function resetArchive(root: FileSystemDirectoryHandle | null = null) {
+    archiveRoot = root
+    archiveState.value = createArchiveState(t('archive.defaultGroup'))
+  }
+
+  function currentState() {
+    const root = getRootDirHandle()
+    if (root !== archiveRoot) resetArchive(root)
+    return archiveState.value
+  }
 
   async function getArchiveHandles() {
+    const state = archiveState.value
     if (!isWatchActive()) {
       notification.warning(t('fileOps.archive.notReady'))
       return null
@@ -215,172 +231,85 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
     })
 
     return {
+      isCurrent: () => state === archiveState.value && rootDirHandle === getRootDirHandle(),
       archiveDirHandle,
       schemesDirHandle,
     }
   }
 
-  async function readIndexFromDisk(): Promise<{
-    index: ArchiveIndexFile | null
-    shouldInitializeFile: boolean
-    hasReadError: boolean
-  }> {
-    const handles = await getArchiveHandles()
-    if (!handles) {
-      return {
-        index: null,
-        shouldInitializeFile: false,
-        hasReadError: false,
-      }
-    }
+  type ArchiveHandles = NonNullable<Awaited<ReturnType<typeof getArchiveHandles>>>
 
+  async function readIndexFromDisk({ archiveDirHandle }: ArchiveHandles) {
+    let fileHandle: FileSystemFileHandle
     try {
-      const fileHandle = await handles.archiveDirHandle.getFileHandle(ARCHIVE_INDEX_FILE_NAME)
-      const file = await fileHandle.getFile()
-      const content = await file.text()
-      if (!content.trim()) {
-        return {
-          index: createDefaultArchiveIndex(t('archive.defaultGroup')),
-          shouldInitializeFile: false,
-          hasReadError: true,
-        }
-      }
-      return {
-        index: normalizeArchiveIndex(JSON.parse(content), t('archive.defaultGroup')),
-        shouldInitializeFile: false,
-        hasReadError: false,
-      }
+      fileHandle = await archiveDirHandle.getFileHandle(ARCHIVE_INDEX_FILE_NAME)
     } catch (error) {
-      const exceptionName =
-        error && typeof error === 'object' && 'name' in error
-          ? String((error as { name?: unknown }).name)
-          : ''
-      if (exceptionName === 'NotFoundError') {
-        return {
-          index: createDefaultArchiveIndex(t('archive.defaultGroup')),
-          shouldInitializeFile: true,
-          hasReadError: false,
-        }
+      if (error && typeof error === 'object' && 'name' in error && error.name === 'NotFoundError') {
+        return null
       }
-
-      return {
-        index: null,
-        shouldInitializeFile: false,
-        hasReadError: true,
-      }
+      throw error
     }
+    // 只有索引不存在时才能初始化；空文件或损坏的 JSON 必须进入读取失败状态。
+    const file = await fileHandle.getFile()
+    return normalizeArchiveIndex(JSON.parse(await file.text()), t('archive.defaultGroup'))
   }
 
-  async function writeIndexToDisk(index: ArchiveIndexFile) {
-    const handles = await getArchiveHandles()
-    if (!handles) return false
-
+  async function writeIndexToDisk(index: ArchiveIndexFile, handles: ArchiveHandles) {
+    if (!handles.isCurrent()) return false
     const fileHandle = await handles.archiveDirHandle.getFileHandle(ARCHIVE_INDEX_FILE_NAME, {
       create: true,
     })
     const writable = await fileHandle.createWritable()
     await writable.write(JSON.stringify(index, null, 2))
     await writable.close()
-    return true
+    return handles.isCurrent()
   }
 
-  async function readArchivedSchemeFile(entry: ArchiveEntry): Promise<ArchivedSchemeFile | null> {
-    const handles = await getArchiveHandles()
-    if (!handles) return null
-
-    const schemeFileHandle = await handles.schemesDirHandle.getFileHandle(entry.schemeFile)
-    const file = await schemeFileHandle.getFile()
-    const content = await file.text()
-    return JSON.parse(content) as ArchivedSchemeFile
+  async function readArchivedSchemeFile(file: File): Promise<ArchivedSchemeFile> {
+    return JSON.parse(await file.text()) as ArchivedSchemeFile
   }
 
-  async function reconcileArchiveIndexWithDisk(index: ArchiveIndexFile): Promise<{
-    index: ArchiveIndexFile
-    changed: boolean
-    recoveredCount: number
-  } | null> {
-    const handles = await getArchiveHandles()
-    if (!handles) return null
+  async function reconcileArchiveIndexWithDisk(index: ArchiveIndexFile, handles: ArchiveHandles) {
+    // 只枚举文件名和句柄。每个文件仅匹配一条索引，同时剔除丢失和重复的条目。
+    const unmatched = new Map<string, FileSystemFileHandle>()
+    for await (const handle of (handles.schemesDirHandle as any).values()) {
+      if (handle.kind === 'file' && handle.name.toLowerCase().endsWith('.json')) {
+        unmatched.set(handle.name, handle)
+      }
+    }
+    const retainedEntries = index.entries.filter((entry) => unmatched.delete(entry.schemeFile))
+    const recoveredCount = unmatched.size
+    let changed = retainedEntries.length !== index.entries.length || recoveredCount > 0
+    let nextDefaultOrder = retainedEntries.filter(
+      (entry) => entry.groupId === ARCHIVE_DEFAULT_GROUP_ID
+    ).length
 
-    const diskSchemeFiles = new Map<
-      string,
-      { archivedAt?: number; schemeName?: string; itemCount: number; lastModified: number }
-    >()
-    for await (const dirEntry of (handles.schemesDirHandle as any).values()) {
-      if (dirEntry.kind !== 'file') continue
-      const fileName = String(dirEntry.name || '')
-      if (!fileName.toLowerCase().endsWith('.json')) continue
-
-      const fileHandle = dirEntry as FileSystemFileHandle
+    // 已有条目的名称、分组和数量来自索引，仅在恢复孤儿文件时解析方案正文。
+    for (const [schemeFile, fileHandle] of unmatched) {
       const file = await fileHandle.getFile()
-      const lastModified = file.lastModified
-      let archivedAt: number | undefined
-      let schemeName: string | undefined
+      let timestamp = file.lastModified
+      let name = fallbackNameFromSchemeFile(schemeFile)
       let itemCount = 0
 
       try {
-        const parsed = JSON.parse(await file.text()) as Partial<ArchivedSchemeFile>
-        archivedAt = typeof parsed.archivedAt === 'number' ? parsed.archivedAt : undefined
-        if (parsed.scheme && typeof parsed.scheme === 'object') {
-          schemeName =
-            typeof parsed.scheme.name === 'string' ? ensureName(parsed.scheme.name, '') : undefined
-          itemCount = Array.isArray(parsed.scheme.items) ? parsed.scheme.items.length : 0
-        }
-      } catch (error) {
+        const { archivedAt, scheme } = await readArchivedSchemeFile(file)
+        if (typeof archivedAt === 'number') timestamp = archivedAt
+        if (typeof scheme?.name === 'string') name = ensureName(scheme.name, name)
+        if (Array.isArray(scheme?.items)) itemCount = scheme.items.length
+      } catch {
         // 孤儿修复不应被单个损坏文件中断；无法解析时降级使用文件名和时间。
       }
-
-      diskSchemeFiles.set(fileName, {
-        archivedAt,
-        schemeName,
-        itemCount,
-        lastModified,
-      })
-    }
-
-    let changed = false
-    let recoveredCount = 0
-    const sortedEntries = [...index.entries].sort(compareByOrder)
-    const seenSchemeFiles = new Set<string>()
-    const retainedEntries: ArchiveEntry[] = []
-
-    for (const entry of sortedEntries) {
-      if (!diskSchemeFiles.has(entry.schemeFile)) {
-        changed = true
-        continue
-      }
-      if (seenSchemeFiles.has(entry.schemeFile)) {
-        changed = true
-        continue
-      }
-      seenSchemeFiles.add(entry.schemeFile)
-      retainedEntries.push(entry)
-    }
-
-    const defaultGroupEntries = retainedEntries.filter(
-      (entry) => entry.groupId === ARCHIVE_DEFAULT_GROUP_ID
-    )
-    let nextDefaultOrder = defaultGroupEntries.length
-
-    for (const [schemeFile, meta] of diskSchemeFiles.entries()) {
-      if (seenSchemeFiles.has(schemeFile)) continue
-      const timestamp = meta.archivedAt ?? meta.lastModified ?? Date.now()
       retainedEntries.push({
         id: generateUUID(),
-        name: ensureName(
-          meta.schemeName || fallbackNameFromSchemeFile(schemeFile),
-          t('scheme.unnamed')
-        ),
+        name: ensureName(name, t('scheme.unnamed')),
         groupId: ARCHIVE_DEFAULT_GROUP_ID,
         schemeFile,
         order: nextDefaultOrder,
         createdAt: timestamp,
         updatedAt: timestamp,
-        itemCount: meta.itemCount,
+        itemCount,
       })
       nextDefaultOrder += 1
-      recoveredCount += 1
-      changed = true
     }
 
     const orderCounters = new Map<string, number>()
@@ -405,16 +334,19 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
     }
   }
 
-  async function runExclusive(task: () => Promise<boolean>) {
-    if (isOperating) {
-      return false
-    }
+  async function runExclusive(task: (handles: ArchiveHandles) => Promise<boolean>) {
+    const state = currentState()
+    if (operatingState === state || state.isLoading || state.loadError) return false
+    if (!state.hasLoaded && !(await loadArchiveIndex())) return false
+    if (state !== archiveState.value) return false
 
-    isOperating = true
+    operatingState = state
     try {
-      return await task()
+      const handles = await getArchiveHandles()
+      if (!handles?.isCurrent()) return false
+      return await task(handles)
     } finally {
-      isOperating = false
+      if (operatingState === state) operatingState = null
     }
   }
 
@@ -439,55 +371,46 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
     }
   }
 
-  async function loadArchiveIndex(force: boolean = false) {
-    if (!force && archiveState.value.hasLoaded && !archiveState.value.isLoading) {
-      return true
-    }
+  async function loadArchiveIndex() {
+    const state = currentState()
+    if (state.hasLoaded) return true
+    if (state.isLoading) return false
 
-    archiveState.value.isLoading = true
+    state.isLoading = true
     try {
-      const { index, shouldInitializeFile, hasReadError } = await readIndexFromDisk()
-      if (!index || hasReadError) {
-        archiveState.value.loadError = true
-        if (hasReadError) notification.error(t('fileOps.archive.loadFailed'))
+      const handles = await getArchiveHandles()
+      if (!handles) {
+        state.loadError = true
         return false
       }
-      const reconciled = await reconcileArchiveIndexWithDisk(index)
-      if (!reconciled) {
-        archiveState.value.loadError = true
-        return false
+      if (!handles.isCurrent()) return false
+      const index = await readIndexFromDisk(handles)
+      if (!handles.isCurrent()) return false
+      const reconciled = await reconcileArchiveIndexWithDisk(
+        index ?? createDefaultArchiveIndex(t('archive.defaultGroup')),
+        handles
+      )
+      if (!handles.isCurrent()) return false
+      if (!index || reconciled.changed) {
+        if (!(await writeIndexToDisk(reconciled.index, handles))) return false
       }
 
       syncState(reconciled.index)
-      archiveState.value.hasLoaded = true
-      archiveState.value.loadError = false
-      if (shouldInitializeFile || reconciled.changed) {
-        await writeIndexToDisk({
-          ...archiveState.value.index,
-          updatedAt: Date.now(),
-        })
-      }
+      state.hasLoaded = true
+      state.loadError = false
       if (reconciled.recoveredCount > 0) {
         notification.success(t('archive.toast.recovered', { n: reconciled.recoveredCount }))
       }
       return true
     } catch (error) {
+      if (state !== archiveState.value) return false
       console.error('[Archive] Failed to load archive index:', error)
-      archiveState.value.loadError = true
+      state.loadError = true
       notification.error(t('fileOps.archive.loadFailed'))
       return false
     } finally {
-      archiveState.value.isLoading = false
+      state.isLoading = false
     }
-  }
-
-  async function ensureArchiveIndexLoaded() {
-    if (archiveState.value.isLoading || archiveState.value.loadError) return false
-    if (archiveState.value.hasLoaded) {
-      return true
-    }
-
-    return loadArchiveIndex()
   }
 
   function setSelectedGroup(groupId: string) {
@@ -503,9 +426,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
   }
 
   async function createGroup(name: string) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
-
+    return runExclusive(async (handles) => {
       const nextName = ensureName(name, t('archive.newGroup'))
       const nextIndex: ArchiveIndexFile = {
         ...archiveState.value.index,
@@ -521,7 +442,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
         ],
       }
 
-      if (!(await writeIndexToDisk(nextIndex))) return false
+      if (!(await writeIndexToDisk(nextIndex, handles))) return false
       syncState(nextIndex)
       archiveState.value.selectedGroupId = nextIndex.groups[nextIndex.groups.length - 1]!.id
       return true
@@ -529,9 +450,8 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
   }
 
   async function renameGroup(groupId: string, name: string) {
-    return runExclusive(async () => {
+    return runExclusive(async (handles) => {
       if (groupId === ARCHIVE_DEFAULT_GROUP_ID) return false
-      if (!(await ensureArchiveIndexLoaded())) return false
 
       const nextName = ensureName(name, t('archive.newGroup'))
       const nextIndex: ArchiveIndexFile = {
@@ -542,27 +462,24 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
         ),
       }
 
-      if (!(await writeIndexToDisk(nextIndex))) return false
+      if (!(await writeIndexToDisk(nextIndex, handles))) return false
       syncState(nextIndex)
       return true
     })
   }
 
   async function deleteGroup(groupId: string) {
-    return runExclusive(async () => {
+    return runExclusive(async (handles) => {
       if (groupId === ARCHIVE_DEFAULT_GROUP_ID) {
         notification.warning(t('archive.defaultGroupLocked'))
         return false
       }
-      if (!(await ensureArchiveIndexLoaded())) return false
-
-      const handles = await getArchiveHandles()
-      if (!handles) return false
 
       const groupEntries = archiveState.value.index.entries.filter(
         (entry) => entry.groupId === groupId
       )
       for (const entry of groupEntries) {
+        if (!handles.isCurrent()) return false
         try {
           await (handles.schemesDirHandle as any).removeEntry(entry.schemeFile)
         } catch (error) {
@@ -592,7 +509,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
           }),
       }
 
-      if (!(await writeIndexToDisk(nextIndex))) return false
+      if (!(await writeIndexToDisk(nextIndex, handles))) return false
       syncState(nextIndex)
       archiveState.value.selectedGroupId = ARCHIVE_DEFAULT_GROUP_ID
       notification.success(t('archive.toast.groupDeleted'))
@@ -600,9 +517,9 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
     })
   }
 
-  async function commitMove(index: ArchiveIndexFile) {
+  async function commitMove(handles: ArchiveHandles, index: ArchiveIndexFile) {
     try {
-      if (!(await writeIndexToDisk(index))) return false
+      if (!(await writeIndexToDisk(index, handles))) return false
     } catch (error) {
       console.error('[Archive] Failed to move:', error)
       notification.error(t('archive.moveFailed'))
@@ -613,26 +530,19 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
   }
 
   async function moveGroup(groupId: string, target: ArchiveMoveTarget) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
-
+    return runExclusive(async (handles) => {
       const index = archiveState.value.index
       const top = index.groups[0]?.id === ARCHIVE_DEFAULT_GROUP_ID ? 1 : 0
       const groups = reorder(index.groups, groupId, target, top)
       if (!groups) return false
-      return commitMove({ ...index, updatedAt: Date.now(), groups })
+      return commitMove(handles, { ...index, updatedAt: Date.now(), groups })
     })
   }
 
   async function archiveScheme(schemeId: string, groupId: string = ARCHIVE_DEFAULT_GROUP_ID) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
-
+    return runExclusive(async (handles) => {
       const scheme = editorStore.schemes.find((item) => item.id === schemeId)
       if (!scheme) return false
-
-      const handles = await getArchiveHandles()
-      if (!handles) return false
 
       const entryId = generateUUID()
       const schemeFile = `${entryId}.json`
@@ -672,7 +582,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
         ],
       }
 
-      if (!(await writeIndexToDisk(nextIndex))) return false
+      if (!(await writeIndexToDisk(nextIndex, handles))) return false
       syncState(nextIndex)
       archiveState.value.selectedGroupId = groupId
       notification.success(t('archive.toast.saved'))
@@ -681,16 +591,22 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
   }
 
   async function openArchiveEntry(entryId: string) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
-
+    return runExclusive(async (handles) => {
       const entry = archiveState.value.index.entries.find((item) => item.id === entryId)
       if (!entry) return false
 
-      const archivedScheme = await readArchivedSchemeFile(entry)
-      if (!archivedScheme) return false
-      const snapshot = archivedScheme.scheme
-      if (!snapshot) return false
+      let snapshot: ArchivedSchemeFile['scheme'] | undefined
+      try {
+        const file = await handles.schemesDirHandle.getFileHandle(entry.schemeFile)
+        snapshot = (await readArchivedSchemeFile(await file.getFile()))?.scheme
+      } catch {
+        // 连接期间文件可能已在应用外被删除或损坏。
+      }
+      if (!handles.isCurrent()) return false
+      if (!snapshot) {
+        notification.error(t('archive.openFailed'))
+        return false
+      }
 
       editorStore.openArchivedSchemeSnapshot(snapshot, {
         archiveEntryId: entry.id,
@@ -706,8 +622,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
     entryId: string,
     schemeId: string = editorStore.activeSchemeId || ''
   ) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
+    return runExclusive(async (handles) => {
       if (!schemeId) return false
 
       const entry = archiveState.value.index.entries.find((item) => item.id === entryId)
@@ -715,9 +630,6 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
 
       const scheme = editorStore.schemes.find((item) => item.id === schemeId)
       if (!scheme) return false
-
-      const handles = await getArchiveHandles()
-      if (!handles) return false
 
       const snapshot = buildArchivedSchemeSnapshot(scheme)
       const archivedSchemeFile: ArchivedSchemeFile = {
@@ -749,7 +661,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
         ),
       }
 
-      if (!(await writeIndexToDisk(nextIndex))) return false
+      if (!(await writeIndexToDisk(nextIndex, handles))) return false
       syncState(nextIndex)
       notification.success(t('archive.toast.updated'))
       return true
@@ -757,9 +669,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
   }
 
   async function renameEntry(entryId: string, name: string) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
-
+    return runExclusive(async (handles) => {
       const nextName = ensureName(name, t('scheme.unnamed'))
       const nextIndex: ArchiveIndexFile = {
         ...archiveState.value.index,
@@ -769,21 +679,16 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
         ),
       }
 
-      if (!(await writeIndexToDisk(nextIndex))) return false
+      if (!(await writeIndexToDisk(nextIndex, handles))) return false
       syncState(nextIndex)
       return true
     })
   }
 
   async function deleteEntry(entryId: string) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
-
+    return runExclusive(async (handles) => {
       const entry = archiveState.value.index.entries.find((item) => item.id === entryId)
       if (!entry) return false
-
-      const handles = await getArchiveHandles()
-      if (!handles) return false
 
       await (handles.schemesDirHandle as any).removeEntry(entry.schemeFile)
 
@@ -799,22 +704,20 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
           }),
       }
 
-      if (!(await writeIndexToDisk(nextIndex))) return false
+      if (!(await writeIndexToDisk(nextIndex, handles))) return false
       syncState(nextIndex)
       return true
     })
   }
 
   async function moveEntry(entryId: string, target: ArchiveMoveTarget) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
-
+    return runExclusive(async (handles) => {
       const entry = archiveState.value.index.entries.find((item) => item.id === entryId)
       if (!entry) return false
 
       const reordered = reorder(getArchiveEntries(entry.groupId), entryId, target)
       if (!reordered) return false
-      return commitMove({
+      return commitMove(handles, {
         ...archiveState.value.index,
         updatedAt: Date.now(),
         entries: [
@@ -826,9 +729,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
   }
 
   async function moveEntryToGroup(entryId: string, targetGroupId: string) {
-    return runExclusive(async () => {
-      if (!(await ensureArchiveIndexLoaded())) return false
-
+    return runExclusive(async (handles) => {
       const entry = archiveState.value.index.entries.find((item) => item.id === entryId)
       if (!entry) return false
       if (entry.groupId === targetGroupId) return false
@@ -850,7 +751,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
         return item
       })
 
-      if (!(await commitMove({ ...archiveState.value.index, updatedAt: now, entries })))
+      if (!(await commitMove(handles, { ...archiveState.value.index, updatedAt: now, entries })))
         return false
       notification.success(t('archive.toast.moved', { group: targetGroup.name }))
       return true
@@ -859,6 +760,7 @@ export function createArchiveOps(params: CreateArchiveOpsParams) {
 
   return {
     archiveState,
+    resetArchive,
     loadArchiveIndex,
     setSelectedGroup,
     getArchiveEntries,

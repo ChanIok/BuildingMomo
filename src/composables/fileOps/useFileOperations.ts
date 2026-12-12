@@ -331,7 +331,7 @@ export function useFileOperations(editorStore: ReturnType<typeof useEditorStore>
     await watchOps.startWatchMode()
 
     if (watchOps.watchState.value.isActive) {
-      await archiveOps.loadArchiveIndex(true)
+      await archiveOps.loadArchiveIndex()
     }
   }
 
@@ -339,7 +339,7 @@ export function useFileOperations(editorStore: ReturnType<typeof useEditorStore>
     const restored = await watchOps.restoreWatchModeSilently()
 
     if (restored && watchOps.watchState.value.isActive) {
-      await archiveOps.loadArchiveIndex(true)
+      await archiveOps.loadArchiveIndex()
     }
 
     return restored
@@ -349,7 +349,7 @@ export function useFileOperations(editorStore: ReturnType<typeof useEditorStore>
     const restored = await watchOps.restoreWatchMode()
 
     if (restored && watchOps.watchState.value.isActive) {
-      await archiveOps.loadArchiveIndex(true)
+      await archiveOps.loadArchiveIndex()
     }
 
     return restored
@@ -384,7 +384,10 @@ export function useFileOperations(editorStore: ReturnType<typeof useEditorStore>
     startWatchMode,
     restoreWatchMode,
     restoreWatchModeSilently,
-    stopWatchMode: watchOps.stopWatchMode,
+    stopWatchMode() {
+      archiveOps.resetArchive()
+      return watchOps.stopWatchMode()
+    },
     importFromWatchedFile: watchOps.importFromWatchedFile,
     checkFileUpdate: watchOps.checkFileUpdate,
     schemeHistoryState: schemeHistoryOps.entries,

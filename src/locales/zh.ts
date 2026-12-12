@@ -660,6 +660,7 @@ export const zhLocale = {
     moveToGroup: '移动到分组',
     emptyGroup: '当前分组暂无方案',
     loading: '正在读取方案集...',
+    openFailed: '无法读取该方案，请检查方案文件是否存在或已损坏',
     loadError: '方案集索引读取失败，已停止写入以保护现有数据。',
     retryLoad: '重试读取',
     itemCount: '{n} 个物品',

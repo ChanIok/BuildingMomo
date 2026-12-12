@@ -87,7 +87,7 @@ watch(
   open,
   (visible) => {
     if (visible) {
-      if (!state.value.isLoading) fileOps.loadArchiveIndex(true)
+      if (!state.value.hasLoaded && !state.value.loadError) fileOps.loadArchiveIndex()
     } else {
       resetInteraction()
       search.value = ''
@@ -287,7 +287,7 @@ async function updateEntry(id: string) {
         <template v-if="state.isLoading">{{ t('archive.loading') }}</template>
         <template v-else-if="state.loadError">
           <span class="text-destructive">{{ t('archive.loadError') }}</span>
-          <Button variant="outline" size="sm" @click="fileOps.loadArchiveIndex(true)">
+          <Button variant="outline" size="sm" @click="fileOps.loadArchiveIndex()">
             {{ t('archive.retryLoad') }}
           </Button>
         </template>
