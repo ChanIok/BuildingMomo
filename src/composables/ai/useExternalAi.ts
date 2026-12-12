@@ -160,9 +160,10 @@ export function useExternalAi(options: {
     }
   }
   async function refresh() {
+    const mine = navigation
     try {
       const listed = (await repository.list()).filter((entry) => entry.external)
-      if (disposed) return
+      if (mine !== navigation || disposed) return
       sessions.value = listed
       if (!selected.value && sessions.value[0]) await loadContext(sessions.value[0].id)
     } catch (cause) {
@@ -204,6 +205,13 @@ export function useExternalAi(options: {
       send({ type: 'mcpConfigure', enabled: value, port: port.value })
     },
     stop,
+    resetHistory() {
+      navigation++
+      workbench.reset()
+      sessions.value = []
+      selected.value = null
+      error.value = ''
+    },
     loadContext,
     async newContext() {
       try {

@@ -16,7 +16,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { Settings, Keyboard } from 'lucide-vue-next'
+import { Settings, Keyboard, HardDrive } from 'lucide-vue-next'
+import StorageSettings from './StorageSettings.vue'
 
 const props = defineProps<{
   open: boolean
@@ -63,12 +64,13 @@ const desktopBuildTime = computed(() => {
 })
 
 // 当前选中的菜单项
-const activeSection = ref<'general' | 'shortcuts'>('general')
+const activeSection = ref<'general' | 'shortcuts' | 'storage'>('general')
 
 // 菜单配置
 const menuItems = computed(() => [
   { id: 'general' as const, label: t('settings.menu.general') },
   { id: 'shortcuts' as const, label: t('settings.menu.shortcuts') },
+  { id: 'storage' as const, label: t('settings.menu.storage') },
 ])
 
 const languageOptions = [
@@ -106,7 +108,22 @@ async function handleVerify() {
       <DialogTitle class="sr-only">{{ t('settings.title') }}</DialogTitle>
       <DialogDescription class="sr-only">{{ t('settings.title') }}</DialogDescription>
       <!-- PC端：左右布局；高度上限 480px，横屏时不超过视口以显示滚动条 -->
-      <div class="flex h-[min(480px,calc(100vh-2rem))] min-h-0">
+      <div class="flex h-[min(480px,calc(100vh-2rem))] min-h-0 flex-col md:flex-row">
+        <nav class="flex gap-1 border-b py-2 pr-10 pl-3 md:hidden">
+          <button
+            v-for="item in menuItems"
+            :key="item.id"
+            class="rounded-md px-2 py-1.5 text-sm"
+            :class="
+              activeSection === item.id
+                ? 'bg-accent text-accent-foreground'
+                : 'text-muted-foreground'
+            "
+            @click="activeSection = item.id"
+          >
+            {{ item.label }}
+          </button>
+        </nav>
         <!-- 左侧菜单栏 -->
         <nav class="hidden min-h-0 w-40 shrink-0 flex-col border-r md:flex">
           <!-- 标题区 -->
@@ -128,6 +145,7 @@ async function handleVerify() {
                 >
                   <Settings v-if="item.id === 'general'" class="h-4 w-4" />
                   <Keyboard v-if="item.id === 'shortcuts'" class="h-4 w-4" />
+                  <HardDrive v-if="item.id === 'storage'" class="h-4 w-4" />
                   <span>{{ item.label }}</span>
                 </button>
               </li>
@@ -167,7 +185,8 @@ async function handleVerify() {
 
         <!-- 右侧内容区 -->
         <ScrollArea class="min-h-0 min-w-0 flex-1">
-          <div class="p-6">
+          <div class="p-4 md:p-6">
+            <StorageSettings v-if="activeSection === 'storage'" />
             <!-- 通用设置 -->
             <div v-show="activeSection === 'general'" class="space-y-6">
               <h3 class="mb-4 text-lg">{{ t('settings.menu.general') }}</h3>

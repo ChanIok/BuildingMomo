@@ -101,7 +101,10 @@ export function createConversationRepository(store: UseStore = defaultStore) {
     const values = clone(records)
     const meta = clone({ ...conversation, updatedAt: Date.now() })
     await transaction('readwrite', async (db) => {
-      db.put(meta, conversationKey(meta.id))
+      const key = conversationKey(meta.id)
+      // 其它标签页中尚未结束的写入不能恢复已删除的会话和附件。
+      if (!(await promisifyRequest(db.getKey(key)))) throw new AiError('storage')
+      db.put(meta, key)
       for (const value of values) db.put(value, value.id)
     })
     return meta
@@ -116,7 +119,9 @@ export function createConversationRepository(store: UseStore = defaultStore) {
       nextSequence: 0,
       ...(external ? { external } : {}),
     }
-    await save(conversation)
+    await transaction('readwrite', async (db) => {
+      db.add(conversation, conversationKey(conversation.id))
+    })
     return conversation
   }
   async function append(
@@ -222,6 +227,19 @@ export function createConversationRepository(store: UseStore = defaultStore) {
   }
   return {
     create,
+    usage: () =>
+      transaction('readonly', async (db) => {
+        const [count, assets] = await Promise.all([
+          promisifyRequest(db.count(range('conversation:'))),
+          promisifyRequest(db.getAll(range('asset:'))) as Promise<AssetRecord[]>,
+        ])
+        return { count, bytes: assets.reduce((sum, asset) => sum + asset.bytes, 0) }
+      }),
+    // records 仅存储内置对话与外部 AI 上下文；一次事务清除所有关联记录。
+    clear: () =>
+      transaction('readwrite', async (db) => {
+        db.clear()
+      }),
     save,
     append,
     load,

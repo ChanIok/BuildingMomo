@@ -136,6 +136,9 @@ export function createExternalWorkbench(options: {
       return createContext()
     },
     load,
+    reset() {
+      current = null
+    },
     async run(value: unknown, signal: AbortSignal, language = 'zh') {
       const input = externalExecuteInput.parse(value)
       const release = acquireAiExecution()

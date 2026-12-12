@@ -6,6 +6,7 @@ import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { templateCompilerOptions } from '@tresjs/core'
 import { VitePWA } from 'vite-plugin-pwa'
+import { pruneFurnitureCache } from './scripts/pruneFurnitureCache'
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
@@ -88,7 +89,7 @@ export default defineConfig(({ mode }) => {
               },
             },
             {
-              // 3D 模型：内容 hash 位于查询参数中，按版本 URL 长期缓存
+              // 家具模型按带 hash 的文件名长期缓存，地形等 GLB 也使用此缓存。
               urlPattern: ({ url }) => url.pathname.endsWith('.glb'),
               handler: 'CacheFirst',
               options: {
@@ -97,7 +98,7 @@ export default defineConfig(({ mode }) => {
             },
             {
               // 带 Hash 的材质打包
-              urlPattern: ({ url }) => url.pathname.startsWith('/assets/furniture-v2/textures/'),
+              urlPattern: ({ url }) => url.pathname.includes('/assets/furniture-v2/textures/'),
               handler: 'CacheFirst',
               options: {
                 cacheName: 'model-textures',
@@ -112,6 +113,7 @@ export default defineConfig(({ mode }) => {
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'furniture-catalog',
+                plugins: [{ cacheDidUpdate: pruneFurnitureCache }],
                 cacheableResponse: {
                   statuses: [200],
                 },

@@ -8,6 +8,28 @@ export function repository() {
   return createConversationRepository(createStore(`ai-test-${crypto.randomUUID()}`, 'records'))
 }
 
+it('clears built-in chats, MCP contexts and attachments without letting stale writes restore them', async () => {
+  const repo = repository()
+  const chat = await repo.create('Chat')
+  const external = await repo.create('MCP', { schemeId: null })
+  const image = {
+    id: `asset:${external.id}:shot`,
+    conversationId: external.id,
+    blob: new Blob(['image']),
+    bytes: 5,
+    width: 1,
+    height: 1,
+  }
+  await repo.save(external, [image])
+  expect(await repo.usage()).toEqual({ count: 2, bytes: 5 })
+  await repo.clear()
+  await expect(repo.save(external, [image])).rejects.toMatchObject({ code: 'storage' })
+  expect(await repo.load(chat.id)).toBeNull()
+  expect(await repo.load(external.id)).toBeNull()
+  expect(await repo.read(image.id)).toBeUndefined()
+  expect(await repo.usage()).toEqual({ count: 0, bytes: 0 })
+})
+
 it('allocates ordered messages transactionally, lists global conversations and loads ordered records without assets', async () => {
   const repo = repository()
   const conversation = await repo.create('House')
