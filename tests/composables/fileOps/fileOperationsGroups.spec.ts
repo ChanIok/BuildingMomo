@@ -89,6 +89,28 @@ async function setup() {
   return { store, scheme, ops, settings: useSettingsStore() }
 }
 
+it('duplicates the requested tab as an independent local scheme with its group and view data', async () => {
+  const { store, scheme, ops } = await setup()
+  setGroupNames(scheme, [[7, 'Walls']])
+  scheme.groupOrigins.value = new Map([[7, scheme.items.value[0]!.internalId]])
+  scheme.currentViewConfig.value = { x: 1, y: 2, scale: 3 }
+  store.createScheme('another tab')
+  const id = ops.duplicateScheme(scheme.id)
+  const copy = store.activeScheme!
+  expect(copy.id).toBe(id)
+  expect(copy.id).not.toBe(scheme.id)
+  expect(copy.source.value).toBe('local')
+  expect(copy.history.value).toBeUndefined()
+  expect(copy.items.value).toEqual(scheme.items.value)
+  expect(copy.items.value[0]!.extra).not.toBe(scheme.items.value[0]!.extra)
+  expect(copy.groupOrigins.value).toEqual(scheme.groupOrigins.value)
+  expect(copy.groupOrigins.value).not.toBe(scheme.groupOrigins.value)
+  expect(copy.collectionTree.value).toEqual(scheme.collectionTree.value)
+  expect(copy.collectionTree.value).not.toBe(scheme.collectionTree.value)
+  expect(copy.currentViewConfig.value).toEqual(scheme.currentViewConfig.value)
+  expect(copy.currentViewConfig.value).not.toBe(scheme.currentViewConfig.value)
+})
+
 it('binds validation and serialization to the original items before asynchronous resource initialization', async () => {
   const { store, scheme } = await setup()
   const items = scheme.items.value

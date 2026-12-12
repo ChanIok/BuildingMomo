@@ -10,22 +10,27 @@ export const SCHEME_HISTORY_ROOT_DIR_NAME = 'BuildingMomo'
 /**
  * 单个方案的历史文件。
  *
- * `schemeId` 是稳定的文件名来源：从历史打开时用文件里记录的 schemeId 重建方案，
- * 保证再次写入仍然命中同一个文件（见 lib/schemeHistory.ts 的 schemeHistoryFileName）。
+ * 同一方案的轮换文件共享 schemeId；打开旧备份时另外分配新方案 id。
  */
 export interface SchemeHistoryFile extends ArchivedSchemeSnapshot {
   version: number
   schemeId: string
   source: SchemeSource
   updatedAt: number
+  /** 旧版单文件没有此字段，以 updatedAt 作为起点。 */
+  slotStartedAt?: number
 }
 
 /** 面板展示用的一条历史记录。 */
-export interface SchemeHistoryEntry {
+export interface SchemeHistorySlot {
+  slotStartedAt: number
   fileName: string
   schemeId: string
   name: string
   itemCount: number
   updatedAt: number
-  size: number
+}
+
+export interface SchemeHistoryEntry extends SchemeHistorySlot {
+  backups: SchemeHistorySlot[]
 }

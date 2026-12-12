@@ -123,6 +123,19 @@ describe('selectSchemeHistoryToPrune', () => {
     ).toEqual([])
   })
 
+  it('轮换备份不占方案名额，随方案一起淘汰', () => {
+    const files = [
+      { fileName: 'a.json', updatedAt: now - 100 * DAY },
+      { fileName: 'a~1.json', updatedAt: now },
+      { fileName: 'b.json', updatedAt: now - DAY },
+      { fileName: 'b~1.json', updatedAt: now - 2 * DAY },
+    ]
+    expect(selectSchemeHistoryToPrune(files, now, { maxCount: 1, maxAgeMs: 90 * DAY })).toEqual([
+      'b.json',
+      'b~1.json',
+    ])
+  })
+
   it('不修改传入的数组', () => {
     const candidates = [
       { fileName: 'a.json', updatedAt: now - DAY },

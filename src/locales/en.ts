@@ -407,6 +407,8 @@ export const enLocale = {
   },
   // Scheme
   scheme: {
+    duplicate: 'Duplicate',
+    copyName: '{name} copy',
     defaultName: 'Scheme {n}',
     unnamed: 'Unnamed Scheme',
     title: 'Scheme Settings',
@@ -1000,7 +1002,6 @@ export const enLocale = {
     chooseAnotherDirectory: 'Choose Another Game Folder',
     clickToStart: 'Link Game Folder',
     clickToStartTip: 'Watch for updates',
-    monitoring: 'Watching game saves',
     stop: 'Stop Watching',
     history: {
       title: 'Scheme History',
@@ -1016,6 +1017,10 @@ export const enLocale = {
       minutesAgo: '{n}m ago',
       hoursAgo: '{n}h ago',
       daysAgo: '{n}d ago',
+      back: 'Back to scheme history',
+      latest: 'Latest state',
+      backups: 'Backups',
+      openCopy: 'Open as a copy',
       tooltipMonitoringButton: 'View scheme history',
       noFiles: 'No game saves detected yet',
       current: 'Current scheme',

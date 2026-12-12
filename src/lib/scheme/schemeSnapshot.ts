@@ -1,6 +1,23 @@
+import { toRaw } from 'vue'
+import type { ArchivedSchemeSnapshot } from '@/types/archive'
 import type { HomeScheme } from '@/types/editor'
 import type { SharedSchemeSnapshot } from '@/types/cloudScheme'
 import { collectionTreesEqual, readCollectionTree } from './collectionTree'
+
+export function buildArchivedSchemeSnapshot(scheme: HomeScheme): ArchivedSchemeSnapshot {
+  // 方案集保存的是工作区快照，而不是游戏导出 JSON。
+  // 这样重新打开时才能恢复组原点、视图状态等编辑信息。
+  return {
+    name: scheme.name.value,
+    filePath: scheme.filePath.value,
+    lastModified: scheme.lastModified.value,
+    items: toRaw(scheme.items.value),
+    currentViewConfig: structuredClone(toRaw(scheme.currentViewConfig.value)),
+    viewState: structuredClone(toRaw(scheme.viewState.value)),
+    collectionTree: structuredClone(scheme.collectionTree.value),
+    groupOrigins: Array.from(toRaw(scheme.groupOrigins.value).entries()),
+  }
+}
 
 // 仅比较 JSON 数据内容，不把对象属性顺序视为修改。
 function jsonContentEqual(a: unknown, b: unknown): boolean {

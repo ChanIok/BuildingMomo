@@ -25,6 +25,7 @@ import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { AnchoredHint } from '@/components/ui/anchored-hint'
+import type { SchemeHistorySlot } from '@/types/schemeHistory'
 import { useCommandStore } from '@/stores/commandStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useTabStore } from '@/stores/tabStore'
@@ -40,7 +41,7 @@ import {
   FolderKey,
   History,
   ChevronDown,
-  Radio,
+  ChevronLeft,
   Download,
   Trash2,
   CopyPlus,
@@ -179,6 +180,38 @@ const schemeHistory = computed(() => {
     return { record, tabId, current, status }
   })
 })
+const backupSchemeId = ref<string>()
+const backupScheme = computed(() =>
+  schemeHistory.value.find(({ record }) => record.schemeId === backupSchemeId.value)
+)
+const backupBackButton = ref<HTMLButtonElement>()
+let backupTrigger: HTMLElement | null = null
+
+async function showBackups(schemeId: string, event: MouseEvent) {
+  backupTrigger = event.currentTarget as HTMLElement
+  backupSchemeId.value = schemeId
+  await nextTick()
+  backupBackButton.value?.focus()
+}
+
+async function hideBackups() {
+  backupSchemeId.value = undefined
+  await nextTick()
+  backupTrigger?.focus()
+}
+
+async function openBackup(slot: SchemeHistorySlot) {
+  watchHistoryOpen.value = false
+  await commandStore.fileOps.openSchemeHistory(slot.fileName, slot.updatedAt)
+}
+
+function formatBackupTime(timestamp: number) {
+  const date = new Date(timestamp)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const day = [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-')
+  return `${day}  ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 const schemeHistoryLoading = computed(() => commandStore.fileOps.schemeHistoryLoading)
 const schemeHistoryAvailable = computed(() => commandStore.fileOps.schemeHistoryAvailable)
 const showWatchButton = computed(
@@ -243,6 +276,9 @@ watch(isToolbarPopoverOpen, (open) => {
 watch(watchHistoryOpen, (open) => {
   if (open) {
     void commandStore.fileOps.loadSchemeHistory()
+  } else {
+    backupSchemeId.value = undefined
+    backupTrigger = null
   }
 })
 
@@ -869,6 +905,11 @@ watch(
                   {{ t('common.rename') }}
                 </ContextMenuItem>
                 <ContextMenuSeparator />
+                <ContextMenuItem
+                  @click="tab.schemeId && commandStore.fileOps.duplicateScheme(tab.schemeId)"
+                >
+                  {{ t('scheme.duplicate') }}
+                </ContextMenuItem>
                 <ContextMenuItem :disabled="!watchState.isActive" @click="handleArchiveTab(tab)">
                   {{ t('archive.archiveToSet') }}
                 </ContextMenuItem>
@@ -987,7 +1028,44 @@ watch(
             {{ t('watchMode.history.tooltipMonitoringButton') }}
           </AnchoredHint>
           <PopoverContent class="w-80 max-w-[calc(100vw-1rem)] p-0" align="end" :side-offset="10">
-            <div class="flex flex-col">
+            <div v-if="backupScheme" class="p-2">
+              <button
+                ref="backupBackButton"
+                class="flex w-full cursor-default items-center gap-1 rounded-md px-1.5 py-2 text-xs font-medium hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                :aria-label="t('watchMode.history.back')"
+                @click="hideBackups"
+              >
+                <ChevronLeft class="size-4 shrink-0 text-muted-foreground" />
+                <span class="truncate">{{ backupScheme.record.name || t('scheme.unnamed') }}</span>
+              </button>
+              <button
+                class="flex w-full cursor-default items-center justify-between rounded-md px-2 py-2 text-xs hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                @click="handleOpenFromHistory(backupScheme.record.fileName, backupScheme.tabId)"
+              >
+                <span class="flex items-center gap-2">
+                  <span v-if="backupScheme.tabId" class="size-1.5 rounded-full bg-emerald-500" />
+                  {{ t('watchMode.history.latest') }}
+                </span>
+                <span class="text-muted-foreground">
+                  {{ t('watchMode.history.itemCount', { n: backupScheme.record.itemCount }) }}
+                </span>
+              </button>
+              <div class="mx-2 mt-1 border-t pt-3 pb-1 text-xs text-muted-foreground">
+                {{ t('watchMode.history.backups') }} · {{ t('watchMode.history.openCopy') }}
+              </div>
+              <button
+                v-for="slot in backupScheme.record.backups"
+                :key="slot.fileName"
+                class="flex w-full cursor-default items-center justify-between rounded-md px-2 py-2 text-xs tabular-nums hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                @click="openBackup(slot)"
+              >
+                <span class="whitespace-pre">{{ formatBackupTime(slot.updatedAt) }}</span>
+                <span class="text-muted-foreground">
+                  {{ t('watchMode.history.itemCount', { n: slot.itemCount }) }}
+                </span>
+              </button>
+            </div>
+            <div v-show="!backupScheme" class="flex flex-col">
               <!-- 顶部操作栏 -->
               <div class="flex items-center justify-between gap-2 p-3 pb-0">
                 <Button
@@ -1016,8 +1094,8 @@ watch(
               </p>
 
               <!-- 方案历史列表 -->
-              <ScrollArea class="max-h-64">
-                <div class="p-2">
+              <ScrollArea class="my-2 max-h-64">
+                <div class="px-2">
                   <div
                     v-if="schemeHistoryLoading && schemeHistory.length === 0"
                     class="px-4 py-8 text-center text-xs text-muted-foreground"
@@ -1038,7 +1116,7 @@ watch(
                   </div>
                   <div
                     v-for="{ record, tabId, current, status } in schemeHistory"
-                    :key="record.fileName"
+                    :key="record.schemeId"
                     class="group relative rounded-md"
                     :class="
                       current
@@ -1064,30 +1142,42 @@ watch(
                       </span>
                       <span
                         class="min-w-6 shrink-0 text-right text-muted-foreground group-focus-within:opacity-0 group-hover:opacity-0"
+                        :class="{ 'min-w-12': record.backups.length }"
                       >
                         · {{ formatRelativeTime(record.updatedAt) }}
                       </span>
                     </button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      class="pointer-events-none absolute top-1/2 right-1 size-6 -translate-y-1/2 cursor-default text-muted-foreground opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 hover:text-destructive"
-                      :title="t('common.delete')"
-                      :aria-label="t('common.delete') + ' ' + (record.name || t('scheme.unnamed'))"
-                      @click="commandStore.fileOps.deleteSchemeHistory(record.fileName)"
+                    <div
+                      class="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 text-muted-foreground opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
                     >
-                      <X class="size-3.5" />
-                    </Button>
+                      <Button
+                        v-if="record.backups.length"
+                        variant="ghost"
+                        size="icon"
+                        class="size-6 cursor-default"
+                        :title="t('watchMode.history.backups')"
+                        :aria-label="t('watchMode.history.backups') + ' ' + record.name"
+                        @click="showBackups(record.schemeId, $event)"
+                      >
+                        <History class="size-3.5" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        class="size-6 cursor-default hover:text-destructive"
+                        :title="t('common.delete')"
+                        :aria-label="
+                          t('common.delete') + ' ' + (record.name || t('scheme.unnamed'))
+                        "
+                        @click="commandStore.fileOps.deleteSchemeHistory(record.schemeId)"
+                      >
+                        <X class="size-3.5" />
+                      </Button>
+                    </div>
                   </div>
                 </div>
                 <ScrollBar orientation="vertical" />
               </ScrollArea>
-              <div
-                class="flex items-center gap-1.5 border-t px-3 py-2 text-xs text-muted-foreground"
-              >
-                <Radio class="size-3.5" />
-                {{ t('watchMode.monitoring') }}
-              </div>
             </div>
           </PopoverContent>
         </Popover>

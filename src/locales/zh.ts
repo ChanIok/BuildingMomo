@@ -371,6 +371,8 @@ export const zhLocale = {
   },
   // 方案相关
   scheme: {
+    duplicate: '创建副本',
+    copyName: '{name} 副本',
     defaultName: '方案 {n}',
     unnamed: '未命名方案',
     title: '方案设置',
@@ -951,7 +953,6 @@ export const zhLocale = {
     chooseAnotherDirectory: '重新选择游戏目录',
     clickToStart: '选择游戏目录',
     clickToStartTip: '监控存档变动',
-    monitoring: '正在监控游戏存档',
     stop: '停止监控',
     history: {
       title: '方案历史',
@@ -967,6 +968,10 @@ export const zhLocale = {
       minutesAgo: '{n} 分钟前',
       hoursAgo: '{n} 小时前',
       daysAgo: '{n} 天前',
+      back: '返回方案历史',
+      latest: '最新状态',
+      backups: '历史备份',
+      openCopy: '以副本打开',
       tooltipMonitoringButton: '查看方案历史',
       noFiles: '尚未检测到可读取的游戏存档',
       current: '当前方案',

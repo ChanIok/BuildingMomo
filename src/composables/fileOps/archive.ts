@@ -1,4 +1,5 @@
-import { ref, toRaw } from 'vue'
+import { ref } from 'vue'
+import { buildArchivedSchemeSnapshot } from '@/lib/scheme/schemeSnapshot'
 import type { useEditorStore } from '@/stores/editorStore'
 import type { useNotification } from '@/composables/app/useNotification'
 import type {
@@ -7,7 +8,6 @@ import type {
   ArchiveIndexFile,
   ArchiveState,
   ArchivedSchemeFile,
-  ArchivedSchemeSnapshot,
 } from '@/types/archive'
 import {
   ARCHIVE_DEFAULT_GROUP_ID,
@@ -125,23 +125,6 @@ function normalizeArchiveIndex(raw: unknown, defaultGroupName: string): ArchiveI
     updatedAt: typeof source.updatedAt === 'number' ? source.updatedAt : Date.now(),
     groups,
     entries,
-  }
-}
-
-function buildArchivedSchemeSnapshot(
-  scheme: ReturnType<typeof useEditorStore>['schemes'][number]
-): ArchivedSchemeSnapshot {
-  // 方案集保存的是工作区快照，而不是游戏导出 JSON。
-  // 这样重新打开时才能恢复组原点、视图状态等编辑信息。
-  return {
-    name: scheme.name.value,
-    filePath: scheme.filePath.value,
-    lastModified: scheme.lastModified.value,
-    items: toRaw(scheme.items.value),
-    currentViewConfig: toRaw(scheme.currentViewConfig.value),
-    viewState: toRaw(scheme.viewState.value),
-    collectionTree: structuredClone(scheme.collectionTree.value),
-    groupOrigins: Array.from(toRaw(scheme.groupOrigins.value).entries()),
   }
 }
 

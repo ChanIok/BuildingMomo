@@ -5,9 +5,11 @@ import type { useEditorStore } from '@/stores/editorStore'
 import type { useSettingsStore } from '@/stores/settingsStore'
 import type { useNotification } from '@/composables/app/useNotification'
 import { SCHEME_HISTORY_DIR_NAME, SCHEME_HISTORY_ROOT_DIR_NAME } from '@/types/schemeHistory'
-import type { SchemeHistoryEntry } from '@/types/schemeHistory'
+import type { SchemeHistoryEntry, SchemeHistorySlot } from '@/types/schemeHistory'
 import {
   buildSchemeHistoryFile,
+  historyBaseName,
+  nextHistorySlot,
   parseSchemeHistoryFile,
   schemeHistoryFileName,
   selectSchemeHistoryToPrune,
@@ -19,8 +21,8 @@ type TranslateFn = (key: string, params?: Record<string, string | number>) => st
 const WRITE_THROTTLE_MS = 30_000
 /** 后台检查脏方案的间隔 */
 const FLUSH_INTERVAL_MS = 10_000
-/** 历史文件条数上限 */
-const MAX_HISTORY_FILES = 100
+/** 历史方案数上限（备份不单独计数） */
+const MAX_HISTORY_SCHEMES = 100
 /** 历史文件保留期限 */
 const MAX_HISTORY_AGE_MS = 90 * 24 * 60 * 60 * 1000
 
@@ -35,8 +37,8 @@ interface CreateSchemeHistoryOpsParams {
 /**
  * 方案历史：把「被编辑过的方案」按方案为单位写入 BuildingMomo/history 目录。
  *
- * 与 IndexedDB 工作台快照的区别：这份备份在用户自己的磁盘上，且每个方案只有一份文件，
- * 编辑即覆写（受节流限制）。它只作为兜底，不追求实时性。
+ * 每个方案至多四个槽位。继续编辑满半小时后，下一次正常写入改用下一槽位，
+ * 上一槽位自然成为历史备份，不额外复制整份方案。
  *
  * 两条写入保护：
  * - 空方案不写：避免一次空状态把磁盘上唯一一份兜底冲掉。
@@ -53,14 +55,31 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
   const dirtySchemeIds = new Set<string>()
   /** 需要绕过节流的方案：改名等低频显式操作，写完立即从本集合移除 */
   const urgentSchemeIds = new Set<string>()
+  const editedIds = new Set<string>()
   const lastWriteAt = new Map<string, number>()
   /** schemeId → 上次成功写入的内容，用于跳过无变化的重复写入 */
   const writtenState = new Map<
     string,
-    { items: AppItem[]; name: string; filePath?: string; collectionTree: CollectionTree }
+    {
+      items: AppItem[]
+      name: string
+      filePath?: string
+      collectionTree: CollectionTree
+      groupOrigins: Map<number, string>
+      latest: SchemeHistorySlot
+    }
   >()
 
-  let isWriting = false
+  // 文件名在轮换后会被复用，列表读取、写入和清理不能交错。
+  let pendingIO = Promise.resolve()
+  function enqueue(task: () => Promise<void>) {
+    pendingIO = pendingIO.then(task, task)
+    return pendingIO
+  }
+
+  let listLoaded = false
+  let currentRoot: FileSystemDirectoryHandle | null = null
+  const summaries = new Map<string, { mtime: number; slot: SchemeHistorySlot }>()
   let flushTimer: number | null = null
   let itemsWatcher: WatchStopHandle | null = null
 
@@ -80,6 +99,15 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     if (!rootDirHandle) {
       isDirectoryAvailable.value = false
       return null
+    }
+
+    if (rootDirHandle !== currentRoot) {
+      currentRoot = rootDirHandle
+      listLoaded = false
+      summaries.clear()
+      writtenState.clear()
+      lastWriteAt.clear()
+      entries.value = []
     }
 
     const options = getPermissionOptions()
@@ -113,7 +141,8 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
    * immediate 用于低频显式操作（改名、导入）：内容没变或是第一次进入工作台，
    * 等 30 秒节流没有必要。
    */
-  function markDirty(schemeId: string, immediate = false) {
+  function markDirty(schemeId: string, immediate = false, edited = true) {
+    if (edited) editedIds.add(schemeId)
     dirtySchemeIds.add(schemeId)
     if (!immediate) return
 
@@ -127,23 +156,73 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
    * 这些方案此前在磁盘上没有备份，立即写一份；后续编辑走正常的变更检测。
    */
   function markImported(schemeId: string) {
-    markDirty(schemeId, true)
+    markDirty(schemeId, true, false)
   }
 
-  /**
-   * 写入成功后同步内存里的面板条目，已展开的面板无需重新读盘。
-   * size 只在条目确实存在于列表时才会被计算：算它需要把整份内容再复制一遍，
-   * 而绝大多数写入发生时面板是关着的，没必要付这个代价。
-   */
-  function syncEntry(entry: Omit<SchemeHistoryEntry, 'size'>, getSize: () => number) {
-    const index = entries.value.findIndex((item) => item.fileName === entry.fileName)
-    // 列表尚未加载过时不追加，等面板打开时统一从磁盘读取
-    if (index === -1) return
+  /** 只缓存摘要，避免反复解析未变化的完整家具列表。 */
+  async function readSlot(handle: FileSystemFileHandle): Promise<SchemeHistorySlot | null> {
+    const file = await handle.getFile()
+    const cached = summaries.get(handle.name)
+    if (cached?.mtime === file.lastModified) return cached.slot
 
-    const next = [...entries.value]
-    next[index] = { ...entry, size: getSize() }
-    next.sort((left, right) => right.updatedAt - left.updatedAt)
-    entries.value = next
+    const content = await file.text()
+    try {
+      const data = parseSchemeHistoryFile(JSON.parse(content))
+      if (!data) return null
+      const slot = {
+        schemeId: data.schemeId,
+        fileName: handle.name,
+        name: data.name,
+        itemCount: data.items.length,
+        updatedAt: data.updatedAt,
+        slotStartedAt: data.slotStartedAt ?? data.updatedAt,
+      }
+      summaries.set(handle.name, { mtime: file.lastModified, slot })
+      return slot
+    } catch (error) {
+      console.warn(`[SchemeHistory] Invalid file ${handle.name}:`, error)
+      return null
+    }
+  }
+
+  async function readEntries(directory: FileSystemDirectoryHandle, schemeId?: string) {
+    const baseName = schemeId && schemeHistoryFileName(schemeId)
+    const groups = new Map<string, SchemeHistorySlot[]>()
+    for await (const handle of (directory as any).values()) {
+      if (handle.kind !== 'file' || !handle.name.toLowerCase().endsWith('.json')) continue
+      if (baseName && historyBaseName(handle.name) !== baseName) continue
+
+      try {
+        const slot = await readSlot(handle)
+        if (!slot) continue
+        const slots = groups.get(slot.schemeId) ?? []
+        slots.push(slot)
+        groups.set(slot.schemeId, slots)
+      } catch (error) {
+        // 列表中跳过不可读文件；写入前无法确定最新槽位时则保留原文件，稍后重试。
+        if (schemeId) throw error
+        console.warn(`[SchemeHistory] Failed to read ${handle.name}:`, error)
+      }
+    }
+    const result: SchemeHistoryEntry[] = []
+    for (const slots of groups.values()) {
+      slots.sort((a, b) => b.updatedAt - a.updatedAt)
+      result.push({ ...slots[0]!, backups: slots.slice(1) })
+    }
+    return result.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  function syncEntry(latest: SchemeHistorySlot) {
+    if (!listLoaded) return
+    const entry = entries.value.find((item) => item.schemeId === latest.schemeId)
+    if (entry) {
+      const { backups, ...old } = entry
+      const next = [old, ...backups].filter((slot) => slot.fileName !== latest.fileName)
+      Object.assign(entry, latest, { backups: next })
+    } else {
+      entries.value.push({ ...latest, backups: [] })
+    }
+    entries.value.sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
   async function writeScheme(
@@ -151,13 +230,15 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     historyDirHandle: FileSystemDirectoryHandle,
     now: number
   ): Promise<void> {
+    const edited = editedIds.delete(schemeId)
     dirtySchemeIds.delete(schemeId)
     urgentSchemeIds.delete(schemeId)
 
     const scheme = editorStore.getSchemeById(schemeId)
     if (!scheme) return
     // 云方案的权威数据在服务端，不进本地历史
-    if (scheme.source.value === 'cloud') return
+    const source = scheme.source.value
+    if (source === 'cloud') return
 
     const items = toRaw(scheme.items.value) as AppItem[]
     // 空方案不写：一次空状态不能把磁盘上唯一一份兜底冲掉
@@ -166,56 +247,73 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     const name = scheme.name.value
     const filePath = scheme.filePath.value
     const collectionTree = scheme.collectionTree.value
+    const groupOrigins = scheme.groupOrigins.value
     const previous = writtenState.get(schemeId)
     if (
       previous &&
       previous.items === items &&
       previous.collectionTree === collectionTree &&
+      previous.groupOrigins === groupOrigins &&
       previous.name === name &&
       previous.filePath === filePath
     ) {
       return
     }
 
-    const fileName = schemeHistoryFileName(schemeId)
-    const content = JSON.stringify(
-      buildSchemeHistoryFile(
+    try {
+      const latest = previous?.latest ?? (await readEntries(historyDirHandle, schemeId))[0]
+      const { fileName, slotStartedAt } = nextHistorySlot(schemeId, latest, now, edited)
+      const snapshot = buildSchemeHistoryFile(
         {
           schemeId,
-          source: scheme.source.value,
+          source,
           name,
           filePath,
           lastModified: scheme.lastModified.value,
           items,
-          currentViewConfig: toRaw(scheme.currentViewConfig.value) ?? undefined,
-          viewState: toRaw(scheme.viewState.value) ?? undefined,
-          collectionTree: scheme.collectionTree.value,
-          groupOrigins: new Map(toRaw(scheme.groupOrigins.value)),
+          currentViewConfig: toRaw(scheme.currentViewConfig.value),
+          viewState: toRaw(scheme.viewState.value),
+          collectionTree,
+          groupOrigins,
         },
-        now
+        now,
+        slotStartedAt
       )
-    )
-
-    try {
+      const content = JSON.stringify(snapshot)
       const fileHandle = await historyDirHandle.getFileHandle(fileName, { create: true })
       const writable = await fileHandle.createWritable()
       await writable.write(content)
       await writable.close()
-      writtenState.set(schemeId, { items, name, filePath, collectionTree })
+      const slot = {
+        fileName,
+        slotStartedAt,
+        schemeId,
+        name,
+        itemCount: items.length,
+        updatedAt: now,
+      }
+      summaries.delete(fileName)
+      writtenState.set(schemeId, {
+        items,
+        name,
+        filePath,
+        collectionTree,
+        groupOrigins,
+        latest: slot,
+      })
       lastWriteAt.set(schemeId, now)
-      syncEntry(
-        {
-          fileName,
-          schemeId,
-          name,
-          itemCount: items.length,
-          updatedAt: now,
-        },
-        () => new Blob([content]).size
-      )
+      syncEntry(slot)
     } catch (error) {
-      console.warn(`[SchemeHistory] Failed to write ${fileName}:`, error)
+      dirtySchemeIds.add(schemeId)
+      if (edited) editedIds.add(schemeId)
+      console.warn(`[SchemeHistory] Failed to write ${schemeId}:`, error)
     }
+  }
+
+  function forgetScheme(schemeId: string) {
+    writtenState.delete(schemeId)
+    lastWriteAt.delete(schemeId)
+    entries.value = entries.value.filter((entry) => entry.schemeId !== schemeId)
   }
 
   /** 按条数与期限淘汰旧文件。用 mtime 排序，避免为淘汰去读文件内容。 */
@@ -232,13 +330,21 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
       }
 
       const toDelete = selectSchemeHistoryToPrune(candidates, Date.now(), {
-        maxCount: MAX_HISTORY_FILES,
+        maxCount: MAX_HISTORY_SCHEMES,
         maxAgeMs: MAX_HISTORY_AGE_MS,
       })
       if (toDelete.length === 0) return
 
       for (const fileName of toDelete) {
-        await (historyDirHandle as any).removeEntry(fileName)
+        await historyDirHandle.removeEntry(fileName)
+        summaries.delete(fileName)
+      }
+      const removed = new Set(toDelete)
+      for (const entry of entries.value) {
+        if (removed.has(entry.fileName)) forgetScheme(entry.schemeId)
+      }
+      for (const [id, state] of writtenState) {
+        if (removed.has(state.latest.fileName)) forgetScheme(id)
       }
       console.log(`[SchemeHistory] Pruned ${toDelete.length} old files`)
     } catch (error) {
@@ -250,8 +356,11 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
    * 写入所有到点的脏方案。
    * force 为 true 时忽略节流，用于切标签、关页面等「最后再落一次」的时机。
    */
-  async function flush(force = false): Promise<void> {
-    if (isWriting) return
+  function flush(force = false) {
+    return enqueue(() => flushPending(force))
+  }
+
+  async function flushPending(force: boolean) {
     if (!settingsStore.settings.enableAutoSave) return
     if (dirtySchemeIds.size === 0) return
 
@@ -267,20 +376,20 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     const historyDirHandle = await getHistoryDirHandle('silent')
     if (!historyDirHandle) return
 
-    isWriting = true
-    try {
-      for (const schemeId of pending) {
-        await writeScheme(schemeId, historyDirHandle, now)
-      }
-      await prune(historyDirHandle)
-    } finally {
-      isWriting = false
+    // 只有首次写入可能增加方案数；常规覆盖不必反复扫描整个目录。
+    let shouldPrune = false
+    for (const schemeId of pending) {
+      const firstWrite = !writtenState.has(schemeId)
+      await writeScheme(schemeId, historyDirHandle, now)
+      if (firstWrite && writtenState.has(schemeId)) shouldPrune = true
     }
+    if (shouldPrune) await prune(historyDirHandle)
   }
 
   /** 列出历史文件，按更新时间倒序。面板打开时调用。 */
   async function loadHistoryList(): Promise<void> {
     isLoading.value = true
+    listLoaded = false
     try {
       const historyDirHandle = await getHistoryDirHandle('interactive')
       if (!historyDirHandle) {
@@ -288,38 +397,8 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
         return
       }
 
-      const handles: FileSystemFileHandle[] = []
-      for await (const dirEntry of (historyDirHandle as any).values()) {
-        if (dirEntry.kind !== 'file') continue
-        const fileName = String(dirEntry.name || '')
-        if (!fileName.toLowerCase().endsWith('.json')) continue
-        handles.push(dirEntry as FileSystemFileHandle)
-      }
-
-      const parsed = await Promise.all(
-        handles.map(async (handle): Promise<SchemeHistoryEntry | null> => {
-          try {
-            const file = await handle.getFile()
-            const historyFile = parseSchemeHistoryFile(JSON.parse(await file.text()))
-            if (!historyFile) return null
-            return {
-              fileName: handle.name,
-              schemeId: historyFile.schemeId,
-              name: historyFile.name,
-              itemCount: historyFile.items.length,
-              updatedAt: historyFile.updatedAt,
-              size: file.size,
-            }
-          } catch (error) {
-            console.warn(`[SchemeHistory] Failed to read ${handle.name}:`, error)
-            return null
-          }
-        })
-      )
-
-      entries.value = parsed
-        .filter((entry): entry is SchemeHistoryEntry => entry !== null)
-        .sort((left, right) => right.updatedAt - left.updatedAt)
+      entries.value = await readEntries(historyDirHandle)
+      listLoaded = true
     } catch (error) {
       console.warn('[SchemeHistory] Failed to list history:', error)
       entries.value = []
@@ -328,11 +407,8 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     }
   }
 
-  /**
-   * 用历史文件打开一个新方案（新建标签）。
-   * 复用文件里记录的 schemeId，让后续编辑仍然覆写同一个文件，而不是每恢复一次就多一份。
-   */
-  async function openHistoryFile(fileName: string): Promise<void> {
+  /** 最新状态复用原方案，历史备份以独立副本打开，单纯查看不会标脏。 */
+  async function openHistoryFile(fileName: string, backupTime?: number): Promise<void> {
     const historyDirHandle = await getHistoryDirHandle('interactive')
     if (!historyDirHandle) {
       notification.warning(t('fileOps.schemeHistory.noPermission'))
@@ -344,24 +420,19 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
       const historyFile = parseSchemeHistoryFile(
         JSON.parse(await (await fileHandle.getFile()).text())
       )
-      if (!historyFile) {
+      // 面板打开期间该槽位可能已经轮换，不可把新内容误当成所选备份。
+      if (!historyFile || (backupTime !== undefined && historyFile.updatedAt !== backupTime)) {
         notification.error(t('fileOps.schemeHistory.readFailed'))
         return
       }
 
-      editorStore.openArchivedSchemeSnapshot(
-        {
-          name: historyFile.name,
-          filePath: historyFile.filePath,
-          lastModified: historyFile.lastModified,
-          items: historyFile.items,
-          currentViewConfig: historyFile.currentViewConfig,
-          viewState: historyFile.viewState,
-          collectionTree: historyFile.collectionTree,
-          groupOrigins: historyFile.groupOrigins,
-        },
-        { schemeId: historyFile.schemeId, archiveName: historyFile.name }
-      )
+      if (backupTime !== undefined) {
+        editorStore.openArchivedSchemeSnapshot(historyFile, {
+          archiveName: t('scheme.copyName', { name: historyFile.name || t('scheme.unnamed') }),
+        })
+      } else {
+        editorStore.openArchivedSchemeSnapshot(historyFile, { schemeId: historyFile.schemeId })
+      }
     } catch (error: any) {
       console.error('[SchemeHistory] Failed to open history file:', error)
       notification.error(
@@ -370,40 +441,27 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     }
   }
 
-  /** 删除单条历史文件（用户显式操作）。 */
-  async function deleteHistoryFile(fileName: string): Promise<void> {
-    const historyDirHandle = await getHistoryDirHandle('interactive')
-    if (!historyDirHandle) return
-
-    try {
-      const removed = entries.value.find((entry) => entry.fileName === fileName)
-      await (historyDirHandle as any).removeEntry(fileName)
-      if (removed) {
-        writtenState.delete(removed.schemeId)
-        lastWriteAt.delete(removed.schemeId)
-      }
-      entries.value = entries.value.filter((entry) => entry.fileName !== fileName)
-    } catch (error) {
-      console.error('[SchemeHistory] Failed to delete history file:', error)
-      notification.error(t('fileOps.schemeHistory.deleteFailed'))
-    }
-  }
-
-  /** 清空全部历史文件。 */
-  async function clearHistory(): Promise<void> {
-    const historyDirHandle = await getHistoryDirHandle('interactive')
-    if (!historyDirHandle) return
+  /** 单条删除和清空都以方案为单位；先删旧备份，最后删最新状态。 */
+  async function deleteHistory(schemeId?: string): Promise<void> {
+    const directory = await getHistoryDirHandle('interactive')
+    if (!directory) return
 
     try {
       for (const entry of entries.value) {
-        await (historyDirHandle as any).removeEntry(entry.fileName)
+        if (schemeId && entry.schemeId !== schemeId) continue
+        for (const slot of [...entry.backups, entry]) {
+          await directory.removeEntry(slot.fileName)
+          summaries.delete(slot.fileName)
+        }
+        forgetScheme(entry.schemeId)
+        dirtySchemeIds.delete(entry.schemeId)
+        urgentSchemeIds.delete(entry.schemeId)
+        editedIds.delete(entry.schemeId)
       }
-      writtenState.clear()
-      lastWriteAt.clear()
-      entries.value = []
     } catch (error) {
-      console.error('[SchemeHistory] Failed to clear history:', error)
+      console.error('[SchemeHistory] Failed to delete history:', error)
       notification.error(t('fileOps.schemeHistory.deleteFailed'))
+      await loadHistoryList()
     }
   }
 
@@ -426,6 +484,7 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
           id: scheme.id,
           items: scheme.items.value,
           collectionTree: scheme.collectionTree.value,
+          groupOrigins: scheme.groupOrigins.value,
           name: scheme.name.value,
           filePath: scheme.filePath.value,
         })),
@@ -440,11 +499,12 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
           if (before.items !== entry.items) {
             markDirty(entry.id)
           } else if (
-            before.name !== entry.name ||
-            before.filePath !== entry.filePath ||
-            before.collectionTree !== entry.collectionTree
+            before.collectionTree !== entry.collectionTree ||
+            before.groupOrigins !== entry.groupOrigins
           ) {
             markDirty(entry.id, true)
+          } else if (before.name !== entry.name || before.filePath !== entry.filePath) {
+            markDirty(entry.id, true, false)
           }
         }
       }
@@ -477,9 +537,10 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     markDirty,
     markImported,
     flushNow: flush,
-    loadHistoryList,
-    openHistoryFile,
-    deleteHistoryFile,
-    clearHistory,
+    loadHistoryList: () => enqueue(loadHistoryList),
+    openHistoryFile: (fileName: string, backupTime?: number) =>
+      enqueue(() => openHistoryFile(fileName, backupTime)),
+    deleteHistoryFile: (schemeId: string) => enqueue(() => deleteHistory(schemeId)),
+    clearHistory: () => enqueue(() => deleteHistory()),
   }
 }

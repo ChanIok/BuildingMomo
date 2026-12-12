@@ -14,6 +14,7 @@ import { createWatchModeOps } from './watchMode'
 import { createArchiveOps } from './archive'
 import { createSchemeHistoryOps } from './schemeHistory'
 import { createGameImportOps } from './gameImport'
+import { buildArchivedSchemeSnapshot } from '@/lib/scheme/schemeSnapshot'
 import { serializeBuildData } from '@/lib/scheme/gameDataFormat'
 import { getSafeScaleRange } from '@/lib/transform/scaleLimits'
 import { cleanFurnitureColors } from '@/lib/scheme/furnitureColorValidation'
@@ -298,6 +299,15 @@ export function useFileOperations(editorStore: ReturnType<typeof useEditorStore>
     getRootDirHandle: watchOps.getRootDirHandle,
   })
 
+  function duplicateScheme(schemeId: string) {
+    const scheme = editorStore.getSchemeById(schemeId)
+    if (!scheme) return
+    const snapshot = buildArchivedSchemeSnapshot(scheme)
+    return editorStore.openArchivedSchemeSnapshot(snapshot, {
+      archiveName: t('scheme.copyName', { name: snapshot.name || t('scheme.unnamed') }),
+    })
+  }
+
   async function exportJSON(filename?: string): Promise<void> {
     const scheme = editorStore.activeScheme
     if (!scheme?.items.value.length) {
@@ -364,6 +374,7 @@ export function useFileOperations(editorStore: ReturnType<typeof useEditorStore>
     importFromCode,
     importFromPublicSchemeCode,
     exportJSON,
+    duplicateScheme,
     saveToGame: watchOps.saveToGame,
     isFileSystemAccessSupported,
     watchState: watchOps.watchState,
