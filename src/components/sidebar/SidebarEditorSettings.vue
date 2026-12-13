@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
 import { ref, computed, watch } from 'vue'
 import { useThrottleFn } from '@vueuse/core'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -10,6 +11,7 @@ import { Input } from '@/components/ui/input'
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 
+const input = useInputStore()
 const settingsStore = useSettingsStore()
 const { t } = useI18n()
 
@@ -185,7 +187,11 @@ const fmt = (n: number, decimals: number = 0) => {
                 </h3>
               </TooltipTrigger>
               <TooltipContent class="text-xs" variant="light">
-                {{ t('sidebar.snap.holdCtrlToDisableSnap') }}
+                {{
+                  t('sidebar.snap.disableSnapHint', {
+                    key: input.bindings['transform.disableSnap'],
+                  })
+                }}
               </TooltipContent>
             </Tooltip>
           </TooltipProvider>

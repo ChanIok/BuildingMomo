@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
 import { installFurnitureRender } from '@/composables/renderer/useFurnitureRender'
 import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import { createSceneCapture } from '@/composables/viewport/sceneCapture'
@@ -59,13 +60,7 @@ import { useOrbitControlsInput } from '@/composables/viewport/useOrbitControlsIn
 import { setSceneInvalidate, invalidateScene } from '@/composables/viewport/useSceneInvalidate'
 import { ORTHO_BASE_FRUSTUM_HEIGHT } from '@/lib/viewport/cameraUtils'
 import { computeClipFarFromWorldBounds } from '@/lib/viewport/cameraClipRange'
-import {
-  useMagicKeys,
-  useElementSize,
-  useResizeObserver,
-  useMediaQuery,
-  watchOnce,
-} from '@vueuse/core'
+import { useElementSize, useResizeObserver, useMediaQuery, watchOnce } from '@vueuse/core'
 import ThreeEditorOverlays from './ThreeEditorOverlays.vue'
 import LogDepthGrid from './LogDepthGrid.vue'
 import { recordRenderFrame, recordGpuFrame } from '@/composables/viewport/useFpsMonitor'
@@ -77,6 +72,7 @@ import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
 // 设置 Three.js 全局 Z 轴向上
 Object3D.DEFAULT_UP.set(0, 0, 1)
 
+const input = useInputStore()
 const editorStore = useEditorStore()
 const commandStore = useCommandStore()
 const settingsStore = useSettingsStore()
@@ -200,10 +196,8 @@ const canvasClearColor = computed(() => {
   return isDark ? '#1F1F1F' : '#FFFFFF'
 })
 
-// 监听按键状态（Ctrl/Cmd 用于临时关闭吸附，与 PS/Figma 一致）
-const { Ctrl, Meta } = useMagicKeys()
-const isCtrlPressed = computed(() => Ctrl?.value ?? false)
-const snapTemporarilyDisabled = computed(() => (Ctrl?.value ?? false) || (Meta?.value ?? false))
+const isCtrlPressed = computed(() => input.held.has('Ctrl'))
+const snapTemporarilyDisabled = computed(() => input.active('transform.disableSnap'))
 const effectiveTranslationSnap = computed(() =>
   snapTemporarilyDisabled.value ? undefined : settingsStore.settings.translationSnap || undefined
 )
@@ -303,7 +297,7 @@ watchOnce(orbitControlsRef, (ref) => {
   })
 })
 
-// 相机导航（WASD/Q/Space）
+// 相机导航
 const cameraOptions = computed(() => ({
   baseSpeed: settingsStore.settings.cameraBaseSpeed,
   shiftSpeedMultiplier: settingsStore.settings.cameraShiftMultiplier,

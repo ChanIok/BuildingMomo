@@ -148,7 +148,7 @@ const toggleGizmoSpaceCommand = computed(() =>
   viewCommands.value.find((cmd) => cmd.id === TOGGLE_GIZMO_SPACE_CMD_ID)
 )
 
-// 工作坐标系操作命令（Z、Shift+Z）
+// 工作坐标系操作命令
 const workingCoordCommands = computed(() =>
   viewCommands.value.filter((cmd) => WORKING_COORD_CMD_IDS.includes(cmd.id))
 )
@@ -798,7 +798,7 @@ watch(
             }}</MenubarShortcut>
           </MenubarItem>
 
-          <!-- 组 6: 工作坐标系操作命令（Z、Shift+Z） -->
+          <!-- 组 6: 工作坐标系操作命令 -->
           <template v-for="cmd in workingCoordCommands" :key="cmd.id">
             <MenubarItem :disabled="!isEnabled(cmd.id)" @click="handleCommand(cmd.id)">
               {{ cmd.label }}
@@ -832,7 +832,9 @@ watch(
         <MenubarContent :sideOffset="10">
           <MenubarItem @click="tabStore.openDocTab()">
             {{ t('command.help.openDocs') }}
-            <MenubarShortcut>F1</MenubarShortcut>
+            <MenubarShortcut>{{
+              commandStore.commandMap.get('help.openDocs')?.shortcut
+            }}</MenubarShortcut>
           </MenubarItem>
         </MenubarContent>
       </MenubarMenu>

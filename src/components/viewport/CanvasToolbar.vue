@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useEditorStore } from '@/stores/editorStore'
 import { useCommandStore } from '@/stores/commandStore'
-import { useSettingsStore } from '@/stores/settingsStore'
+import { useInputStore } from '@/stores/inputStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/composables/app/useI18n'
 import { Button } from '@/components/ui/button'
@@ -36,45 +36,9 @@ import IconSelectionToggle from '@/components/icons/IconSelectionToggle.vue'
 
 const editorStore = useEditorStore()
 const commandStore = useCommandStore()
-const settingsStore = useSettingsStore()
+const input = useInputStore()
 const uiStore = useUIStore()
 const { t } = useI18n()
-
-/**
- * 格式化修饰键字符串为显示格式
- * @param key 键位定义（如 'shift', 'shift+alt'）
- * @returns 格式化后的字符串（如 'Shift', 'Shift+Alt'），如果为 'none' 则返回 null
- */
-function formatModifierKey(key: string): string | null {
-  if (key === 'none') return null
-  return key
-    .split('+')
-    .map((k) => k.charAt(0).toUpperCase() + k.slice(1))
-    .join('+')
-}
-
-/**
- * 根据选择模式 ID 获取对应的快捷键
- * @param actionId 选择模式 ID
- * @returns 格式化后的快捷键字符串，如果没有则返回 null
- */
-function getSelectionActionShortcut(actionId: string): string | null {
-  const bindings = settingsStore.settings.inputBindings.selection
-  switch (actionId) {
-    case 'new':
-      return null // 新选区没有快捷键
-    case 'add':
-      return formatModifierKey(bindings.add)
-    case 'subtract':
-      return formatModifierKey(bindings.subtract)
-    case 'intersect':
-      return formatModifierKey(bindings.intersect)
-    case 'toggle':
-      return formatModifierKey(bindings.toggleIndividual)
-    default:
-      return null
-  }
-}
 
 // 选择工具配置
 const selectionTools = computed(() => [
@@ -82,7 +46,7 @@ const selectionTools = computed(() => [
     id: 'box',
     icon: SquareMousePointer,
     label: t('command.tool.select'),
-    shortcut: 'V',
+    shortcut: input.bindings['tool.select'],
     isActive: editorStore.currentTool === 'select' && editorStore.selectionMode === 'box',
     action: () => {
       editorStore.currentTool = 'select'
@@ -93,7 +57,7 @@ const selectionTools = computed(() => [
     id: 'lasso',
     icon: Lasso,
     label: t('command.tool.lasso'),
-    shortcut: 'L',
+    shortcut: input.bindings['tool.lasso'],
     isActive: editorStore.currentTool === 'select' && editorStore.selectionMode === 'lasso',
     action: () => {
       editorStore.currentTool = 'select'
@@ -104,7 +68,7 @@ const selectionTools = computed(() => [
     id: 'hand',
     icon: Hand,
     label: t('command.tool.hand'),
-    shortcut: 'H',
+    shortcut: input.bindings['tool.hand'],
     isActive: editorStore.currentTool === 'hand',
     action: () => {
       editorStore.currentTool = 'hand'
@@ -118,31 +82,31 @@ const selectionActions = computed(() => [
     id: 'new',
     icon: IconSelectionNew,
     label: t('command.selectionAction.new'),
-    shortcut: getSelectionActionShortcut('new'),
+    shortcut: '',
   },
   {
     id: 'add',
     icon: IconSelectionAdd,
     label: t('command.selectionAction.add'),
-    shortcut: getSelectionActionShortcut('add'),
+    shortcut: input.bindings['selection.add'],
   },
   {
     id: 'subtract',
     icon: IconSelectionSubtract,
     label: t('command.selectionAction.subtract'),
-    shortcut: getSelectionActionShortcut('subtract'),
+    shortcut: input.bindings['selection.subtract'],
   },
   {
     id: 'intersect',
     icon: IconSelectionIntersect,
     label: t('command.selectionAction.intersect'),
-    shortcut: getSelectionActionShortcut('intersect'),
+    shortcut: input.bindings['selection.intersect'],
   },
   {
     id: 'toggle',
     icon: IconSelectionToggle,
     label: t('command.selectionAction.toggle'),
-    shortcut: getSelectionActionShortcut('toggle'),
+    shortcut: input.bindings['selection.toggleIndividual'],
   },
 ])
 
@@ -262,7 +226,9 @@ const showGroupPanel = computed({
         </TooltipTrigger>
         <TooltipContent side="top" class="text-xs">
           {{ t('command.tool.toggleTranslate') }}
-          <Kbd class="ml-1">G</Kbd>
+          <Kbd v-if="input.bindings['tool.toggleTranslate']" class="ml-1">{{
+            input.bindings['tool.toggleTranslate']
+          }}</Kbd>
         </TooltipContent>
       </Tooltip>
 
@@ -285,7 +251,9 @@ const showGroupPanel = computed({
         </TooltipTrigger>
         <TooltipContent side="top" class="text-xs">
           {{ t('command.tool.toggleRotate') }}
-          <Kbd class="ml-1">R</Kbd>
+          <Kbd v-if="input.bindings['tool.toggleRotate']" class="ml-1">{{
+            input.bindings['tool.toggleRotate']
+          }}</Kbd>
         </TooltipContent>
       </Tooltip>
 
@@ -309,11 +277,13 @@ const showGroupPanel = computed({
         <TooltipContent side="top" class="text-xs">
           <div>
             {{ t('command.tool.toggleScale') }}
-            <Kbd class="ml-1">Shift+R</Kbd>
+            <Kbd v-if="input.bindings['tool.toggleScale']" class="ml-1">{{
+              input.bindings['tool.toggleScale']
+            }}</Kbd>
           </div>
-          <!-- 极简 Gizmo 不显示独立等比手柄，因此在工具提示中公开 Shift 操作。 -->
+          <!-- 极简 Gizmo 不显示独立等比手柄，因此在工具提示中公开等比缩放键。 -->
           <div class="mt-1 text-muted-foreground">
-            {{ t('command.tool.scaleUniformHint') }}
+            {{ t('command.tool.scaleUniformHint', { key: input.bindings['transform.uniform'] }) }}
           </div>
         </TooltipContent>
       </Tooltip>
@@ -332,7 +302,9 @@ const showGroupPanel = computed({
         </TooltipTrigger>
         <TooltipContent side="top" class="text-xs">
           {{ t('command.tool.toggleFurnitureLibrary') }}
-          <Kbd class="ml-1">B</Kbd>
+          <Kbd v-if="input.bindings['tool.toggleFurnitureLibrary']" class="ml-1">{{
+            input.bindings['tool.toggleFurnitureLibrary']
+          }}</Kbd>
         </TooltipContent>
       </Tooltip>
 
@@ -347,7 +319,9 @@ const showGroupPanel = computed({
         </TooltipTrigger>
         <TooltipContent side="top" class="text-xs">
           {{ t('command.tool.toggleDyePanel') }}
-          <Kbd class="ml-1">C</Kbd>
+          <Kbd v-if="input.bindings['tool.toggleDyePanel']" class="ml-1">{{
+            input.bindings['tool.toggleDyePanel']
+          }}</Kbd>
         </TooltipContent>
       </Tooltip>
 
@@ -362,7 +336,7 @@ const showGroupPanel = computed({
               :aria-label="t('command.tool.toggleGroupPanel')"
               :aria-expanded="uiStore.groupPanelOpen"
               aria-controls="canvas-group-panel"
-              aria-keyshortcuts="O"
+              :aria-keyshortcuts="input.bindings['tool.toggleGroupPanel'] || undefined"
             >
               <FolderTree class="h-4 w-4" />
             </Toggle>
@@ -370,7 +344,9 @@ const showGroupPanel = computed({
         </TooltipTrigger>
         <TooltipContent side="top" class="text-xs">
           {{ t('command.tool.toggleGroupPanel') }}
-          <Kbd class="ml-1">O</Kbd>
+          <Kbd v-if="input.bindings['tool.toggleGroupPanel']" class="ml-1">{{
+            input.bindings['tool.toggleGroupPanel']
+          }}</Kbd>
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>

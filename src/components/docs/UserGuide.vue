@@ -1,3 +1,11 @@
+<script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
+import { useI18n } from '@/composables/app/useI18n'
+import { storeToRefs } from 'pinia'
+const { bindings: keys } = storeToRefs(useInputStore())
+const { t } = useI18n()
+</script>
+
 <template>
   <div class="doc-content">
     <h1>使用指南</h1>
@@ -29,26 +37,44 @@
     <h2>视图与相机</h2>
 
     <h3 class="mt-4 mb-2 text-base font-medium">1. 透视视图 (Perspective)</h3>
-    <p>模拟人眼视觉，支持两种相机控制模式，按 <code>Tab</code> 键切换：</p>
+    <p>
+      模拟人眼视觉，支持两种相机控制模式，点击视口的模式名称<span
+        v-if="keys['view.toggleCameraMode']"
+        >或按 <code>{{ keys['view.toggleCameraMode'] }}</code></span
+      >
+      切换：
+    </p>
     <ul>
       <li>
         <strong>轨道模式 (默认)</strong>：以目标为中心观察
         <ul>
-          <li><strong>环绕</strong>：按住 <code>鼠标中键</code> 拖动</li>
+          <li>
+            <strong>环绕</strong>：按住
+            <code>{{ t('settings.inputBindings.keys.' + keys['camera.orbitRotate']) }}</code> 拖动
+          </li>
           <li><strong>缩放</strong>：鼠标滚轮</li>
-          <li><strong>聚焦</strong>：选中物品后按 <code>F</code></li>
+          <li v-if="keys['view.focusSelection']">
+            <strong>聚焦</strong>：选中物品后按 <code>{{ keys['view.focusSelection'] }}</code>
+          </li>
         </ul>
       </li>
       <li>
         <strong>飞行模式</strong>：第一人称自由飞行
         <ul>
           <li>
-            <strong>平移</strong>：<code>W/A/S/D</code> (前后左右) |
-            <strong>升降</strong>：<code>Space</code>(升) / <code>Q</code>(降) |
-            <strong>加速</strong>：按住 <code>Shift</code>
+            <strong>平移</strong>：<code>W/A/S/D</code> (前后左右) | <strong>升降</strong>：<code>{{
+              keys['camera.up']
+            }}</code
+            >(升) / <code>{{ keys['camera.down'] }}</code
+            >(降) | <strong>加速</strong>：按住 <code>Shift</code>
           </li>
-          <li><strong>转向</strong>：按住 <code>鼠标中键</code> 拖动</li>
-          <li><strong>聚焦</strong>：选中物品后按 <code>F</code></li>
+          <li>
+            <strong>转向</strong>：按住
+            <code>{{ t('settings.inputBindings.keys.' + keys['camera.flightLook']) }}</code> 拖动
+          </li>
+          <li v-if="keys['view.focusSelection']">
+            <strong>聚焦</strong>：选中物品后按 <code>{{ keys['view.focusSelection'] }}</code>
+          </li>
         </ul>
       </li>
     </ul>
@@ -57,14 +83,19 @@
     <p>无透视畸变的平行投影（如顶视图），视图锁定不可旋转：</p>
     <ul>
       <li>
-        <strong>平移画布</strong>：按住 <code>鼠标中键</code> 拖动，或 <code>空格 + 左键</code> 拖动
+        <strong>平移画布</strong>：按住
+        <code>{{ t('settings.inputBindings.keys.' + keys['camera.orbitRotate']) }}</code> 拖动，或
+        <code>空格 + 左键</code> 拖动
       </li>
       <li><strong>缩放画布</strong>：鼠标滚轮</li>
     </ul>
 
     <h3 class="mt-4 mb-2 text-base font-medium">通用操作</h3>
     <ul>
-      <li><strong>聚焦目标 (F)</strong>：选中物品按 <code>F</code> 快速聚焦，迷失方向时的救星。</li>
+      <li v-if="keys['view.focusSelection']">
+        <strong>聚焦目标</strong>：选中物品按
+        <code>{{ keys['view.focusSelection'] }}</code> 快速聚焦，迷失方向时的救星。
+      </li>
       <li><strong>重置视图</strong>：菜单栏 <strong>视图 &gt; 重置视图</strong></li>
     </ul>
 
@@ -74,31 +105,47 @@
     <ul>
       <li><strong>基础选择</strong>：单击选中，拖拽框选。</li>
       <li>
-        <strong>组合选择</strong>：<code>Shift</code> 加选，<code>Alt</code> 减选，<code
-          >Shift + Alt</code
-        >
+        <strong>组合选择</strong>：<code>{{
+          keys['selection.add'] || t('settings.inputBindings.keys.disabled')
+        }}</code>
+        加选，<code>{{
+          keys['selection.subtract'] || t('settings.inputBindings.keys.disabled')
+        }}</code>
+        减选，<code>{{
+          keys['selection.intersect'] || t('settings.inputBindings.keys.disabled')
+        }}</code>
         交叉选择。
       </li>
-      <li><strong>全选</strong>：<code>Ctrl + A</code> (全选可见物品)。</li>
+      <li>
+        <strong>全选</strong>：<code>{{ keys['edit.selectAll'] }}</code> (全选可见物品)。
+      </li>
     </ul>
 
     <h3>移动与变换</h3>
     <ul>
       <li>
-        <strong>快捷键</strong>：<code>Ctrl + C/V</code> (复制粘贴)、<code>Del</code> (删除)、<code
-          >Ctrl + Z/Y</code
-        >
+        <strong>快捷键</strong>：<code>{{ keys['edit.copy'] }}</code> /
+        <code>{{ keys['edit.paste'] }}</code> (复制粘贴)、<code>{{ keys['edit.delete'] }}</code>
+        (删除)、<code>{{ keys['edit.undo'] }}</code> /
+        <code>{{ keys['edit.redo'] || t('settings.inputBindings.unbound') }}</code>
         (撤销/重做)。
       </li>
       <li><strong>移动/旋转</strong>：选中后拖拽三色轴，或在右侧变换面板输入数值。</li>
       <li>
-        <strong>成组</strong>：<code>Ctrl + G</code> (成组)、<code>Ctrl + Shift + G</code>
+        <strong>成组</strong>：<code>{{ keys['edit.group'] }}</code> (成组)、<code>{{
+          keys['edit.ungroup']
+        }}</code>
         (解散组)。选区已包含组时，其余家具会并入该组；涉及多个组时可选择保留哪一个。
       </li>
     </ul>
 
     <h3>组面板</h3>
-    <p>点击画布底部的<strong>组</strong>按钮，或按 <code>O</code> 打开组面板。</p>
+    <p>
+      点击画布底部的<strong>组</strong>按钮<span v-if="keys['tool.toggleGroupPanel']"
+        >，或按 <code>{{ keys['tool.toggleGroupPanel'] }}</code></span
+      >
+      打开组面板。
+    </p>
     <ul>
       <li>
         <strong>集合分类</strong
@@ -181,7 +228,10 @@
     <h3>方式一：保存到游戏（推荐）</h3>
     <p>适用于通过「选择游戏目录」导入的方案：</p>
     <ol>
-      <li>编辑完成后，按 <code>Ctrl + S</code> 或点击 <strong>文件 &gt; 保存到游戏</strong></li>
+      <li>
+        编辑完成后，按 <code>{{ keys['file.saveToGame'] }}</code> 或点击
+        <strong>文件 &gt; 保存到游戏</strong>
+      </li>
       <li>文件会直接覆盖游戏中的方案文件</li>
       <li>回到游戏，恢复建造数据即可生效</li>
     </ol>

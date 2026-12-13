@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
 import { computed, ref, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 import { useEditorStore } from '@/stores/editorStore'
@@ -27,6 +28,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-vue-next'
 
+const input = useInputStore()
 const editorStore = useEditorStore()
 const uiStore = useUIStore()
 const settingsStore = useSettingsStore()
@@ -74,7 +76,7 @@ watch(
                 }
               "
               :tooltip="t('sidebar.structure')"
-              shortcut="1"
+              :shortcut="input.bindings['sidebar.showSelection']"
             >
               <Layers class="h-4 w-4" />
             </SidebarToggleItem>
@@ -87,7 +89,7 @@ watch(
                 }
               "
               :tooltip="t('sidebar.transform')"
-              shortcut="2"
+              :shortcut="input.bindings['sidebar.showTransform']"
             >
               <Settings2 class="h-4 w-4" />
             </SidebarToggleItem>
@@ -100,7 +102,7 @@ watch(
                 }
               "
               :tooltip="t('sidebar.editorSettings')"
-              shortcut="3"
+              :shortcut="input.bindings['sidebar.showEditorSettings']"
             >
               <SlidersHorizontal class="h-4 w-4" />
             </SidebarToggleItem>
@@ -112,7 +114,7 @@ watch(
                 }
               "
               :tooltip="t('sidebar.display.label')"
-              shortcut="4"
+              :shortcut="input.bindings['sidebar.showDisplaySettings']"
             >
               <PictureInPicture2 class="h-4 w-4" />
             </SidebarToggleItem>
@@ -126,7 +128,7 @@ watch(
                 }
               "
               :tooltip="t('sidebar.desktop.label')"
-              shortcut="5"
+              :shortcut="input.bindings['sidebar.showDesktopSettings']"
             >
               <Laptop class="h-4 w-4" />
             </SidebarToggleItem>
@@ -139,7 +141,7 @@ watch(
                 }
               "
               :tooltip="t('ai.title')"
-              shortcut="6"
+              :shortcut="input.bindings['sidebar.showAI']"
             >
               <IconMomo class="h-4 w-4" />
             </SidebarToggleItem>

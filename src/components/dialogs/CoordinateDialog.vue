@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
 import { ref, computed, watch } from 'vue'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
 import { useUIStore } from '@/stores/uiStore'
@@ -20,6 +21,7 @@ import { RotateCcw } from 'lucide-vue-next'
 
 import { useI18n } from '@/composables/app/useI18n'
 
+const input = useInputStore()
 const props = defineProps<{
   open: boolean
 }>()
@@ -144,7 +146,9 @@ function handleRotationInput(axis: 'x' | 'y' | 'z', event: Event) {
           <div class="space-y-0.5">
             <Label class="flex items-center gap-2 text-sm font-medium">
               {{ t('coordinate.localSpace') }}
-              <Kbd>X</Kbd>
+              <Kbd v-if="input.bindings['view.toggleGizmoSpace']">{{
+                input.bindings['view.toggleGizmoSpace']
+              }}</Kbd>
             </Label>
             <p class="text-xs text-muted-foreground">
               {{ t('coordinate.localSpaceHint') }}
@@ -256,7 +260,9 @@ function handleRotationInput(axis: 'x' | 'y' | 'z', event: Event) {
           class="gap-2"
         >
           {{ t('coordinate.setFromSelection') }}
-          <Kbd>Z</Kbd>
+          <Kbd v-if="input.bindings['view.setWorkingCoordinateFromSelection']">
+            {{ input.bindings['view.setWorkingCoordinateFromSelection'] }}
+          </Kbd>
         </Button>
       </div>
     </DialogContent>

@@ -1,4 +1,8 @@
-<script setup lang="ts"></script>
+<script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
+import { storeToRefs } from 'pinia'
+const { bindings: keys } = storeToRefs(useInputStore())
+</script>
 
 <template>
   <div class="doc-content">
@@ -60,19 +64,30 @@
         框选你要复制的建筑区域：
         <ul>
           <li>按住鼠标左键拖拽选择</li>
-          <li><code>Shift + 框选</code> 可以追加选择</li>
-          <li><code>Alt + 框选</code> 可以减选</li>
+          <li v-if="keys['selection.add']">
+            <code>{{ keys['selection.add'] }} + 框选</code> 可以追加选择
+          </li>
+          <li v-if="keys['selection.subtract']">
+            <code>{{ keys['selection.subtract'] }} + 框选</code> 可以减选
+          </li>
         </ul>
       </li>
-      <li>按 <code>Ctrl + C</code> 复制选中的建筑</li>
+      <li>
+        按 <code>{{ keys['edit.copy'] }}</code> 复制选中的建筑
+      </li>
     </ol>
 
     <h3>第 4 步：粘贴到目标方案</h3>
     <ol>
       <li>切换到方案 2 标签页</li>
-      <li>按 <code>Ctrl + V</code> 粘贴建筑群</li>
+      <li>
+        按 <code>{{ keys['edit.paste'] }}</code> 粘贴建筑群
+      </li>
       <li>拖动调整建筑群的位置</li>
-      <li>编辑完成后，按 <code>Ctrl + S</code> 或点击 <strong>文件 &gt; 保存到游戏</strong></li>
+      <li>
+        编辑完成后，按 <code>{{ keys['file.saveToGame'] }}</code> 或点击
+        <strong>文件 &gt; 保存到游戏</strong>
+      </li>
     </ol>
     <p class="text-sm text-muted-foreground">
       <strong>成组建议：</strong>
@@ -116,19 +131,25 @@
         切换视图到 <strong>透视视图</strong> 或 <strong>前视图</strong>，调整角度以便看清建筑侧面
       </li>
       <li>
-        按住
-        <code>Alt</code>
-        键的同时，框选一楼的所有物品。此时一楼物品会被减选，仅保留二楼及以上物品被选中
+        选择减选模式<span v-if="keys['selection.subtract']"
+          >或按住 <code>{{ keys['selection.subtract'] }}</code></span
+        >，框选一楼的所有物品。此时一楼物品会被减选，仅保留二楼及以上物品被选中
       </li>
     </ol>
 
     <h3>第 3 步：转移上层建筑</h3>
     <ol>
       <li>确保二楼及以上物品处于选中状态</li>
-      <li>按 <code>Ctrl + X</code> 剪切选中的物品</li>
+      <li>
+        按 <code>{{ keys['edit.cut'] }}</code> 剪切选中的物品
+      </li>
       <li>点击顶部菜单 <strong>文件 &gt; 新建空白方案</strong>，创建一个临时方案标签页</li>
-      <li>按 <code>Ctrl + V</code> 粘贴物品到临时方案</li>
-      <li>切换回原方案标签页，按 <code>Ctrl + S</code> 保存方案到游戏</li>
+      <li>
+        按 <code>{{ keys['edit.paste'] }}</code> 粘贴物品到临时方案
+      </li>
+      <li>
+        切换回原方案标签页，按 <code>{{ keys['file.saveToGame'] }}</code> 保存方案到游戏
+      </li>
     </ol>
     <p class="text-sm text-muted-foreground">
       <strong>提示：</strong>
@@ -146,10 +167,18 @@
     <ol>
       <li>一楼装修完成后，在游戏中点击 <strong>脱离卡死</strong> → 确认</li>
       <li>回到编辑器，导入方案（会作为新标签页打开）</li>
-      <li>切换到之前创建的临时方案标签页，按 <code>Ctrl + A</code> 全选所有物品</li>
-      <li>按 <code>Ctrl + X</code> 剪切物品</li>
-      <li>切换到最新导入的方案标签页，按 <code>Ctrl + V</code> 粘贴回原位置</li>
-      <li>按 <code>Ctrl + S</code> 保存，进入游戏恢复建造，完工！</li>
+      <li>
+        切换到之前创建的临时方案标签页，按 <code>{{ keys['edit.selectAll'] }}</code> 全选所有物品
+      </li>
+      <li>
+        按 <code>{{ keys['edit.cut'] }}</code> 剪切物品
+      </li>
+      <li>
+        切换到最新导入的方案标签页，按 <code>{{ keys['edit.paste'] }}</code> 粘贴回原位置
+      </li>
+      <li>
+        按 <code>{{ keys['file.saveToGame'] }}</code> 保存，进入游戏恢复建造，完工！
+      </li>
     </ol>
 
     <h2>下一步</h2>
@@ -160,9 +189,8 @@
     </ul>
     <p class="text-sm text-muted-foreground">
       <strong>常用快捷键提示：</strong>
-      <code>Ctrl + C</code> 复制、<code>Ctrl + V</code> 粘贴、<code>Delete</code> 删除、<code
-        >Ctrl + Z</code
-      >
+      <code>{{ keys['edit.copy'] }}</code> 复制、<code>{{ keys['edit.paste'] }}</code>
+      粘贴、<code>{{ keys['edit.delete'] }}</code> 删除、<code>{{ keys['edit.undo'] }}</code>
       撤销
     </p>
   </div>

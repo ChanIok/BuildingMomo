@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
 import { computed, nextTick, ref, shallowRef, watch, watchPostEffect } from 'vue'
 import {
   BrushCleaning,
@@ -46,6 +47,7 @@ import {
   ContextMenuSubContent,
 } from '@/components/ui/context-menu'
 
+const input = useInputStore()
 const store = useEditorStore()
 const uiStore = useUIStore()
 const { t } = useI18n()
@@ -429,21 +431,22 @@ function cleanEmptyNodes() {
 // 仅列表焦点下接管节点命令；改名输入和原生文本复制仍由浏览器处理。
 function listKey(event: KeyboardEvent, entries?: readonly CollectionEntry[]) {
   if (
-    event.altKey ||
+    event.defaultPrevented ||
+    event.isComposing ||
     (event.target as Element | null)?.closest('input, textarea, [contenteditable]')
   )
     return
-  const key = event.key.toLowerCase()
-  const control = event.ctrlKey || event.metaKey
-  const copying = control && key === 'c' && !event.shiftKey
-  const cutting = control && key === 'x' && !event.shiftKey
-  const pasting = control && key === 'v' && !event.shiftKey
-  const duplicating = !control && !event.shiftKey && key === 'e'
-  const deleting = !control && !event.shiftKey && key === 'delete'
+  const id = input.match(event)
+  const copying = id === 'edit.copy'
+  const cutting = id === 'edit.cut'
+  const pasting = id === 'edit.paste'
+  const duplicating = id === 'edit.duplicate'
+  const deleting = id === 'edit.delete'
   if (!copying && !cutting && !pasting && !duplicating && !deleting) return
   if ((copying || cutting) && hasTextSelection()) return
   event.preventDefault()
   event.stopPropagation()
+  if (event.repeat && !deleting) return
   if (copying) copyNodes(entries)
   else if (cutting) cutNodes(entries)
   else if (pasting) pasteNodes()

@@ -556,3 +556,15 @@ it('does not submit metadata to another scheme even before the close watcher run
   await nextTick()
   expect(emit).toHaveBeenCalledWith('update:open', false)
 })
+
+it('only consumes the remapped duplicate shortcut when the group list is focused', () => {
+  const { panel, scheme } = mountSetup(panelSetup)
+  panel.input.apply({ ...panel.input.bindings, 'edit.duplicate': 'Shift+J' })
+  const event = { key: 'e', preventDefault: vi.fn(), stopPropagation: vi.fn() }
+  panel.listKey(event)
+  expect(event.stopPropagation).not.toHaveBeenCalled()
+  scheme.selectedItemIds.value = new Set(['item-2'])
+  panel.listKey({ ...event, key: 'J', shiftKey: true })
+  expect(event.stopPropagation).toHaveBeenCalledOnce()
+  expect(scheme.items.value).toHaveLength(4)
+})

@@ -9,7 +9,9 @@ import {
   type Ref,
   toValue,
 } from 'vue'
-import { useRafFn, useMagicKeys } from '@vueuse/core'
+import { useInputStore } from '@/stores/inputStore'
+import { movement, movementKeys } from '@/lib/input/bindings'
+import { useRafFn } from '@vueuse/core'
 import {
   getItemsWorldBoundsMetrics,
   type WorldBoundsMetrics,
@@ -289,19 +291,10 @@ export function useThreeCamera(
     { deep: true }
   )
 
-  // === 监听按键状态 ===
-  const keys = useMagicKeys()
-  // 这些键在运行时总是存在，这里通过非空断言消除 TS 的 undefined 警告
-  const w = keys.w!
-  const a = keys.a!
-  const s = keys.s!
-  const d = keys.d!
-  const q = keys.q!
-  const space = keys.space!
-  const shift = keys.shift!
-  const ctrl = keys.ctrl!
-  const meta = keys.meta!
-  // const tab = keys.tab! // 未使用
+  const input = useInputStore()
+  const ascending = computed(() => input.active('camera.up'))
+  const descending = computed(() => input.active('camera.down'))
+  const shift = computed(() => input.held.has('Shift'))
 
   // === 监听视图预设变化，自动切换控制模式 ===
   watch(
@@ -399,14 +392,9 @@ export function useThreeCamera(
   // 🎮 Mode Handlers
   // ============================================================
 
-  // 检查是否有导航键按下
-  // 注意：排除修饰键（Ctrl/Meta），避免快捷键（如 Ctrl+S）触发相机移动
   function hasNavKeys(): boolean {
-    // 如果按下了 Ctrl 或 Meta（Command），则不视为导航键
-    if (ctrl.value || meta.value) {
-      return false
-    }
-    return !!(w.value || a.value || s.value || d.value || q.value || space.value)
+    if (input.held.has('Ctrl') || input.held.has('Alt')) return false
+    return movementKeys.some((key) => input.held.has(key)) || ascending.value || descending.value
   }
 
   /**
@@ -445,12 +433,12 @@ export function useThreeCamera(
       move = [move[0] + dir[0] * sign, move[1] + dir[1] * sign, move[2] + dir[2] * sign]
     }
 
-    if (w.value) push(forward, 1)
-    if (s.value) push(forward, -1)
-    if (a.value) push(right, -1)
-    if (d.value) push(right, 1)
-    if (space.value) push(up, 1)
-    if (q.value) push(up, -1)
+    if (input.held.has(movement.forward)) push(forward, 1)
+    if (input.held.has(movement.backward)) push(forward, -1)
+    if (input.held.has(movement.left)) push(right, -1)
+    if (input.held.has(movement.right)) push(right, 1)
+    if (ascending.value) push(up, 1)
+    if (descending.value) push(up, -1)
 
     const moveNorm = normalize(move)
     if (moveNorm[0] === 0 && moveNorm[1] === 0 && moveNorm[2] === 0) return null
@@ -828,7 +816,7 @@ export function useThreeCamera(
       ) {
         // 计算平移向量
         // Orbit 下 WASD 类似于 "RTS 地图移动" 或 Blender Shift+Middle Pan
-        // 这里采用平面移动逻辑：W/S 前后，A/D 左右，Q/Space 上下
+        // 这里采用平面移动逻辑：W/S 前后，A/D 左右，升降键上下
 
         // 1. 获取水平方向的 Forward 和 Right (忽略 pitch，只看 yaw)
         // 这样 W 总是沿着相机的“水平视线”向前

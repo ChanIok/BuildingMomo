@@ -4,6 +4,8 @@ import { effectScope, ref, type EffectScope } from 'vue'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useCommandStore } from '@/stores/commandStore'
+import { commandIds, defaults } from '@/lib/input/bindings'
+import { useInputStore } from '@/stores/inputStore'
 import { useKeyboardShortcuts } from '@/composables/app/useKeyboardShortcuts'
 import { useClipboard } from '@/composables/editor/useClipboard'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
@@ -29,7 +31,7 @@ let scope: EffectScope
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
-  vi.stubGlobal('window', {})
+  vi.stubGlobal('window', new EventTarget())
   vi.stubGlobal('document', { activeElement: null })
   setActivePinia(createPinia())
   scope = effectScope()
@@ -42,10 +44,8 @@ afterEach(() => {
 
 function setup() {
   const commands = useCommandStore()
-  const shortcuts = scope.run(() =>
-    useKeyboardShortcuts({ commands: commands.commands, executeCommand: commands.executeCommand })
-  )!
-  return { ui: useUIStore(), store: useEditorStore(), commands, ...shortcuts }
+  scope.run(() => useKeyboardShortcuts())
+  return { ui: useUIStore(), store: useEditorStore(), commands, input: useInputStore() }
 }
 
 function pressO(extra: Partial<KeyboardEvent> = {}) {
@@ -54,11 +54,16 @@ function pressO(extra: Partial<KeyboardEvent> = {}) {
   return event
 }
 
+it('connects every default key to a command and its current menu hint', () => {
+  const { commands } = setup()
+  for (const id of commandIds) expect(commands.commandMap.get(id)?.shortcut).toBe(defaults[id])
+})
+
 it('toggles the group panel through the shared command and ignores held-key repeats', () => {
-  const { ui, store, commands, shortcutMap } = setup()
+  const { ui, store, commands, input } = setup()
   store.createScheme('keyboard')
-  expect(shortcutMap.value.get('o')?.id).toBe('tool.toggleGroupPanel')
-  expect(shortcutMap.value.get('control+o')?.id).toBe('file.startWatchMode')
+  expect(input.match({ key: 'o' } as KeyboardEvent)).toBe('tool.toggleGroupPanel')
+  expect(input.match({ key: 'o', ctrlKey: true } as KeyboardEvent)).toBe('file.startWatchMode')
   expect(ui.groupPanelOpen).toBe(false)
   pressO()
   expect(ui.groupPanelOpen).toBe(true)
@@ -160,7 +165,7 @@ it.each(
 it.each([0, 7])(
   'duplicates a canvas item from group %s repeatedly with E and after undo/redo',
   (groupId) => {
-    const { store, shortcutMap } = setup()
+    const { store, input } = setup()
     store.createScheme('continuous duplicate')
     const scheme = store.activeScheme!
     const original = makeAppItem({ internalId: 'source', instanceId: 1, groupId })
@@ -171,7 +176,7 @@ it.each([0, 7])(
     store.triggerSceneUpdate()
     store.triggerSelectionUpdate()
     const clipboard = useClipboard().clipboard.value
-    expect(shortcutMap.value.get('e')?.id).toBe('edit.duplicate')
+    expect(input.match({ key: 'e' } as KeyboardEvent)).toBe('edit.duplicate')
 
     function duplicate(total: number) {
       keyboard.listener!({ key: 'e', repeat: false, preventDefault() {} } as KeyboardEvent)
@@ -198,3 +203,25 @@ it.each([0, 7])(
     expect(useClipboard().clipboard.value).toBe(clipboard)
   }
 )
+
+it('updates the live dispatcher and command hints without re-registering or leaking into dialogs', () => {
+  const { ui, store, commands, input } = setup()
+  store.createScheme('remap')
+  const id = 'tool.toggleGroupPanel'
+  input.apply({ ...input.bindings, [id]: 'Shift+J' })
+  expect(commands.commandMap.get(id)?.shortcut).toBe('Shift+J')
+  pressO()
+  expect(ui.groupPanelOpen).toBe(false)
+  pressO({ key: 'J', shiftKey: true })
+  expect(ui.groupPanelOpen).toBe(true)
+  vi.stubGlobal('document', { activeElement: { hasAttribute: () => false, closest: () => ({}) } })
+  pressO({ key: 'J', shiftKey: true })
+  expect(ui.groupPanelOpen).toBe(true)
+  vi.stubGlobal('document', { activeElement: null })
+  input.apply({ ...input.bindings, [id]: '' })
+  expect(commands.commandMap.get(id)?.shortcut).toBeUndefined()
+  pressO({ key: 'J', shiftKey: true })
+  expect(ui.groupPanelOpen).toBe(true)
+  commands.executeCommand(id)
+  expect(ui.groupPanelOpen).toBe(false)
+})

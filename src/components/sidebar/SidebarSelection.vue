@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
 import { useEditorCollectionOrigins } from '@/composables/editor/useEditorCollectionOrigins'
 import { getSelectedCollection } from '@/lib/scheme/selectionReference'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
@@ -18,6 +19,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import type { AppItem } from '@/types/editor'
 
+const input = useInputStore()
 const editorStore = useEditorStore()
 const gameDataStore = useGameDataStore()
 const uiStore = useUIStore()
@@ -595,7 +597,13 @@ function handleIconError(e: Event) {
 
     <!-- 成组/取消组合按钮 -->
     <div class="flex gap-2 pt-2 pr-2">
-      <Button @click="requestGroup()" :disabled="!canGroup" class="flex-1" size="sm" title="Ctrl+G">
+      <Button
+        @click="requestGroup()"
+        :disabled="!canGroup"
+        class="flex-1"
+        size="sm"
+        :title="input.bindings['edit.group']"
+      >
         {{ t('sidebar.group') }}
       </Button>
       <Button
@@ -604,7 +612,7 @@ function handleIconError(e: Event) {
         variant="secondary"
         class="flex-1"
         size="sm"
-        title="Ctrl+Shift+G"
+        :title="input.bindings['edit.ungroup']"
       >
         {{ t('sidebar.ungroup') }}
       </Button>

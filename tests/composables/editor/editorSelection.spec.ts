@@ -11,18 +11,17 @@ import { useThreeSelection } from '@/composables/viewport/useThreeSelection'
 import { useUIStore } from '@/stores/uiStore'
 import type { InteractionAdapter, RaycastHit } from '@/composables/renderer/types'
 import { useCommandStore } from '@/stores/commandStore'
+import { useInputStore } from '@/stores/inputStore'
 import { useKeyboardShortcuts } from '@/composables/app/useKeyboardShortcuts'
 
 const keyboard = vi.hoisted(() => ({
   listener: null as ((event: KeyboardEvent) => void) | null,
-  keys: { shift: { value: false }, ctrl: { value: false }, alt: { value: false } },
 }))
 vi.mock('@vueuse/core', async (original) => ({
   ...(await original<typeof import('@vueuse/core')>()),
   onKeyStroke: (listener: (event: KeyboardEvent) => void) => {
     keyboard.listener = listener
   },
-  useMagicKeys: () => keyboard.keys,
 }))
 vi.mock('@/composables/fileOps/useFileOperations', () => ({
   useFileOperations: () => ({
@@ -67,7 +66,6 @@ function setup() {
 beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
   setActivePinia(createPinia())
-  keyboard.keys = { shift: ref(false), ctrl: ref(false), alt: ref(false) }
 })
 
 afterEach(() => vi.unstubAllGlobals())
@@ -344,10 +342,10 @@ describe('selection pointer gestures', () => {
     const { scheme, click } = pointerSetup()
     click(1000)
     expect(scheme.selectedItemIds.value).toEqual(new Set(['a', 'b']))
-    keyboard.keys.ctrl.value = true
+    useInputStore().held.add('Ctrl')
     click(2000, { ctrlKey: true })
     expect(scheme.selectedItemIds.value).toEqual(new Set(['b']))
-    keyboard.keys.ctrl.value = false
+    useInputStore().held.delete('Ctrl')
     click(3000)
     expect(scheme.selectedItemIds.value).toEqual(new Set(['a', 'b']))
   })
@@ -357,10 +355,10 @@ describe('selection pointer gestures', () => {
     store.autoExpandGroupSelection = false
     click(1000)
     expect(scheme.selectedItemIds.value).toEqual(new Set(['a']))
-    keyboard.keys.ctrl.value = true
+    useInputStore().held.add('Ctrl')
     click(2000, { ctrlKey: true })
     expect(scheme.selectedItemIds.value.size).toBe(0)
-    keyboard.keys.ctrl.value = false
+    useInputStore().held.delete('Ctrl')
     store.autoExpandGroupSelection = true
     click(3000)
     expect(scheme.selectedItemIds.value).toEqual(new Set(['a', 'b']))
@@ -467,10 +465,9 @@ describe('selection pointer gestures', () => {
 
 describe('Escape priority', () => {
   beforeEach(() => {
-    vi.stubGlobal('window', {})
+    vi.stubGlobal('window', new EventTarget())
     vi.stubGlobal('document', { activeElement: null })
-    const commands = useCommandStore()
-    useKeyboardShortcuts({ commands: commands.commands, executeCommand: commands.executeCommand })
+    useKeyboardShortcuts()
   })
 
   function pressKey(key: string, extra: Partial<KeyboardEvent> = {}) {

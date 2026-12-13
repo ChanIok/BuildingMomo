@@ -23,15 +23,6 @@ import { readCollectionTree } from '@/lib/scheme/collectionTree'
 import { buildSharedSchemeSnapshot } from '@/lib/scheme/schemeSnapshot'
 import { makeAppItem } from '../../fixtures/item'
 
-vi.mock('@vueuse/core', async (original) => ({
-  ...(await original<typeof import('@vueuse/core')>()),
-  useMagicKeys: () => ({
-    Alt: ref(false),
-    Control: ref(false),
-    Meta: ref(false),
-    Shift: ref(false),
-  }),
-}))
 vi.mock('@/composables/app/useI18n', () => ({
   useI18n: () => ({ t: (key: string) => key, locale: ref('zh') }),
 }))

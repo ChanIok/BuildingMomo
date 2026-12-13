@@ -133,10 +133,7 @@ watch(
 )
 
 // 全局快捷键系统（单例）
-useKeyboardShortcuts({
-  commands: commandStore.commands,
-  executeCommand: commandStore.executeCommand,
-})
+useKeyboardShortcuts()
 
 // 首屏就绪：有会话标记时需等 restore 完成；无标记时立即 true，避免 WelcomeScreen 闪烁
 const isAppReady = ref(false)

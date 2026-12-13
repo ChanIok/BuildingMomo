@@ -1,15 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ref } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
+import { useInputStore } from '@/stores/inputStore'
+import { reactive, ref } from 'vue'
 import { Matrix4, Object3D, OrthographicCamera } from 'three'
 import type { AppItem } from '@/types/editor'
 
 const hoisted = vi.hoisted(() => ({
-  keys: {
-    Alt: { value: false },
-    Control: { value: false },
-    Meta: { value: false },
-    Shift: { value: false },
-  },
   commits: [] as Array<{ updates: unknown; options: unknown }>,
   // 必须是单例：测试里要修改它，gizmo 内部读的也必须是同一份。
   editorStore: {
@@ -30,10 +26,6 @@ vi.mock('vue', async (importOriginal) => {
   return { ...actual, watch: () => () => {}, watchEffect: () => () => {}, onUnmounted: () => {} }
 })
 
-vi.mock('@vueuse/core', () => ({
-  useMagicKeys: () => hoisted.keys,
-}))
-
 vi.mock('@/stores/editorStore', () => ({
   useEditorStore: () => hoisted.editorStore,
 }))
@@ -47,12 +39,13 @@ vi.mock('@/stores/gameDataStore', () => ({
 
 vi.mock('@/stores/settingsStore', () => ({
   useSettingsStore: () => ({
-    settings: {
+    settings: reactive({
+      inputBindings: {},
       threeDisplayMode: 'box',
       enableSurfaceSnap: true,
       surfaceSnapThreshold: 20,
       translationSnap: 0,
-    },
+    }),
   }),
 }))
 
@@ -116,9 +109,7 @@ function item(id: string, x: number, y = 0, gameId = 1): AppItem {
 
 function gizmoFixture() {
   hoisted.commits.length = 0
-  hoisted.keys.Alt.value = false
-  hoisted.keys.Control.value = false
-  hoisted.keys.Meta.value = false
+  setActivePinia(createPinia())
 
   const items = [item('m', -160), item('t', 0)]
   const editorStore = hoisted.editorStore
@@ -180,7 +171,7 @@ describe('useThreeTransformGizmo 拖拽提交', () => {
 
         // 松手时轴已清除或修饰键变化，都不能把最终位置重新算一遍。
         fixture.controls.axis = null as any
-        hoisted.keys.Control.value = true
+        useInputStore().held.add('Ctrl')
         fixture.gizmo.handleGizmoMouseUp()
 
         expect(fixture.commits).toHaveLength(1)
@@ -195,6 +186,20 @@ describe('useThreeTransformGizmo 拖拽提交', () => {
       if (originalWindow === undefined) delete (globalThis as any).window
       else (globalThis as any).window = originalWindow
     }
+  })
+
+  it('使用自定义修饰键关闭吸附，预览与提交保持一致', async () => {
+    const fixture = gizmoFixture()
+    const input = useInputStore()
+    input.apply({ ...input.bindings, 'transform.disableSnap': 'Shift' })
+    input.held.add('Shift')
+    expect(input.active('transform.disableSnap')).toBe(true)
+    fixture.gizmo.handleGizmoMouseDown()
+    fixture.pivot.position.x = -110
+    await fixture.gizmo.handleGizmoChange()
+    near(fixture.previews.at(-1)!.matrices.get('m')!.elements[12]!, -110)
+    fixture.gizmo.handleGizmoMouseUp()
+    expect(fixture.commits[0]?.updates).toEqual([{ id: 'm', x: -110, y: -0, z: 0 }])
   })
 
   it('点击不移动、拖回起点均不提交空历史事务', async () => {

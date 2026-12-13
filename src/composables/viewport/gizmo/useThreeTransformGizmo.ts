@@ -1,5 +1,5 @@
 import { computed, ref, watchEffect, markRaw, watch, onUnmounted, type Ref } from 'vue'
-import { useMagicKeys } from '@vueuse/core'
+import { useInputStore } from '@/stores/inputStore'
 import {
   Object3D,
   Vector3,
@@ -85,8 +85,8 @@ export function useThreeTransformGizmo(
   const scalePivotPosition = markRaw(new Vector3())
   const scalePivotQuaternion = markRaw(new Quaternion())
 
-  const altDragCopyPending = ref(false)
-  const altDragCopyExecuted = ref(false)
+  const dragCopyPending = ref(false)
+  const dragCopyExecuted = ref(false)
   const gizmoStartPosition = markRaw(new Vector3())
   // 拖拽开始时记录的节点世界坐标，用于判断是否有实际移动
   const slidePathPointStartPosition = markRaw(new Vector3())
@@ -109,12 +109,8 @@ export function useThreeTransformGizmo(
   const { recordTransaction } = useEditorHistory()
   const { pasteItems, buildClipboardDataFromSelection } = useClipboard()
 
-  // Shift 仅在缩放拖拽中把单轴倍率转换为 XYZ 等比倍率。
-  const { Alt, Control, Meta, Shift } = useMagicKeys()
-
-  function isSnapTemporarilyDisabled(): boolean {
-    return (Control?.value ?? false) || (Meta?.value ?? false)
-  }
+  const input = useInputStore()
+  const isSnapTemporarilyDisabled = () => input.active('transform.disableSnap')
 
   function getEffectiveGizmoRotation(): { x: number; y: number; z: number } {
     // 飞花道节点编辑强制使用 local 空间，不应用工作坐标系旋转
@@ -379,8 +375,8 @@ export function useThreeTransformGizmo(
     // 飞花道节点拖拽：只记录起始位置，不走常规物品的矩阵快照流程
     cachedSlidePathPoint = getActiveSlidePathPointTarget()
     if (cachedSlidePathPoint) {
-      altDragCopyPending.value = false
-      altDragCopyExecuted.value = false
+      dragCopyPending.value = false
+      dragCopyExecuted.value = false
       isRotateMode.value = false
       rotateAxis.value = null
 
@@ -395,16 +391,15 @@ export function useThreeTransformGizmo(
     const scheme = editorStore.activeScheme
     if (
       editorStore.gizmoMode === 'translate' &&
-      Alt &&
-      Alt.value &&
+      input.active('transform.duplicate') &&
       scheme &&
       scheme.selectedItemIds.value.size > 0
     ) {
-      altDragCopyPending.value = true
-      altDragCopyExecuted.value = false
+      dragCopyPending.value = true
+      dragCopyExecuted.value = false
     } else {
-      altDragCopyPending.value = false
-      altDragCopyExecuted.value = false
+      dragCopyPending.value = false
+      dragCopyExecuted.value = false
     }
 
     pivot.updateMatrixWorld(true)
@@ -456,8 +451,8 @@ export function useThreeTransformGizmo(
     isTransformDragging.value = false
     itemStartWorldMatrices.value = new Map()
     hasStartedTransform.value = false
-    altDragCopyPending.value = false
-    altDragCopyExecuted.value = false
+    dragCopyPending.value = false
+    dragCopyExecuted.value = false
     isRotateMode.value = false
     rotateAxis.value = null
     hasInitializedRotation.value = false
@@ -623,8 +618,8 @@ export function useThreeTransformGizmo(
         y: pivot.scale.y / gizmoStartScale.y,
         z: pivot.scale.z / gizmoStartScale.z,
       }
-      // 第三步：按住 Shift 时取活动轴倍率，并复制到 XYZ 形成等比缩放请求。
-      const shouldScaleUniformly = Shift?.value ?? false
+      // 第三步：按住等比缩放键时取活动轴倍率，并复制到 XYZ 形成等比缩放请求。
+      const shouldScaleUniformly = input.active('transform.uniform')
       const draggedFactor =
         axis === 'X' ? requestedFactors.x : axis === 'Y' ? requestedFactors.y : requestedFactors.z
       const effectiveRequestedFactors = shouldScaleUniformly
@@ -772,7 +767,7 @@ export function useThreeTransformGizmo(
       return
     }
 
-    if (altDragCopyPending.value && !altDragCopyExecuted.value) {
+    if (dragCopyPending.value && !dragCopyExecuted.value) {
       pivot.updateMatrixWorld(true)
       const currentPos = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
       const startPos = new Vector3().setFromMatrixPosition(gizmoStartMatrix)
@@ -786,7 +781,7 @@ export function useThreeTransformGizmo(
           if (clipboardData.items.length > 0) {
             isTransformDragging.value = false
             pasteItems(clipboardData, 0, 0)
-            altDragCopyExecuted.value = true
+            dragCopyExecuted.value = true
 
             await new Promise((resolve) => requestAnimationFrame(resolve))
 

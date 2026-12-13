@@ -1,6 +1,5 @@
 import { computed } from 'vue'
-import { useMagicKeys } from '@vueuse/core'
-import { useSettingsStore } from '@/stores/settingsStore'
+import { useInputStore } from '@/stores/inputStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useEditorStore } from '@/stores/editorStore'
 
@@ -9,45 +8,24 @@ import { useEditorStore } from '@/stores/editorStore'
  * 集中管理相机控制相关的输入配置和按键状态检测
  *
  * 职责：
- * - 读取 settingsStore 中的 inputBindings.camera 配置
+ * - 读取 相机操作绑定
  * - 检测修饰键状态（Alt、Ctrl、Shift）
  * - 计算派生状态（如 Alt+左键是否激活）
  * - 提供统一的框选禁用条件判断
  */
 export function useCameraInputConfig() {
-  const settingsStore = useSettingsStore()
+  const input = useInputStore()
   const uiStore = useUIStore()
   const editorStore = useEditorStore()
 
-  // 监听修饰键状态
-  const { alt, ctrl, shift, space } = useMagicKeys()
-
-  // ============================================================
-  // 基础按键状态
-  // ============================================================
-
-  /** 是否仅按下 Alt 键（不包含 Ctrl/Shift） */
-  const isAltOnly = computed(() => {
-    return (alt?.value ?? false) && !(ctrl?.value ?? false) && !(shift?.value ?? false)
-  })
-
-  const isSpacePressed = computed(() => space?.value ?? false)
-
-  // ============================================================
-  // 相机配置读取
-  // ============================================================
-
-  /** 相机输入绑定配置 */
-  const cameraBindings = computed(() => settingsStore.settings.inputBindings.camera)
-
-  /** Orbit 模式旋转按键 */
-  const orbitRotateButton = computed(() => cameraBindings.value.orbitRotate)
-
-  /** Flight 模式视角控制按键 */
-  const flightLookButton = computed(() => cameraBindings.value.flightLook)
-
-  /** 是否启用 Alt+左键相机控制 */
-  const enableAltLeftClick = computed(() => cameraBindings.value.enableAltLeftClick)
+  const isAltOnly = computed(
+    () => input.held.has('Alt') && !input.held.has('Ctrl') && !input.held.has('Shift')
+  )
+  // 正交平移始终使用空格，不跟随透视相机的上升键。
+  const isSpacePressed = computed(() => input.held.has('Space'))
+  const orbitRotateButton = computed(() => input.bindings['camera.orbitRotate'])
+  const flightLookButton = computed(() => input.bindings['camera.flightLook'])
+  const enableAltLeftClick = computed(() => !!input.bindings['camera.enableAltLeftClick'])
 
   // ============================================================
   // 派生状态

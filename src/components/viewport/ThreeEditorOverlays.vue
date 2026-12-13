@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
 import { computed, type CSSProperties } from 'vue'
 import { useMediaQuery, useWindowSize } from '@vueuse/core'
 import {
@@ -33,6 +34,7 @@ import { useGroupPanelResize } from '@/composables/panels/useGroupPanelResize'
 import DebugPanel from './DebugPanel.vue'
 import FpsMonitor from './FpsMonitor.vue'
 
+const input = useInputStore()
 const { t } = useI18n()
 const uiStore = useUIStore()
 const editorStore = useEditorStore()
@@ -171,7 +173,7 @@ const contextMenuTriggerStyle = computed<CSSProperties>(() => ({
 }))
 
 function getControlKeyName(key: 'orbitRotate' | 'flightLook') {
-  const binding = settingsStore.settings.inputBindings.camera[key]
+  const binding = input.bindings[key === 'orbitRotate' ? 'camera.orbitRotate' : 'camera.flightLook']
   return t(`settings.inputBindings.keysShort.${binding}`)
 }
 
@@ -248,8 +250,13 @@ function handleViewInfoClick() {
                   ? t('editor.viewMode.flight')
                   : t('editor.viewMode.orbit')
               }}
-              <span v-if="!isCoarsePointer" class="ml-1 text-[10px]"
-                >· {{ t('editor.controls.tabSwitch') }}</span
+              <span
+                v-if="!isCoarsePointer && input.bindings['view.toggleCameraMode']"
+                class="ml-1 text-[10px]"
+                >·
+                {{
+                  t('editor.controls.tabSwitch', { key: input.bindings['view.toggleCameraMode'] })
+                }}</span
               >
             </template>
           </div>
@@ -267,11 +274,16 @@ function handleViewInfoClick() {
                   rotate: getControlKeyName('orbitRotate'),
                 })
               }}
+              <template v-if="input.bindings['view.focusSelection']">
+                · {{ t('editor.controls.focus', { key: input.bindings['view.focusSelection'] }) }}
+              </template>
             </template>
             <template v-else>
               {{
                 t('editor.controls.flight', {
                   look: getControlKeyName('flightLook'),
+                  up: input.bindings['camera.up'],
+                  down: input.bindings['camera.down'],
                 })
               }}
             </template>
@@ -402,21 +414,21 @@ function handleViewInfoClick() {
         @select="commandStore.executeCommand('edit.cut')"
       >
         <span>{{ t('command.edit.cut') }}</span>
-        <DropdownMenuShortcut>Ctrl+X</DropdownMenuShortcut>
+        <DropdownMenuShortcut>{{ input.bindings['edit.cut'] }}</DropdownMenuShortcut>
       </DropdownMenuItem>
       <DropdownMenuItem
         :disabled="!commandStore.isCommandEnabled('edit.copy')"
         @select="commandStore.executeCommand('edit.copy')"
       >
         <span>{{ t('command.edit.copy') }}</span>
-        <DropdownMenuShortcut>Ctrl+C</DropdownMenuShortcut>
+        <DropdownMenuShortcut>{{ input.bindings['edit.copy'] }}</DropdownMenuShortcut>
       </DropdownMenuItem>
       <DropdownMenuItem
         :disabled="!commandStore.isCommandEnabled('edit.paste')"
         @select="commandStore.executeCommand('edit.paste')"
       >
         <span>{{ t('command.edit.paste') }}</span>
-        <DropdownMenuShortcut>Ctrl+V</DropdownMenuShortcut>
+        <DropdownMenuShortcut>{{ input.bindings['edit.paste'] }}</DropdownMenuShortcut>
       </DropdownMenuItem>
       <DropdownMenuSeparator />
       <DropdownMenuItem
@@ -424,14 +436,14 @@ function handleViewInfoClick() {
         @select="commandStore.executeCommand('edit.group')"
       >
         <span>{{ t('command.edit.group') }}</span>
-        <DropdownMenuShortcut>Ctrl+G</DropdownMenuShortcut>
+        <DropdownMenuShortcut>{{ input.bindings['edit.group'] }}</DropdownMenuShortcut>
       </DropdownMenuItem>
       <DropdownMenuItem
         :disabled="!commandStore.isCommandEnabled('edit.ungroup')"
         @select="commandStore.executeCommand('edit.ungroup')"
       >
         <span>{{ t('command.edit.ungroup') }}</span>
-        <DropdownMenuShortcut>Ctrl+Shift+G</DropdownMenuShortcut>
+        <DropdownMenuShortcut>{{ input.bindings['edit.ungroup'] }}</DropdownMenuShortcut>
       </DropdownMenuItem>
       <DropdownMenuSeparator />
       <DropdownMenuItem
@@ -439,7 +451,9 @@ function handleViewInfoClick() {
         @select="commandStore.executeCommand('view.focusSelection')"
       >
         <span>{{ t('command.view.focusSelection') }}</span>
-        <DropdownMenuShortcut>F</DropdownMenuShortcut>
+        <DropdownMenuShortcut v-if="input.bindings['view.focusSelection']">{{
+          input.bindings['view.focusSelection']
+        }}</DropdownMenuShortcut>
       </DropdownMenuItem>
       <DropdownMenuSeparator />
       <DropdownMenuItem
@@ -448,7 +462,7 @@ function handleViewInfoClick() {
         variant="destructive"
       >
         <span>{{ t('command.edit.delete') }}</span>
-        <DropdownMenuShortcut>Delete</DropdownMenuShortcut>
+        <DropdownMenuShortcut>{{ input.bindings['edit.delete'] }}</DropdownMenuShortcut>
       </DropdownMenuItem>
     </DropdownMenuContent>
   </DropdownMenu>

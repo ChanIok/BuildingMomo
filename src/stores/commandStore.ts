@@ -15,6 +15,8 @@ import { useI18n } from '@/composables/app/useI18n'
 import { useNotification } from '@/composables/app/useNotification'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
 import type { ViewPreset } from '@/types/editor'
+import { useInputStore } from './inputStore'
+import { isCommand } from '@/lib/input/bindings'
 
 // 命令接口
 export interface Command {
@@ -133,12 +135,12 @@ export const useCommandStore = defineStore('command', () => {
   const fileOps = useFileOperations(editorStore)
 
   // 定义所有命令
-  const commands = computed<Command[]>(() => [
+  const input = useInputStore()
+  const definitions = computed<Command[]>(() => [
     // ===== 文件菜单 =====
     {
       id: 'file.new',
       label: t('command.file.new'),
-      shortcut: 'Ctrl+N',
       category: 'file',
       enabled: () => true,
       execute: () => {
@@ -151,7 +153,6 @@ export const useCommandStore = defineStore('command', () => {
       label: fileOps.canRestoreWatchMode.value
         ? t('watchMode.chooseAnotherDirectory')
         : t('command.file.startWatchMode'),
-      shortcut: 'Ctrl+O',
       category: 'file',
       enabled: () =>
         fileOps.isFileSystemAccessSupported &&
@@ -206,7 +207,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'file.reopenLastClosedScheme',
       label: t('command.file.reopenLastClosedScheme'),
-      shortcut: 'Ctrl+Shift+T',
       category: 'file',
       enabled: () => editorStore.closedSchemesHistory.length > 0,
       execute: async () => {
@@ -218,7 +218,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'file.import',
       label: t('command.file.import'),
-      shortcut: 'Ctrl+Shift+O',
       category: 'file',
       enabled: () => true,
       execute: async () => {
@@ -229,7 +228,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'file.export',
       label: t('command.file.export'),
-      shortcut: 'Ctrl+Shift+S',
       category: 'file',
       enabled: () => (editorStore.activeScheme?.items.value.length ?? 0) > 0,
       execute: async () => {
@@ -240,7 +238,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'file.saveToGame',
       label: t('command.file.saveToGame'),
-      shortcut: 'Ctrl+S',
       category: 'file',
       enabled: () =>
         fileOps.watchState.value.isActive &&
@@ -255,7 +252,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.select',
       label: t('command.tool.select'),
-      shortcut: 'V',
       category: 'tool',
       enabled: () => true,
       execute: () => {
@@ -267,7 +263,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.lasso',
       label: t('command.tool.lasso'),
-      shortcut: 'L',
       category: 'tool',
       enabled: () => true,
       execute: () => {
@@ -279,7 +274,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.hand',
       label: t('command.tool.hand'),
-      shortcut: 'H',
       category: 'tool',
       enabled: () => true,
       execute: () => {
@@ -290,7 +284,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.toggleTranslate',
       label: t('command.tool.toggleTranslate'),
-      shortcut: 'G',
       category: 'tool',
       enabled: () => uiStore.viewMode === '3d',
       execute: () => {
@@ -301,7 +294,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.toggleRotate',
       label: t('command.tool.toggleRotate'),
-      shortcut: 'R',
       category: 'tool',
       enabled: () => uiStore.viewMode === '3d',
       execute: () => {
@@ -313,8 +305,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.toggleScale',
       label: t('command.tool.toggleScale'),
-      // 避开相机持续监听的 WASD；Shift+R 与旋转 R 组成同一变换快捷键族。
-      shortcut: 'Shift+R',
       category: 'tool',
       enabled: () => uiStore.viewMode === '3d',
       execute: () => {
@@ -325,7 +315,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.toggleFurnitureLibrary',
       label: t('command.tool.toggleFurnitureLibrary'),
-      shortcut: 'B',
       category: 'tool',
       enabled: () => editorStore.activeScheme !== null,
       execute: () => {
@@ -340,7 +329,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.toggleDyePanel',
       label: t('command.tool.toggleDyePanel'),
-      shortcut: 'C',
       category: 'tool',
       enabled: () => editorStore.activeScheme !== null,
       execute: () => {
@@ -355,8 +343,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.toggleGroupPanel',
       label: t('command.tool.toggleGroupPanel'),
-      shortcut: 'O',
-      allowRepeat: false,
       category: 'tool',
       enabled: () => editorStore.activeScheme !== null && uiStore.viewMode === '3d',
       execute: () => {
@@ -366,7 +352,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.quickAlign',
       label: t('command.tool.quickAlign'),
-      shortcut: 'T',
       category: 'tool',
       enabled: () =>
         uiStore.viewMode === '3d' &&
@@ -379,7 +364,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'tool.replaceFurniture',
       label: t('command.tool.replaceFurniture'),
-      shortcut: 'Ctrl+H',
       category: 'tool',
       enabled: () =>
         uiStore.viewMode === '3d' &&
@@ -394,7 +378,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'sidebar.showSelection',
       label: t('command.sidebar.showSelection'),
-      shortcut: '1',
       category: 'view',
       enabled: () => true,
       execute: () => {
@@ -405,7 +388,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'sidebar.showTransform',
       label: t('command.sidebar.showTransform'),
-      shortcut: '2',
       category: 'view',
       enabled: () => true,
       execute: () => {
@@ -416,7 +398,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'sidebar.showEditorSettings',
       label: t('command.sidebar.showEditorSettings'),
-      shortcut: '3',
       category: 'view',
       enabled: () => true,
       execute: () => {
@@ -428,7 +409,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'sidebar.showDisplaySettings',
       label: t('command.sidebar.showDisplaySettings'),
-      shortcut: '4',
       category: 'view',
       enabled: () => true,
       execute: () => uiStore.setSidebarView('displaySettings'),
@@ -436,7 +416,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'sidebar.showDesktopSettings',
       label: t('command.sidebar.showDesktopSettings'),
-      shortcut: '5',
       category: 'view',
       enabled: () => desktopStore.isDesktop,
       execute: () => uiStore.setSidebarView('desktopSettings'),
@@ -444,7 +423,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'sidebar.showAI',
       label: t('command.sidebar.showAI'),
-      shortcut: '6',
       category: 'view',
       enabled: () => settingsStore.canUseExperimentalFeatures,
       execute: () => {
@@ -456,8 +434,8 @@ export const useCommandStore = defineStore('command', () => {
     // ===== 编辑菜单 =====
     {
       id: 'edit.undo',
+      allowRepeat: true,
       label: t('command.edit.undo'),
-      shortcut: 'Ctrl+Z',
       category: 'edit',
       // 依赖 historyVersion，使 undo/redo 后（triggerHistoryUpdate）按钮 enabled 能重新计算
       enabled: () => (void editorStore.historyVersion, canUndo()),
@@ -468,8 +446,8 @@ export const useCommandStore = defineStore('command', () => {
     },
     {
       id: 'edit.redo',
+      allowRepeat: true,
       label: t('command.edit.redo'),
-      shortcut: 'Ctrl+Y',
       category: 'edit',
       enabled: () => (void editorStore.historyVersion, canRedo()),
       execute: () => {
@@ -480,7 +458,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.cut',
       label: t('command.edit.cut'),
-      shortcut: 'Ctrl+X',
       category: 'edit',
       enabled: () => canCut(),
       execute: () => {
@@ -491,7 +468,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.copy',
       label: t('command.edit.copy'),
-      shortcut: 'Ctrl+C',
       category: 'edit',
       enabled: () => canCopy(),
       execute: () => {
@@ -501,12 +477,11 @@ export const useCommandStore = defineStore('command', () => {
     },
     {
       id: 'edit.duplicate',
-      label: t('command.edit.duplicate') || '复制并粘贴',
-      shortcut: 'E',
+      label: t('command.edit.duplicate'),
       category: 'edit',
       enabled: () => (editorStore.activeScheme?.selectedItemIds.value.size ?? 0) > 0,
       execute: () => {
-        console.log('[Command] 复制并粘贴 (E)')
+        console.log('[Command] 复制并粘贴')
         const scheme = editorStore.activeScheme
         if (!scheme || scheme.selectedItemIds.value.size === 0) return
 
@@ -522,7 +497,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.paste',
       label: t('command.edit.paste'),
-      shortcut: 'Ctrl+V',
       category: 'edit',
       enabled: () => canPaste.value,
       execute: () => {
@@ -533,7 +507,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.advancedPaste',
       label: t('command.edit.advancedPaste'),
-      shortcut: 'Ctrl+Shift+V',
       category: 'edit',
       enabled: () => canPaste.value,
       execute: () => {
@@ -543,8 +516,8 @@ export const useCommandStore = defineStore('command', () => {
     },
     {
       id: 'edit.delete',
+      allowRepeat: true,
       label: t('command.edit.delete'),
-      shortcut: 'Delete',
       category: 'edit',
       enabled: () => canRemove(),
       execute: () => {
@@ -555,7 +528,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.selectAll',
       label: t('command.edit.selectAll'),
-      shortcut: 'Ctrl+A',
       category: 'selection',
       enabled: () => (editorStore.activeScheme?.items.value.length ?? 0) > 0,
       execute: () => {
@@ -566,7 +538,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.deselectAll',
       label: t('command.edit.deselectAll'),
-      shortcut: 'Escape',
       category: 'selection',
       enabled: () => (editorStore.activeScheme?.selectedItemIds.value.size ?? 0) > 0,
       execute: () => {
@@ -576,7 +547,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.invertSelection',
       label: t('command.edit.invertSelection'),
-      shortcut: 'Ctrl+Shift+I',
       category: 'selection',
       enabled: () => (editorStore.activeScheme?.items.value.length ?? 0) > 0,
       execute: () => {
@@ -587,7 +557,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.selectSameType',
       label: t('command.edit.selectSameType'),
-      shortcut: 'Ctrl+Shift+A',
       category: 'selection',
       enabled: () => (editorStore.activeScheme?.selectedItemIds.value.size ?? 0) > 0,
       execute: () => {
@@ -598,8 +567,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'selection.toggleAutoSelectGroup',
       label: t('command.selection.toggleAutoSelectGroup'),
-      shortcut: 'Shift+G',
-      allowRepeat: false,
       category: 'selection',
       enabled: () => true,
       execute: () => {
@@ -616,7 +583,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.group',
       label: t('command.edit.group'),
-      shortcut: 'Ctrl+G',
       category: 'edit',
       // 统一由组编辑入口决定静默成组，或在跨集合且组面板打开时询问目标。
       enabled: () => canGroupSelection(),
@@ -628,7 +594,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'edit.ungroup',
       label: t('command.edit.ungroup'),
-      shortcut: 'Ctrl+Shift+G',
       category: 'edit',
       enabled: () => {
         // 检查选中物品是否有组
@@ -659,7 +624,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'view.focusSelection',
       label: t('command.view.focusSelection'),
-      shortcut: 'F',
       category: 'view',
       enabled: () =>
         (editorStore.activeScheme?.selectedItemIds.value.size ?? 0) > 0 &&
@@ -682,7 +646,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'view.toggleGizmoSpace',
       label: t('command.view.toggleGizmoSpace'),
-      shortcut: 'X',
       category: 'view',
       enabled: () => uiStore.viewMode === '3d' && editorStore.activeScheme !== null,
       execute: () => {
@@ -693,7 +656,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'view.toggleCameraMode',
       label: t('command.view.toggleCameraMode'),
-      shortcut: 'Tab',
       category: 'view',
       enabled: () => toggleCameraModeFn.value !== null,
       execute: () => {
@@ -714,7 +676,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'view.setWorkingCoordinateFromSelection',
       label: t('command.view.setWorkingCoordinateFromSelection'),
-      shortcut: 'Z',
       category: 'view',
       enabled: () => {
         const scheme = editorStore.activeScheme
@@ -745,7 +706,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'view.resetWorkingCoordinate',
       label: t('command.view.resetWorkingCoordinate'),
-      shortcut: 'Shift+Z',
       category: 'view',
       enabled: () => uiStore.workingCoordinateSystem.enabled,
       execute: () => {
@@ -834,7 +794,6 @@ export const useCommandStore = defineStore('command', () => {
     {
       id: 'help.openDocs',
       label: t('command.help.openDocs'),
-      shortcut: 'F1',
       category: 'help',
       enabled: () => true,
       execute: () => {
@@ -844,6 +803,13 @@ export const useCommandStore = defineStore('command', () => {
       },
     },
   ])
+
+  const commands = computed(() =>
+    definitions.value.map((cmd) => ({
+      ...cmd,
+      shortcut: isCommand(cmd.id) ? input.bindings[cmd.id] || undefined : undefined,
+    }))
+  )
 
   // 命令映射表
   const commandMap = computed(() => {

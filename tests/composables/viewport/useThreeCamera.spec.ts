@@ -3,6 +3,8 @@ import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { effectScope, nextTick, ref, type EffectScope } from 'vue'
 import { Box3, Vector3 } from 'three'
 import { useEditorStore } from '@/stores/editorStore'
+import { useCameraInputConfig } from '@/composables/viewport/useCameraInputConfig'
+import { useInputStore } from '@/stores/inputStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -15,18 +17,6 @@ vi.mock('@vueuse/core', async (importOriginal) => {
   return {
     ...actual,
     useRafFn: () => ({ pause: vi.fn(), resume: vi.fn(), isActive: ref(false) }),
-    useMagicKeys: () => ({
-      w: ref(false),
-      a: ref(false),
-      s: ref(false),
-      d: ref(false),
-      q: ref(false),
-      space: ref(false),
-      shift: ref(false),
-      ctrl: ref(false),
-      meta: ref(false),
-      alt: ref(false),
-    }),
   }
 })
 vi.mock('@/lib/viewport/spatialBounds', () => ({
@@ -161,4 +151,26 @@ describe('useThreeCamera scheme view preset inheritance', () => {
     expect(ui.currentViewPreset).toBe('front')
     expect(camera.controlMode.value).toBe('orbit')
   })
+})
+
+it('keeps orthographic pan separate from remapped flight elevation and acceleration', async () => {
+  const input = useInputStore()
+  useSettingsStore().settings.perspectiveControlMode = 'flight'
+  useEditorStore().createScheme('movement')
+  const camera = mountCamera()
+  const config = useCameraInputConfig()
+  input.apply({ ...input.bindings, 'camera.up': 'E', 'edit.duplicate': '' })
+  input.press({ key: ' ', code: 'Space' } as KeyboardEvent)
+  expect(config.shouldDisableSelection.value).toBe(true)
+  camera.switchToViewPreset('perspective')
+  await nextTick()
+  camera.handleNavPointerDown({ button: 0 } as PointerEvent)
+  expect(camera.isNavKeyPressed.value).toBe(false)
+  input.press({ key: 'E', shiftKey: true } as KeyboardEvent)
+  expect(camera.isNavKeyPressed.value).toBe(true)
+  input.release({ key: 'e' } as KeyboardEvent)
+  expect(camera.isNavKeyPressed.value).toBe(false)
+  input.press({ key: 'e', ctrlKey: true } as KeyboardEvent)
+  input.release({ key: 'Control' } as KeyboardEvent)
+  expect(camera.isNavKeyPressed.value).toBe(false)
 })

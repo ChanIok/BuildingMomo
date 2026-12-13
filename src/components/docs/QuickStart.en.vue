@@ -1,4 +1,8 @@
-<script setup lang="ts"></script>
+<script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
+import { storeToRefs } from 'pinia'
+const { bindings: keys } = storeToRefs(useInputStore())
+</script>
 
 <template>
   <div class="doc-content">
@@ -66,19 +70,30 @@
         Drag to select the area to copy:
         <ul>
           <li>Left-click and drag to select</li>
-          <li><code>Shift + Drag</code> to add to selection</li>
-          <li><code>Alt + Drag</code> to deselect</li>
+          <li v-if="keys['selection.add']">
+            <code>{{ keys['selection.add'] }} + Drag</code> to add to selection
+          </li>
+          <li v-if="keys['selection.subtract']">
+            <code>{{ keys['selection.subtract'] }} + Drag</code> to deselect
+          </li>
         </ul>
       </li>
-      <li>Press <code>Ctrl + C</code> to copy</li>
+      <li>
+        Press <code>{{ keys['edit.copy'] }}</code> to copy
+      </li>
     </ol>
 
     <h3>Step 4: Paste to Target</h3>
     <ol>
       <li>Switch to Scheme 2 tab</li>
-      <li>Press <code>Ctrl + V</code> to paste</li>
+      <li>
+        Press <code>{{ keys['edit.paste'] }}</code> to paste
+      </li>
       <li>Drag to adjust position</li>
-      <li>Press <code>Ctrl + S</code> or click <strong>File > Save to Game</strong></li>
+      <li>
+        Press <code>{{ keys['file.saveToGame'] }}</code> or click
+        <strong>File > Save to Game</strong>
+      </li>
     </ol>
     <p class="text-sm text-muted-foreground">
       <strong>Tip:</strong> Click <strong>Group</strong> in the right menu to group items. They will
@@ -120,17 +135,28 @@
     <h3>Step 2: Deselect First Floor</h3>
     <ol>
       <li>Switch to <strong>Perspective</strong> or <strong>Front View</strong></li>
-      <li>Hold <code>Alt</code> and drag-select first-floor items to deselect them</li>
+      <li>
+        Choose Subtract<span v-if="keys['selection.subtract']">
+          or hold <code>{{ keys['selection.subtract'] }}</code></span
+        >
+        and drag-select first-floor items to deselect them
+      </li>
       <li>Only upper floors should remain selected</li>
     </ol>
 
     <h3>Step 3: Transfer Upper Floors</h3>
     <ol>
       <li>Ensure upper-floor items are selected</li>
-      <li>Press <code>Ctrl + X</code> to cut</li>
+      <li>
+        Press <code>{{ keys['edit.cut'] }}</code> to cut
+      </li>
       <li>Click <strong>File &gt; New Scheme</strong> to create a temporary tab</li>
-      <li>Press <code>Ctrl + V</code> to paste items to the temporary scheme</li>
-      <li>Switch back to original scheme tab, press <code>Ctrl + S</code> to save</li>
+      <li>
+        Press <code>{{ keys['edit.paste'] }}</code> to paste items to the temporary scheme
+      </li>
+      <li>
+        Switch back to original scheme tab, press <code>{{ keys['file.saveToGame'] }}</code> to save
+      </li>
     </ol>
     <p class="text-sm text-muted-foreground">
       <strong>Tip:</strong> If you're comfortable with coordinates, you can alternatively use the
@@ -148,10 +174,21 @@
     <ol>
       <li>After decorating, click <strong>Recover from Stuck</strong> in-game to save progress</li>
       <li>In editor, re-import the scheme (opens as a new tab)</li>
-      <li>Switch to the temporary scheme tab, press <code>Ctrl + A</code> to select all items</li>
-      <li>Press <code>Ctrl + X</code> to cut</li>
-      <li>Switch to the newly imported scheme tab, press <code>Ctrl + V</code> to paste back</li>
-      <li>Press <code>Ctrl + S</code> to save, return to game and restore building. Done!</li>
+      <li>
+        Switch to the temporary scheme tab, press <code>{{ keys['edit.selectAll'] }}</code> to
+        select all items
+      </li>
+      <li>
+        Press <code>{{ keys['edit.cut'] }}</code> to cut
+      </li>
+      <li>
+        Switch to the newly imported scheme tab, press <code>{{ keys['edit.paste'] }}</code> to
+        paste back
+      </li>
+      <li>
+        Press <code>{{ keys['file.saveToGame'] }}</code> to save, return to game and restore
+        building. Done!
+      </li>
     </ol>
 
     <h2>Next Steps</h2>
@@ -161,8 +198,9 @@
       <li><strong>FAQ:</strong> Solutions to common issues</li>
     </ul>
     <p class="text-sm text-muted-foreground">
-      <strong>Shortcuts:</strong> <code>Ctrl + C/V</code> Copy/Paste, <code>Delete</code> Delete,
-      <code>Ctrl + Z</code> Undo
+      <strong>Shortcuts:</strong> <code>{{ keys['edit.copy'] }}</code> /
+      <code>{{ keys['edit.paste'] }}</code> Copy/Paste,
+      <code>{{ keys['edit.delete'] }}</code> Delete, <code>{{ keys['edit.undo'] }}</code> Undo
     </p>
   </div>
 </template>

@@ -1,3 +1,11 @@
+<script setup lang="ts">
+import { useInputStore } from '@/stores/inputStore'
+import { useI18n } from '@/composables/app/useI18n'
+import { storeToRefs } from 'pinia'
+const { bindings: keys } = storeToRefs(useInputStore())
+const { t } = useI18n()
+</script>
+
 <template>
   <div class="doc-content">
     <h1>User Guide</h1>
@@ -43,22 +51,34 @@
       <li>
         <strong>Orbit Mode (Default)</strong>:
         <ul>
-          <li><strong>Rotate</strong>: Hold <code>Middle Mouse</code> and drag</li>
+          <li>
+            <strong>Rotate</strong>: Hold
+            <code>{{ t('settings.inputBindings.keys.' + keys['camera.orbitRotate']) }}</code> and
+            drag
+          </li>
           <li><strong>Zoom</strong>: Mouse wheel</li>
         </ul>
       </li>
       <li>
-        <strong>Flight Mode</strong>: Press <code>W/A/S/D</code> to enter, similar to game controls.
+        <strong>Flight Mode</strong>: Click the mode name<span v-if="keys['view.toggleCameraMode']">
+          or press <code>{{ keys['view.toggleCameraMode'] }}</code></span
+        >
+        to switch modes.
         <ul>
           <li>
             <strong>Move</strong>: <code>W/A/S/D</code> (forward/back/left/right) |
-            <strong>Up/Down</strong>: <code>Q</code>(down) <code>Space</code>(up) |
-            <strong>Speed</strong>: Hold <code>Shift</code>
+            <strong>Up/Down</strong>: <code>{{ keys['camera.down'] }}</code
+            >(down) <code>{{ keys['camera.up'] }}</code
+            >(up) | <strong>Speed</strong>: Hold <code>Shift</code>
           </li>
-          <li><strong>Look Around</strong>: Hold <code>Middle Mouse</code> and drag</li>
           <li>
-            <strong>Exit</strong>: Press <code>F</code> to focus selected items and return to orbit
-            mode
+            <strong>Look Around</strong>: Hold
+            <code>{{ t('settings.inputBindings.keys.' + keys['camera.flightLook']) }}</code> and
+            drag
+          </li>
+          <li v-if="keys['view.focusSelection']">
+            <strong>Focus</strong>: Press <code>{{ keys['view.focusSelection'] }}</code> to frame
+            the selection.
           </li>
         </ul>
       </li>
@@ -70,17 +90,19 @@
     </p>
     <ul>
       <li>
-        <strong>Pan Canvas</strong>: Hold <code>Middle Mouse</code> and drag, or
-        <code>Space + Left Click</code> and drag
+        <strong>Pan Canvas</strong>: Hold
+        <code>{{ t('settings.inputBindings.keys.' + keys['camera.orbitRotate']) }}</code> and drag,
+        or <code>Space + Left Click</code> and drag
       </li>
       <li><strong>Zoom Canvas</strong>: Mouse wheel</li>
     </ul>
 
     <h3 class="mt-4 mb-2 text-base font-medium">Common Controls</h3>
     <ul>
-      <li>
-        <strong>Frame Selection (F)</strong>: Select an item and press <code>F</code> to quickly
-        focus on it, a lifesaver when you're lost.
+      <li v-if="keys['view.focusSelection']">
+        <strong>Frame Selection</strong>: Select an item and press
+        <code>{{ keys['view.focusSelection'] }}</code> to quickly focus on it, a lifesaver when
+        you're lost.
       </li>
       <li><strong>Reset View</strong>: Menu bar <strong>View &gt; Reset View</strong></li>
     </ul>
@@ -91,18 +113,27 @@
     <ul>
       <li><strong>Basic Selection</strong>: Click to select, drag to box select.</li>
       <li>
-        <strong>Combined Selection</strong>: <code>Shift</code> to add, <code>Alt</code> to
-        subtract, <code>Shift + Alt</code>
+        <strong>Combined Selection</strong>:
+        <code>{{ keys['selection.add'] || t('settings.inputBindings.keys.disabled') }}</code> to
+        add,
+        <code>{{ keys['selection.subtract'] || t('settings.inputBindings.keys.disabled') }}</code>
+        to subtract,
+        <code>{{ keys['selection.intersect'] || t('settings.inputBindings.keys.disabled') }}</code>
         to intersect.
       </li>
-      <li><strong>Select All</strong>: <code>Ctrl + A</code> (selects all visible items).</li>
+      <li>
+        <strong>Select All</strong>: <code>{{ keys['edit.selectAll'] }}</code> (selects all visible
+        items).
+      </li>
     </ul>
 
     <h3>Moving & Transforming</h3>
     <ul>
       <li>
-        <strong>Shortcuts</strong>: <code>Ctrl + C/V</code> (copy/paste), <code>Del</code> (delete),
-        <code>Ctrl + Z/Y</code>
+        <strong>Shortcuts</strong>: <code>{{ keys['edit.copy'] }}</code> /
+        <code>{{ keys['edit.paste'] }}</code> (copy/paste),
+        <code>{{ keys['edit.delete'] }}</code> (delete), <code>{{ keys['edit.undo'] }}</code> /
+        <code>{{ keys['edit.redo'] || t('settings.inputBindings.unbound') }}</code>
         (undo/redo).
       </li>
       <li>
@@ -110,7 +141,8 @@
         transform panel on the right.
       </li>
       <li>
-        <strong>Grouping</strong>: <code>Ctrl + G</code> (group), <code>Ctrl + Shift + G</code>
+        <strong>Grouping</strong>: <code>{{ keys['edit.group'] }}</code> (group),
+        <code>{{ keys['edit.ungroup'] }}</code>
         (ungroup). When the selection already touches a group, the rest is merged into it; with
         several groups you choose which one to keep.
       </li>
@@ -118,8 +150,11 @@
 
     <h3>Groups Panel</h3>
     <p>
-      Click <strong>Groups</strong> in the bottom canvas toolbar, or press <code>O</code> to open
-      the panel.
+      Click <strong>Groups</strong> in the bottom canvas toolbar<span
+        v-if="keys['tool.toggleGroupPanel']"
+        >, or press <code>{{ keys['tool.toggleGroupPanel'] }}</code></span
+      >
+      to open the panel.
     </p>
     <ul>
       <li>
@@ -225,7 +260,8 @@
     <p>Available when you import via "Link Game Folder":</p>
     <ol>
       <li>
-        After editing, press <code>Ctrl + S</code> or click <strong>File &gt; Save to Game</strong>
+        After editing, press <code>{{ keys['file.saveToGame'] }}</code> or click
+        <strong>File &gt; Save to Game</strong>
       </li>
       <li>The file will directly overwrite the scheme file in your game directory</li>
       <li>Return to the game and restore your build data as usual to apply the changes</li>
