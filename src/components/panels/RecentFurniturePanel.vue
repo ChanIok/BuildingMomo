@@ -29,7 +29,7 @@ const items = computed(() =>
   <section
     v-show="settingsStore.settings.showRecentFurniture"
     :aria-label="t('recentFurniture.title')"
-    class="flex max-h-[360px] min-h-0 w-20 flex-col overflow-hidden rounded-md border bg-background/90 shadow-xs backdrop-blur-sm select-none"
+    class="pointer-events-auto flex max-h-[360px] min-h-0 w-20 flex-col overflow-hidden rounded-md border bg-background/90 shadow-xs backdrop-blur-sm select-none"
     @pointerdown.stop
     @pointermove.stop
     @pointerup.stop

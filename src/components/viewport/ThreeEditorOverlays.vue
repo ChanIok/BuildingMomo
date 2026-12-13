@@ -222,15 +222,15 @@ function handleViewInfoClick() {
       {{ t('groups.showAll') }}
     </Button>
   </div>
-  <!-- 右上角状态信息组（禁止选中文本，避免拖拽/点击时误选） -->
+  <!-- 右上角状态信息组（禁止选中文本，避免拖拽/点击时误选；容器本身透传指针事件，避免左侧空白区域遮挡画布） -->
   <div
-    class="absolute top-4 right-4 z-30 flex max-h-[calc(100%-5.5rem)] flex-col items-end gap-2 select-none"
+    class="pointer-events-none absolute top-4 right-4 z-30 flex max-h-[calc(100%-5.5rem)] flex-col items-end gap-2 select-none"
   >
     <!-- 视图信息和侧边栏控制按钮（同一行） -->
     <div class="flex shrink-0 items-center gap-2">
       <!-- 视图信息 -->
       <div
-        class="flex items-baseline rounded-md border bg-background/90 px-3 py-2 text-xs shadow-xs backdrop-blur-sm"
+        class="pointer-events-auto flex items-baseline rounded-md border bg-background/90 px-3 py-2 text-xs shadow-xs backdrop-blur-sm"
       >
         <div class="flex items-baseline gap-2">
           <div
@@ -295,7 +295,7 @@ function handleViewInfoClick() {
       <button
         v-if="showSidebarToggle"
         type="button"
-        class="flex h-8 w-8 items-center justify-center rounded-md border bg-background/90 text-xs shadow-xs backdrop-blur-sm hover:bg-accent"
+        class="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-md border bg-background/90 text-xs shadow-xs backdrop-blur-sm hover:bg-accent"
         @click.stop="uiStore.toggleSidebar()"
       >
         <!-- 侧边栏展开时显示"关闭右侧面板"图标，折叠时显示"打开右侧面板"图标 -->
