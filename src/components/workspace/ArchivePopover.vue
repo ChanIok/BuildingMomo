@@ -231,7 +231,7 @@ async function updateEntry(id: string) {
       class="col-start-1 row-start-1 flex min-w-0 items-center gap-2 pr-1 pl-2.5 max-[480px]:gap-0 max-[480px]:px-0"
     >
       <Archive class="size-4 shrink-0 max-[480px]:hidden" />
-      <span class="flex-1 truncate text-sm font-semibold">{{ t('archive.title') }}</span>
+      <span class="flex-1 truncate text-sm">{{ t('archive.title') }}</span>
       <Button
         variant="ghost"
         size="icon"

@@ -771,7 +771,7 @@ watch(
       @keydown.esc.stop.prevent="close"
     >
       <header class="flex h-10 shrink-0 items-center gap-1.5 px-2">
-        <h2 class="text-sm font-semibold">{{ t('groups.title') }}</h2>
+        <h2 class="text-sm">{{ t('groups.title') }}</h2>
         <span class="text-xs text-muted-foreground tabular-nums">{{ groups.length }}</span>
         <div class="ml-auto flex">
           <Tooltip :delay-duration="300">

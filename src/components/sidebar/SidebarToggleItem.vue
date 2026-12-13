@@ -34,7 +34,7 @@ defineEmits<{
           </Toggle>
         </div>
       </TooltipTrigger>
-      <TooltipContent side="bottom" class="text-xs" :side-offset="-8">
+      <TooltipContent side="bottom" class="text-xs" :side-offset="-2">
         <div class="flex items-center gap-1.5">
           <span>{{ tooltip }}</span>
           <Kbd v-if="shortcut">{{ shortcut }}</Kbd>

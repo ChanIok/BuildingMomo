@@ -492,7 +492,7 @@ function handleIconError(event: Event) {
     class="dye-panel-container absolute top-4 left-4 z-50 flex max-h-[calc(100%-32px)] w-auto max-w-[calc(100%-2rem)] flex-col overflow-hidden rounded-md border border-border bg-background/90 shadow-2xl backdrop-blur-md"
   >
     <div class="flex items-center justify-between gap-4 p-3 pr-2">
-      <h3 class="text-sm font-semibold">{{ t('dyePanel.title') }}</h3>
+      <h3 class="text-sm">{{ t('dyePanel.title') }}</h3>
       <div class="flex items-center gap-1">
         <button
           type="button"
