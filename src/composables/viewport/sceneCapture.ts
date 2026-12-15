@@ -32,6 +32,7 @@ import {
   type AnalysisRenderSnapshot,
   type AnalysisCamera,
   type AnalysisViewRequest,
+  type ViewportCameraInfo,
 } from '@/lib/sceneAnalysis/images'
 
 const maxViewportCaptureSize = 1024
@@ -347,17 +348,24 @@ export function readAnalysisPixels(
   }
 }
 
-function viewportCameraDetails(camera: Camera) {
+function viewportCameraDetails(camera: Camera): ViewportCameraInfo {
   camera.updateMatrixWorld(true)
   const forward = camera.getWorldDirection(new Vector3())
-  const details: Record<string, unknown> = {
+  const elevation = (Math.asin(Math.max(-1, Math.min(1, -forward.z))) * 180) / Math.PI
+  const azimuth =
+    Math.hypot(forward.x, forward.y) < 1e-8
+      ? 0
+      : ((Math.atan2(-forward.y, -forward.x) * 180) / Math.PI + 360) % 360
+  return {
     projection: 'fov' in camera ? 'perspective' : 'orthographic',
-    position: camera.position.toArray(),
-    forward: forward.toArray(),
+    position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+    forward: { x: forward.x, y: forward.y, z: forward.z },
+    azimuth,
+    elevation,
+    ...('fov' in camera && typeof camera.fov === 'number' ? { fov: camera.fov } : {}),
     viewMatrix: camera.matrixWorldInverse.toArray(),
     projectionMatrix: camera.projectionMatrix.toArray(),
   }
-  return details
 }
 
 export function createSceneCapture(options: {
@@ -571,6 +579,11 @@ export function createSceneCapture(options: {
   }
   return {
     revision: options.getRevision,
+    getCamera() {
+      if (disposed) return null
+      const camera = options.getViewportCamera?.()
+      return camera ? viewportCameraDetails(camera) : null
+    },
     render(snapshot, request, task) {
       // Serialize encoding as well as draws to bound transient framebuffer memory.
       const result = queue.then(() => captureImage(snapshot, request, task))

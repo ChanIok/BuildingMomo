@@ -53,16 +53,23 @@ it('gives JS the full furniture catalog with localized names', async () => {
   expect(output.data).toMatchObject({ logs: [[1, '椅子', 1]] })
 })
 
-it('captures the current viewport without reading or returning furniture candidates', async () => {
+it('reads live camera metadata without capturing an image and renders viewport panels through api.render', async () => {
   const f = await setup()
-  const { output } = await f.run(
-    'const view=await api.viewport(); console.log(view.width,view.height)'
-  )
+  const { output } = await f.run(`
+    const cam = await api.camera()
+    const board = await api.render([{ kind: 'viewport', label: '当前画布' }])
+    console.log(cam.projection, cam.azimuth, board.width, board.height)
+  `)
   expect(output.ok).toBe(true)
-  expect(output.data).toMatchObject({ logs: [[100, 100]] })
-  expect(f.scene.viewport).toHaveBeenCalledWith('scheme-1', expect.any(AbortSignal))
+  expect(output.data).toMatchObject({ logs: [['perspective', 0, 100, 100]] })
+  expect(f.scene.camera).toHaveBeenCalledOnce()
+  expect(f.scene.render).toHaveBeenCalledWith(
+    null,
+    [{ label: '当前画布', kind: 'viewport' }],
+    expect.any(AbortSignal),
+    undefined
+  )
   expect(output.attachments).toHaveLength(1)
-  expect(output.attachments?.[0]?.details).toMatchObject({ schemeId: 'scheme-1' })
 })
 
 it('projects edited furniture into an explicit-member command and records one edit', async () => {
@@ -81,6 +88,7 @@ it('projects edited furniture into an explicit-member command and records one ed
           position: { x: 0, y: -20, z: 202 },
           rotation: { x: 0, y: 0, z: 0 },
           scale: { x: 1, y: 1, z: 1 },
+          colors: {},
           gameId: 1170000010,
           groupId: 7,
         },
@@ -164,4 +172,76 @@ it('rejects edits based on a stale furniture snapshot before any write', async (
   expect(output.ok).toBe(false)
   expect(output.error?.code).toBe('stale')
   expect(f.scene.apply).not.toHaveBeenCalled()
+})
+
+it('browses categories, paginates catalog by parent category, and renders catalog gameIds atlas', async () => {
+  const f = await setup()
+  const { output } = await f.run(`
+    const cats = await api.categories()
+    const inParent = await api.catalog({ categoryId: 10, offset: 0, limit: 10 })
+    const atlas = await api.render([{ gameIds: [1, 2], label: '候选', kind: 'atlas' }])
+    console.log(cats.length, inParent.map((x) => x.gameId), inParent[0].colors, atlas.width)
+  `)
+  expect(output.ok).toBe(true)
+  expect(output.data).toMatchObject({
+    logs: [[3, [1], { '1': [1, 2], '2': [1, 3] }, 100]],
+  })
+  expect(f.scene.render).toHaveBeenCalledWith(
+    null,
+    [{ label: '候选', kind: 'atlas', gameIds: [1, 2], layout: undefined }],
+    expect.any(AbortSignal),
+    undefined
+  )
+})
+
+it('exposes buildArea with math.inBuildArea, scheme validation, dye placement, and group origin', async () => {
+  const f = await setup()
+  const { output } = await f.run(`
+    const area = await api.buildArea()
+    const inside = api.math.inBuildArea({ x: 0, y: 0, z: 100 }, area)
+    const outside = api.math.inBuildArea({ x: 1000, y: 0, z: 100 }, area)
+    const report = await api.validate()
+    const relaxed = await api.validate({ checkRotation: false, checkGroupSize: false })
+    const placed = await api.place([{ gameId: 1, position: { x: 0, y: 0, z: 0 }, colors: { 1: 2 } }])
+    const sel = await api.selection()
+    await api.organize([{ name: '亭子', items: sel, origin: sel[0] }])
+    console.log(inside, outside, report.ok, relaxed.checks.rotation, placed.length)
+  `)
+  expect(output.ok).toBe(true)
+  expect(output.data).toMatchObject({ logs: [[true, false, true, false, 1]] })
+  expect(f.scene.validate).toHaveBeenNthCalledWith(1, 'scheme-1', undefined)
+  expect(f.scene.validate).toHaveBeenNthCalledWith(2, 'scheme-1', {
+    checkRotation: false,
+    checkGroupSize: false,
+  })
+  expect(f.scene.apply).toHaveBeenNthCalledWith(
+    1,
+    'scheme-1',
+    { kind: 'place', items: [{ gameId: 1, position: { x: 0, y: 0, z: 0 }, colors: { '1': 2 } }] },
+    'v1'
+  )
+  expect(f.scene.apply).toHaveBeenNthCalledWith(
+    2,
+    'scheme-1',
+    expect.objectContaining({
+      groups: [expect.objectContaining({ name: '亭子', originItemId: 'a' })],
+    }),
+    'v2'
+  )
+})
+
+it('creates and switches schemes without altering the fixed default scheme', async () => {
+  const f = await setup()
+  const { output } = await f.run(`
+    const before = await api.schemes()
+    const created = await api.createScheme('江南园林')
+    const switched = await api.switchScheme('scheme-1')
+    console.log(before[0].active, before[0].itemCount, created.id, created.name, switched.id)
+  `)
+  expect(output.ok).toBe(true)
+  expect(output.data).toMatchObject({
+    logs: [[true, 2, 'scheme-2', '江南园林', 'scheme-1']],
+  })
+  expect(f.scene.createScheme).toHaveBeenCalledWith('江南园林')
+  expect(f.scene.switchScheme).toHaveBeenCalledWith('scheme-1')
 })

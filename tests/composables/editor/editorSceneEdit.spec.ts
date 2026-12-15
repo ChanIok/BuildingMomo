@@ -248,3 +248,125 @@ it('rejects stale versions, out-of-scope members and non-finite coordinates befo
   expect(scheme.maxInstanceId.value).toBe(1002)
   expect(scheme.history.value?.transactionUndoStack ?? []).toHaveLength(0)
 })
+
+it('places, edits, validates and undoes furniture colors and combination color presets', () => {
+  const { editor, scheme, history } = setup()
+  let limitsEnabled = true
+  const sceneEdit = useEditorSceneEdit({
+    isReady: () => true,
+    isLimitDetectionEnabled: () => limitsEnabled,
+    getFurniture(gameId) {
+      if (gameId === 10) {
+        return {
+          name_cn: '花窗',
+          name_en: 'Window',
+          icon: '',
+          size: [100, 20, 100],
+          scaleRange: [0.5, 2],
+          rotationAllowed: { x: false, y: false, z: true },
+          categoryId: 1,
+          colors: { 1: { 1: { idx: 1 }, 2: { idx: 2 } }, 2: { 1: { idx: 3 } } },
+        }
+      }
+      if (gameId === 11) {
+        return {
+          name_cn: '单色石',
+          name_en: 'Stone',
+          icon: '',
+          size: [100, 100, 100],
+          scaleRange: [0.5, 2],
+          rotationAllowed: { x: true, y: true, z: true },
+          categoryId: 1,
+          colors: { 0: { 1: { idx: 1 }, 3: { idx: 3 } } },
+        }
+      }
+      if (gameId === 900) {
+        return {
+          name_cn: '组合亭',
+          name_en: 'Pavilion',
+          icon: '',
+          size: [200, 200, 200],
+          scaleRange: [1, 1],
+          rotationAllowed: { x: true, y: true, z: true },
+          categoryId: 1,
+          combination: [
+            { itemId: 10, position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+            { itemId: 11, position: [100, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          ],
+          combinationColorPresets: [
+            { id: 0, iconId: 0, colorMaps: [{ '1': 11 }, { '0': 1 }] },
+            { id: 7, iconId: 70, colorMaps: [{ '1': 12 }, { '0': 3 }] },
+          ],
+        }
+      }
+      return null
+    },
+    getScaleRange: () => [0.5, 2],
+  })
+
+  const placed = sceneEdit.apply(
+    {
+      kind: 'place',
+      items: [
+        { gameId: 10, position: { x: 0, y: 0, z: 0 }, colors: { '1': 2, '2': 1 } },
+        { gameId: 11, position: { x: 100, y: 0, z: 0 }, colors: { '0': 3 } },
+        { gameId: 900, position: { x: 200, y: 0, z: 0 }, colorPresetId: 7 },
+        { gameId: 900, position: { x: 400, y: 0, z: 0 } },
+      ],
+    },
+    { schemeId: scheme.id, sceneVersion: editor.sceneVersion }
+  )
+  const [win, stone, comboA, comboB, defaultComboA, defaultComboB] = scheme.items.value.slice(-6)
+  expect(win!.extra.ColorMap).toEqual({ '1': 12, '2': 21 })
+  expect(stone!.extra.ColorMap).toEqual({ '0': 3 })
+  expect(comboA!.extra.ColorMap).toEqual({ '1': 12 })
+  expect(comboB!.extra.ColorMap).toEqual({ '0': 3 })
+  expect(defaultComboA!.extra.ColorMap).toEqual({ '1': 11 })
+  expect(defaultComboB!.extra.ColorMap).toEqual({ '0': 1 })
+
+  // Invalid color area or index is rejected before committing
+  expect(() =>
+    sceneEdit.apply(
+      { kind: 'edit', items: [{ itemId: win!.internalId, colors: { '1': 9 } }] },
+      { schemeId: scheme.id, sceneVersion: editor.sceneVersion }
+    )
+  ).toThrow(/does not support color 9/)
+
+  // Editing colors updates ColorMap immutably and postcondition tracks undo
+  const editRes = sceneEdit.apply(
+    { kind: 'edit', items: [{ itemId: win!.internalId, colors: {} }] },
+    { schemeId: scheme.id, sceneVersion: editor.sceneVersion }
+  )
+  const post = sceneEditPostcondition(scheme, editRes.itemIds)
+  const cleared = scheme.items.value.find((i) => i.internalId === win!.internalId)!
+  expect(cleared.extra.ColorMap).toEqual({})
+  expect(verifySceneEdit(scheme, post)).toBe(true)
+
+  history.undo()
+  expect(verifySceneEdit(scheme, post)).toBe(false)
+  expect(scheme.items.value.find((i) => i.internalId === win!.internalId)!.extra.ColorMap).toEqual({
+    '1': 12,
+    '2': 21,
+  })
+
+  // Free XYZ rotation is always allowed on write; scale range still follows limit detection
+  sceneEdit.apply(
+    { kind: 'edit', items: [{ itemId: win!.internalId, rotation: { x: 30, y: 15, z: 0 } }] },
+    { schemeId: scheme.id, sceneVersion: editor.sceneVersion }
+  )
+  expect(scheme.items.value.find((i) => i.internalId === win!.internalId)!.rotation.x).toBe(30)
+
+  expect(() =>
+    sceneEdit.apply(
+      { kind: 'edit', items: [{ itemId: win!.internalId, scale: { x: 3, y: 3, z: 3 } }] },
+      { schemeId: scheme.id, sceneVersion: editor.sceneVersion }
+    )
+  ).toThrow(/scale must stay within/)
+  limitsEnabled = false
+  sceneEdit.apply(
+    { kind: 'edit', items: [{ itemId: win!.internalId, scale: { x: 3, y: 3, z: 3 } }] },
+    { schemeId: scheme.id, sceneVersion: editor.sceneVersion }
+  )
+  expect(placed.count).toBe(6)
+  expect(scheme.items.value.find((i) => i.internalId === win!.internalId)!.extra.Scale.Y).toBe(3)
+})

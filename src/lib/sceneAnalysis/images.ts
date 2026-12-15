@@ -44,9 +44,20 @@ export interface AnalysisImageOutput {
   height: number
   details: Record<string, unknown>
 }
+export interface ViewportCameraInfo {
+  readonly projection: 'perspective' | 'orthographic'
+  readonly position: AnalysisVector3
+  readonly forward: AnalysisVector3
+  readonly azimuth: number
+  readonly elevation: number
+  readonly fov?: number
+  readonly viewMatrix: readonly number[]
+  readonly projectionMatrix: readonly number[]
+}
 export interface AnalysisCaptureProvider {
   /** Environment/context generation, not camera or hover state. */
   revision?: () => number
+  getCamera?(): ViewportCameraInfo | null
   render(
     snapshot: AnalysisRenderSnapshot,
     request: AnalysisViewRequest,

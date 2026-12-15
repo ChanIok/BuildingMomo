@@ -1,7 +1,8 @@
-import { onScopeDispose } from 'vue'
+import { nextTick, onScopeDispose } from 'vue'
 import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useTabStore } from '@/stores/tabStore'
 import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import { useEditorOrganization } from '@/composables/editor/useEditorOrganization'
 import {
@@ -12,14 +13,60 @@ import {
 import { createAnalysisSnapshot } from '@/lib/sceneAnalysis/snapshot'
 import { createAnalysisRenderSnapshot } from '@/lib/sceneAnalysis/renderSnapshot'
 import { getAnalysisBounds } from '@/lib/sceneAnalysis/geometry'
-import { renderAnalysisAtlas } from '@/lib/sceneAnalysis/catalogAtlas'
+import { renderAnalysisAtlas, renderCatalogAtlasEntries } from '@/lib/sceneAnalysis/catalogAtlas'
 import { composeBoard } from '@/lib/sceneAnalysis/board'
 import {
   organizationPostcondition,
   verifyOrganization,
 } from '@/lib/sceneAnalysis/organizationState'
-import { AiError, assertNotAborted, type CatalogEntry, type EditorHost } from '@/lib/ai/types'
+import {
+  BUILD_Z_RANGE,
+  MAX_GROUP_SIZE,
+  isPointInPolygon2D,
+  isWorldBuildFilePath,
+  validateSchemeItems,
+} from '@/lib/scheme/schemeValidation'
+import { matrixTransform } from '@/lib/transform/matrixTransform'
+import { dataScaleToVisualScale } from '@/lib/transform/selectionScaleTransform'
+import {
+  AiError,
+  assertNotAborted,
+  type BuildAreaInfo,
+  type BuildAreaPolygon,
+  type CatalogCategory,
+  type CatalogEntry,
+  type EditorHost,
+  type SchemeSummary,
+  type SchemeValidationReport,
+} from '@/lib/ai/types'
 import type { AnalysisCaptureProvider, AnalysisImageOutput } from '@/lib/sceneAnalysis/images'
+import type { FurnitureColorConfig } from '@/types/furniture'
+
+function summarizeColorConfig(
+  config: FurnitureColorConfig | undefined
+): Record<string, number[]> | null {
+  if (!config) return null
+  const result: Record<string, number[]> = {}
+  const areas = Object.entries(config)
+    .map(([key, variants]) => [Number(key), variants] as const)
+    .filter(([area]) => Number.isSafeInteger(area) && area >= 0)
+    .sort((a, b) => a[0] - b[0])
+  for (const [area, variants] of areas) {
+    const indices = Object.keys(variants ?? {})
+      .map(Number)
+      .filter((n) => Number.isSafeInteger(n) && n > 0)
+      .sort((a, b) => a - b)
+    if (indices.length) result[String(area)] = indices
+  }
+  return Object.keys(result).length ? result : null
+}
+
+function formatSizeSubtitle(
+  size: readonly [number, number, number] | null | undefined
+): string | null {
+  if (!size) return null
+  return size.map((v) => Math.round(v)).join('×')
+}
 
 /** Captures explicit targets per operation; never owns a conversation-wide selection. */
 export function useAiEditorHost(
@@ -27,12 +74,14 @@ export function useAiEditorHost(
 ) {
   const editor = useEditorStore(),
     game = useGameDataStore(),
-    settings = useSettingsStore()
+    settings = useSettingsStore(),
+    tabStore = useTabStore()
   const organization = useEditorOrganization()
   const sceneEdit = useEditorSceneEdit({
     isReady: () => game.isInitialized,
     getFurniture: game.getFurniture,
     getScaleRange: game.getFurnitureScaleRange,
+    isLimitDetectionEnabled: () => settings.settings.enableLimitDetection,
   })
   const provider = options.getCaptureProvider ?? (() => null)
   const epoch = crypto.randomUUID()
@@ -46,6 +95,15 @@ export function useAiEditorHost(
     const scheme = editor.getSchemeById(id)
     if (!scheme) throw new AiError('scope', `Scheme is not loaded: ${id}`)
     return scheme
+  }
+  function summarizeScheme(scheme: ReturnType<typeof getScheme>): SchemeSummary {
+    return {
+      id: scheme.id,
+      name: scheme.name.value,
+      active: editor.activeSchemeId === scheme.id,
+      source: scheme.source.value,
+      itemCount: scheme.items.value.length,
+    }
   }
   const geometry = () => ({
     getFurnitureSize: game.getFurnitureSize,
@@ -76,13 +134,38 @@ export function useAiEditorHost(
       schemeId: editor.activeScheme?.id ?? null,
       title: editor.activeScheme?.name.value,
     }),
-    schemes: () => editor.schemes.map((s) => ({ id: s.id, name: s.name.value })),
+    schemes: () => editor.schemes.map(summarizeScheme),
+    async createScheme(name?: string) {
+      if (disposed) throw new AiError('cancelled')
+      const trimmed = name?.trim()
+      const id = editor.createScheme(trimmed || undefined)
+      await nextTick()
+      if (disposed) throw new AiError('cancelled')
+      return summarizeScheme(getScheme(id))
+    },
+    async switchScheme(id: string) {
+      const scheme = getScheme(id)
+      tabStore.openSchemeTab(scheme.id, scheme.name.value)
+      await nextTick()
+      if (disposed) throw new AiError('cancelled')
+      return summarizeScheme(getScheme(id))
+    },
     revision,
     selection: (id) => [...getScheme(id).selectedItemIds.value],
     structure(id) {
-      const tree = getScheme(id).collectionTree.value
+      const scheme = getScheme(id)
+      const tree = scheme.collectionTree.value
+      const instanceById = new Map(
+        scheme.items.value.map((item) => [item.internalId, item.instanceId])
+      )
       return {
-        groups: tree.groups.map((g) => ({ ...g })),
+        groups: tree.groups.map((g) => {
+          const originId = scheme.groupOrigins.value.get(g.groupId)
+          return {
+            ...g,
+            originInstanceId: originId ? (instanceById.get(originId) ?? null) : null,
+          }
+        }),
         collections: tree.nodes.map((c) => ({ ...c })),
       }
     },
@@ -138,6 +221,28 @@ export function useAiEditorHost(
         getBounds: (item) => getAnalysisBounds(item, geometry()),
       })
     },
+    categories(): CatalogCategory[] {
+      const counts = new Map<number, number>()
+      const categories = game.furnitureCategories
+      for (const item of Object.values(game.furnitureData)) {
+        let cursor: number | null | undefined = item.categoryId
+        const visited = new Set<number>()
+        while (cursor !== null && cursor !== undefined && !visited.has(cursor)) {
+          visited.add(cursor)
+          counts.set(cursor, (counts.get(cursor) ?? 0) + 1)
+          cursor = categories[cursor]?.parentId ?? null
+        }
+      }
+      return Object.values(categories)
+        .map((category) => ({
+          id: category.id,
+          nameZh: category.name_cn ?? null,
+          nameEn: category.name_en ?? null,
+          parentId: category.parentId ?? null,
+          itemCount: counts.get(category.id) ?? 0,
+        }))
+        .sort((a, b) => a.id - b.id)
+    },
     catalog(): CatalogEntry[] {
       return Object.entries(game.furnitureData).map(([key, item]) => {
         const gameId = Number(key)
@@ -146,30 +251,213 @@ export function useAiEditorHost(
           gameId,
           nameZh: item.name_cn ?? null,
           nameEn: item.name_en ?? null,
+          categoryId: Number.isSafeInteger(item.categoryId) ? item.categoryId : null,
           categoryZh: category?.name_cn ?? null,
           categoryEn: category?.name_en ?? null,
+          iconUrl: game.getIconUrl(gameId) || null,
           sizeCm: item.size ?? null,
-          scaleRange: item.scaleRange ?? null,
+          scaleRange: game.getFurnitureScaleRange(gameId) ?? item.scaleRange ?? null,
           rotationAllowed: item.rotationAllowed,
+          colors: summarizeColorConfig(item.colors),
           combination: Boolean(item.combination?.length),
+          combinationColorPresets: item.combinationColorPresets?.length
+            ? item.combinationColorPresets.map((preset) => preset.id)
+            : null,
         }
       })
     },
-    async render(id, panels, signal, layout) {
+    buildArea(): BuildAreaInfo {
+      const raw = game.buildableAreas
+      const polygons: BuildAreaPolygon[] = []
+      let minX = Infinity
+      let minY = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
+      if (raw) {
+        for (const [id, polygon] of Object.entries(raw)) {
+          const points: { x: number; y: number }[] = []
+          let pMinX = Infinity
+          let pMinY = Infinity
+          let pMaxX = -Infinity
+          let pMaxY = -Infinity
+          for (const vertex of polygon) {
+            if (!vertex || vertex.length < 2) continue
+            const world = matrixTransform.dataPositionToWorld({
+              x: vertex[0]!,
+              y: vertex[1]!,
+              z: 0,
+            })
+            points.push({ x: world.x, y: world.y })
+            pMinX = Math.min(pMinX, world.x)
+            pMinY = Math.min(pMinY, world.y)
+            pMaxX = Math.max(pMaxX, world.x)
+            pMaxY = Math.max(pMaxY, world.y)
+          }
+          if (!points.length) continue
+          polygons.push({
+            id,
+            bounds: { min: { x: pMinX, y: pMinY }, max: { x: pMaxX, y: pMaxY } },
+            points,
+          })
+          minX = Math.min(minX, pMinX)
+          minY = Math.min(minY, pMinY)
+          maxX = Math.max(maxX, pMaxX)
+          maxY = Math.max(maxY, pMaxY)
+        }
+      }
+      return {
+        loaded: Boolean(raw),
+        coordinateSystem: 'world-z-up',
+        zRange: { ...BUILD_Z_RANGE },
+        maxGroupSize: MAX_GROUP_SIZE,
+        bounds: polygons.length
+          ? {
+              min: { x: minX, y: minY, z: BUILD_Z_RANGE.min },
+              max: { x: maxX, y: maxY, z: BUILD_Z_RANGE.max },
+            }
+          : null,
+        polygons,
+      }
+    },
+    validate(id, options): SchemeValidationReport {
       const scheme = getScheme(id)
+      const items = scheme.items.value
+      const byId = new Map(items.map((item) => [item.internalId, item]))
+      const constraints = game.getFurnitureConstraintsMap()
+      const buildableAreas = game.buildableAreas
+      const coordinateChecksSkipped = isWorldBuildFilePath(scheme.filePath.value)
+      const limitDetectionEnabled = settings.settings.enableLimitDetection
+      const checkRotation = options?.checkRotation ?? limitDetectionEnabled
+      const checkGroupSize = options?.checkGroupSize ?? limitDetectionEnabled
+      const result = validateSchemeItems(
+        items,
+        { enableDuplicateDetection: true, enableLimitDetection: true },
+        {
+          buildableAreas,
+          furnitureConstraints: constraints,
+          schemeFilePath: scheme.filePath.value,
+          checkRotation,
+          checkGroupSize,
+        }
+      )
+      const polygons = buildableAreas ? Object.values(buildableAreas) : []
+      const groupCounts = new Map<number, number>()
+      for (const item of items) {
+        if (item.groupId > 0)
+          groupCounts.set(item.groupId, (groupCounts.get(item.groupId) ?? 0) + 1)
+      }
+      const outOfBounds = result.limitIssues.outOfBoundsItemIds
+        .map((internalId) => byId.get(internalId))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => {
+          const zBad = item.z < BUILD_Z_RANGE.min || item.z > BUILD_Z_RANGE.max
+          const xyBad =
+            polygons.length > 0 &&
+            !polygons.some((polygon) => isPointInPolygon2D({ x: item.x, y: item.y }, polygon))
+          const reason: 'xy' | 'z' | 'xy+z' = zBad && xyBad ? 'xy+z' : zBad ? 'z' : 'xy'
+          return { instanceId: item.instanceId, gameId: item.gameId, reason }
+        })
+      const oversizedGroups = result.limitIssues.oversizedGroups.map((groupId) => ({
+        groupId,
+        count: groupCounts.get(groupId) ?? 0,
+        max: MAX_GROUP_SIZE,
+      }))
+      const invalidScale = result.limitIssues.invalidScaleItemIds
+        .map((internalId) => byId.get(internalId))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => ({
+          instanceId: item.instanceId,
+          gameId: item.gameId,
+          scale: dataScaleToVisualScale(item.extra.Scale),
+          allowed: (game.getFurnitureScaleRange(item.gameId) ?? [1, 1]) as [number, number],
+        }))
+      const invalidRotation = result.limitIssues.invalidRotationItemIds
+        .map((internalId) => byId.get(internalId))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => ({
+          instanceId: item.instanceId,
+          gameId: item.gameId,
+          rotation: matrixTransform.dataRotationToVisual(item.rotation),
+          allowed: game.getFurniture(item.gameId)?.rotationAllowed ?? { x: true, y: true, z: true },
+        }))
+      const invalidColor = result.limitIssues.invalidColorItemIds
+        .map((internalId) => byId.get(internalId))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => ({ instanceId: item.instanceId, gameId: item.gameId }))
+      const conflictingColor = result.limitIssues.conflictingColorItemIds
+        .map((internalId) => byId.get(internalId))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => ({ instanceId: item.instanceId, gameId: item.gameId }))
+      const duplicates = result.duplicateGroups.map((group) =>
+        group
+          .map((internalId) => byId.get(internalId)?.instanceId)
+          .filter((instanceId): instanceId is number => instanceId !== undefined)
+      )
+      const ok =
+        !outOfBounds.length &&
+        !oversizedGroups.length &&
+        !invalidScale.length &&
+        !invalidRotation.length &&
+        !invalidColor.length &&
+        !conflictingColor.length &&
+        !duplicates.length
+      return {
+        ok,
+        limitDetectionEnabled,
+        checks: {
+          rotation: checkRotation,
+          groupSize: checkGroupSize,
+        },
+        buildAreaLoaded: Boolean(buildableAreas),
+        coordinateChecksSkipped,
+        totalItems: items.length,
+        outOfBounds,
+        oversizedGroups,
+        invalidScale,
+        invalidRotation,
+        invalidColor,
+        conflictingColor,
+        duplicates,
+      }
+    },
+    camera() {
+      if (disposed) return null
+      return provider()?.getCamera?.() ?? null
+    },
+    async render(id, panels, signal, layout) {
+      const hasViewportPanel = panels.some((panel) => panel.kind === 'viewport')
+      const needsScheme = panels.some((panel) => panel.kind === 'scene' || panel.members?.length)
+      const scheme = needsScheme
+        ? getScheme(
+            id ??
+              (() => {
+                throw new AiError('scope', 'Scene or item panels require a loaded scheme')
+              })()
+          )
+        : hasViewportPanel
+          ? editor.activeScheme
+          : null
+      if (hasViewportPanel && !scheme)
+        throw new AiError(
+          'image',
+          'Open a scheme in the model viewport before capturing the current view.'
+        )
       // The capture provider borrows instance geometry/materials from the live
       // viewport. Another scheme can reuse internal IDs: never borrow its slots.
-      const needsViewport = panels.some((panel) => panel.kind === 'scene')
+      const needsViewport = panels.some(
+        (panel) => panel.kind === 'scene' || panel.kind === 'viewport'
+      )
       const assertViewport = () => {
         if (needsViewport && editor.activeScheme !== scheme)
           throw new AiError(
             'image',
-            'Open the target scheme in the model viewport before scene rendering; atlas rendering does not require it.'
+            'Open the target scheme in the model viewport before scene or viewport rendering; atlas rendering does not require it.'
           )
       }
       assertViewport()
-      const version = revision(id)
-      const capture = provider()
+      const version = scheme ? revision(scheme.id) : null
+      const dbRevision = game.furnitureDBRevision
+      const capture = needsViewport ? provider() : null
       const captureRevision = capture?.revision?.()
       const policy = () =>
         JSON.stringify([
@@ -181,17 +469,20 @@ export function useAiEditorHost(
           settings.settings.todMinute,
           settings.settings.shadowsEnabled,
         ])
-      const renderPolicy = policy()
+      const renderPolicy = needsViewport ? policy() : null
       const task = {
         signal,
         assertCurrent: () => {
           assertNotAborted(signal)
+          if (disposed) throw new AiError('cancelled')
           assertViewport()
+          if (scheme && revision(scheme.id) !== version) throw new AiError('stale')
+          if (!scheme && game.furnitureDBRevision !== dbRevision) throw new AiError('stale')
           if (
-            revision(id) !== version ||
-            capture !== provider() ||
-            captureRevision !== capture?.revision?.() ||
-            renderPolicy !== policy()
+            needsViewport &&
+            (capture !== provider() ||
+              captureRevision !== capture?.revision?.() ||
+              renderPolicy !== policy())
           )
             throw new AiError('stale')
         },
@@ -201,42 +492,76 @@ export function useAiEditorHost(
       const batches = new Map<
         string,
         {
+          members: readonly string[]
           snapshot: ReturnType<EditorHost['snapshot']>
           descriptor?: ReturnType<typeof createAnalysisRenderSnapshot>
         }
       >()
       const prepared = panels.map((panel) => {
-        const key = JSON.stringify(panel.members)
+        if (panel.kind === 'viewport') return { panel }
+        if (panel.kind === 'atlas' && panel.gameIds) {
+          const entries = panel.gameIds.map((gameId, index) => {
+            const info = game.getFurniture(gameId)
+            return {
+              label: `C${index + 1}`,
+              gameId,
+              nameZh: info?.name_cn ?? null,
+              nameEn: info?.name_en ?? null,
+              iconUrl: game.getIconUrl(gameId) || null,
+              subtitle: formatSizeSubtitle(info?.size),
+            }
+          })
+          return { panel, entries }
+        }
+        const members = panel.members ?? []
+        const key = JSON.stringify(members)
         let batch = batches.get(key)
         if (!batch) {
-          batch = { snapshot: host.snapshot(id, panel.members) }
+          batch = { members, snapshot: host.snapshot(scheme!.id, members) }
           batches.set(key, batch)
         }
         return { panel, batch }
       })
       const outputs: { label: string; output: AnalysisImageOutput }[] = []
-      for (const { panel, batch } of prepared) {
+      for (const item of prepared) {
+        const { panel } = item
         task.assertCurrent()
-        const snapshot = batch.snapshot
         let output: AnalysisImageOutput
-        if (panel.kind === 'atlas') {
-          output = await renderAnalysisAtlas(snapshot, panel.layout ?? {}, task)
+        if (panel.kind === 'viewport') {
+          const activeCapture = provider()
+          if (!activeCapture?.captureViewport)
+            throw new AiError('image', 'Load the model viewport before capturing the current view')
+          const captured = await activeCapture.captureViewport(task)
+          output = {
+            ...captured,
+            details: {
+              ...captured.details,
+              schemeId: scheme!.id,
+              revision: version,
+            },
+          }
+        } else if (panel.kind === 'atlas' && item.entries) {
+          output = await renderCatalogAtlasEntries(item.entries, panel.layout ?? {}, task)
+        } else if (panel.kind === 'atlas') {
+          output = await renderAnalysisAtlas(item.batch!.snapshot, panel.layout ?? {}, task)
         } else {
-          const capture = provider()
-          if (!capture) throw new AiError('image', 'Load the model viewport before rendering')
+          const batch = item.batch!
+          const snapshot = batch.snapshot
+          const activeCapture = provider()
+          if (!activeCapture) throw new AiError('image', 'Load the model viewport before rendering')
           const descriptor = (batch.descriptor ??= createAnalysisRenderSnapshot(
             snapshot,
-            scheme.items.value,
+            scheme!.items.value,
             geometry()
           ))
-          output = await capture.render(
+          output = await activeCapture.render(
             descriptor,
             {
               camera: panel.camera,
               focusItemIds: panel.focus,
               width: panel.width,
               height: panel.height,
-              itemIds: panel.members,
+              itemIds: batch.members,
               color: panel.color,
               labels: panel.labels
                 ? Object.fromEntries(
@@ -250,7 +575,8 @@ export function useAiEditorHost(
           )
         }
         task.assertCurrent()
-        if (panel.kind !== 'atlas') {
+        if (panel.kind === 'scene') {
+          const snapshot = item.batch!.snapshot
           const ids = new Map(snapshot.items.map((i) => [i.id, i.instanceId]))
           const missing = output.details.missingItemIds as string[] | undefined
           output = {
@@ -260,7 +586,7 @@ export function useAiEditorHost(
               height: output.height,
               camera: output.details.camera,
               focus: panel.focus ? 'subset' : 'members',
-              requested: panel.members.length,
+              requested: item.batch!.members.length,
               rendered: Array.isArray(output.details.renderedItemIds)
                 ? output.details.renderedItemIds.length
                 : null,
@@ -276,51 +602,6 @@ export function useAiEditorHost(
       const board = await composeBoard(outputs, task, layout)
       task.assertCurrent()
       return board
-    },
-    async viewport(id, signal) {
-      const scheme = getScheme(id)
-      if (editor.activeScheme !== scheme)
-        throw new AiError(
-          'image',
-          'Open the target scheme in the model viewport before capturing the current view.'
-        )
-      const capture = provider()
-      if (!capture?.captureViewport)
-        throw new AiError('image', 'Load the model viewport before capturing the current view')
-      const version = revision(id)
-      const captureRevision = capture.revision?.()
-      const policy = () =>
-        JSON.stringify([
-          settings.settings.threeDisplayMode,
-          settings.settings.modelAssetProfile,
-          settings.settings.materialAssetProfile,
-          settings.settings.renderQuality,
-          settings.settings.lightingMode,
-          settings.settings.todMinute,
-          settings.settings.shadowsEnabled,
-        ])
-      const renderPolicy = policy()
-      const assertCurrent = () => {
-        assertNotAborted(signal)
-        if (
-          editor.activeScheme !== scheme ||
-          revision(id) !== version ||
-          capture !== provider() ||
-          captureRevision !== capture.revision?.() ||
-          renderPolicy !== policy()
-        )
-          throw new AiError('stale')
-      }
-      const output = await capture.captureViewport({ signal, assertCurrent })
-      assertCurrent()
-      return {
-        ...output,
-        details: {
-          ...output.details,
-          schemeId: id,
-          revision: version,
-        },
-      }
     },
     apply(id, parameters, version) {
       const scheme = getScheme(id)

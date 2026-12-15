@@ -40,6 +40,7 @@ export interface AnalysisItem {
   readonly position: AnalysisVector3
   readonly rotation: AnalysisVector3
   readonly scale: AnalysisVector3
+  readonly colors: Readonly<Record<string, number>>
   readonly bounds: AnalysisBounds | null
 }
 
@@ -105,6 +106,7 @@ export interface OrganizeItemsCommand {
     readonly collectionId: string | null
     readonly itemIds: readonly string[]
     readonly order: number
+    readonly originItemId?: string
   }[]
 }
 

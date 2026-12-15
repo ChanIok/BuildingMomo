@@ -7,205 +7,19 @@ import type {
   WorkspaceCollectionViewState,
   WorkspaceSchemeData,
 } from '@/types/persistence'
-import { checkFurnitureColors } from '@/lib/scheme/furnitureColorValidation'
-import { getSafeScaleRange } from '@/lib/transform/scaleLimits'
-
-// 旋转容差：如 0.0000001 应视为 0（禁止旋转的轴）。
-const EPSILON = 1e-6 // 0.000001
+import {
+  validateSchemeItems,
+  type FurnitureValidationConstraint,
+} from '@/lib/scheme/schemeValidation'
 
 // 状态
 let currentSnapshot: WorkspaceSnapshot | null = null
 let buildableAreas: Record<string, number[][]> | null = null
-let furnitureConstraints: Map<
-  string,
-  {
-    scaleRange?: [number, number]
-    rotationAllowed?: { x: boolean; y: boolean; z: boolean }
-    colorSchemes: number[]
-  }
-> | null = null
+let furnitureConstraints: Map<string, FurnitureValidationConstraint> | null = null
 let settings = {
   enableDuplicateDetection: true,
   enableLimitDetection: true,
   enableAutoSave: false,
-}
-
-function isWorldBuildFilePath(filePath?: string): boolean {
-  return typeof filePath === 'string' && filePath.startsWith('WORLDBUILD_')
-}
-
-// --- 验证逻辑（适配 AppItem）---
-
-// 射线投射算法
-function isPointInPolygon(point: { x: number; y: number }, polygon: number[][]): boolean {
-  let inside = false
-  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    const pi = polygon[i]
-    const pj = polygon[j]
-    if (!pi || !pj || pi.length < 2 || pj.length < 2) continue
-
-    const xi = pi[0]!
-    const yi = pi[1]!
-    const xj = pj[0]!
-    const yj = pj[1]!
-
-    const intersect =
-      yi > point.y !== yj > point.y && point.x < ((xj - xi) * (point.y - yi)) / (yj - yi) + xi
-    if (intersect) inside = !inside
-  }
-  return inside
-}
-
-function detectDuplicates(
-  items: AppItem[],
-  config: { enableDuplicateDetection: boolean }
-): string[][] {
-  if (!config.enableDuplicateDetection || items.length === 0) {
-    return []
-  }
-
-  // 映射索引：key = "gameId,x,y,z,pitch,yaw,roll,scaleX,scaleY,scaleZ"
-  const itemMap = new Map<string, string[]>()
-
-  for (const item of items) {
-    // AppItem 旋转：x=Roll, y=Pitch, z=Yaw
-    const rot = item.rotation
-    // 缩放在 extra 中
-    const scale = item.extra.Scale
-
-    const key = `${item.gameId},${item.x},${item.y},${item.z},${rot.y},${rot.z},${rot.x},${scale.X},${scale.Y},${scale.Z}`
-
-    let list = itemMap.get(key)
-    if (!list) {
-      list = []
-      itemMap.set(key, list)
-    }
-    list.push(item.internalId)
-  }
-
-  return Array.from(itemMap.values()).filter((group) => group.length > 1)
-}
-
-function checkLimits(
-  items: AppItem[],
-  config: { enableLimitDetection: boolean },
-  skipCoordinateChecks: boolean = false
-): ValidationResult['limitIssues'] {
-  const outOfBoundsItemIds: string[] = []
-  const oversizedGroups: number[] = []
-  const invalidScaleItemIds: string[] = []
-  const invalidRotationItemIds: string[] = []
-  const invalidColorItemIds: string[] = []
-  const conflictingColorItemIds: string[] = []
-
-  if (!config.enableLimitDetection) {
-    return {
-      outOfBoundsItemIds,
-      oversizedGroups,
-      invalidScaleItemIds,
-      invalidRotationItemIds,
-      invalidColorItemIds,
-      conflictingColorItemIds,
-    }
-  }
-
-  // 1. 组大小
-  const groupCounts = new Map<number, number>()
-  for (const item of items) {
-    const gid = item.groupId
-    if (gid > 0) {
-      groupCounts.set(gid, (groupCounts.get(gid) || 0) + 1)
-    }
-  }
-
-  groupCounts.forEach((count, gid) => {
-    if (count > 50) {
-      oversizedGroups.push(gid)
-    }
-  })
-
-  // 2. 边界（Z 和 XY）
-  const zRange = { min: -3500, max: 10200 }
-  const polygons = buildableAreas ? Object.values(buildableAreas) : []
-
-  if (!skipCoordinateChecks && (buildableAreas || zRange)) {
-    for (const item of items) {
-      let isInvalid = false
-
-      // 检查 Z
-      if (item.z < zRange.min || item.z > zRange.max) {
-        isInvalid = true
-      }
-
-      // 检查 XY
-      if (!isInvalid && polygons.length > 0) {
-        const point = { x: item.x, y: item.y }
-        let isInside = false
-
-        for (const polygon of polygons) {
-          if (isPointInPolygon(point, polygon)) {
-            isInside = true
-            break
-          }
-        }
-
-        if (!isInside) {
-          isInvalid = true
-        }
-      }
-
-      if (isInvalid) {
-        outOfBoundsItemIds.push(item.internalId)
-      }
-    }
-  }
-
-  // 3. 家具约束检查（缩放、旋转和染色）
-  if (furnitureConstraints) {
-    for (const item of items) {
-      const constraints = furnitureConstraints.get(item.gameId.toString())
-      if (!constraints) continue
-
-      const colors = checkFurnitureColors(item.extra.ColorMap, constraints.colorSchemes)
-      if (colors.invalidColor) invalidColorItemIds.push(item.internalId)
-      if (colors.conflictingColor) conflictingColorItemIds.push(item.internalId)
-
-      // 与编辑、导出共用 float32 舍入后的合法区间。
-      if (constraints.scaleRange) {
-        const scale = item.extra.Scale
-        const [min, max] = getSafeScaleRange(constraints.scaleRange)
-
-        if ([scale.X, scale.Y, scale.Z].some((value) => value < min || value > max)) {
-          invalidScaleItemIds.push(item.internalId)
-        }
-      }
-
-      // 检查旋转是否在禁止的轴上（使用 epsilon 容差，避免浮点数精度误报）
-      if (constraints.rotationAllowed) {
-        const rot = item.rotation
-        const allowed = constraints.rotationAllowed
-
-        // X轴（Roll）检查 - 使用容差判断是否接近 0
-        if (!allowed.x && Math.abs(rot.x) > EPSILON) {
-          invalidRotationItemIds.push(item.internalId)
-          continue // 避免重复添加
-        }
-        // Y轴（Pitch）检查 - 使用容差判断是否接近 0
-        if (!allowed.y && Math.abs(rot.y) > EPSILON) {
-          invalidRotationItemIds.push(item.internalId)
-        }
-      }
-    }
-  }
-
-  return {
-    outOfBoundsItemIds,
-    oversizedGroups,
-    invalidScaleItemIds,
-    invalidRotationItemIds,
-    invalidColorItemIds,
-    conflictingColorItemIds,
-  }
 }
 
 function runValidation(
@@ -213,13 +27,11 @@ function runValidation(
   config: { enableDuplicateDetection: boolean; enableLimitDetection: boolean },
   schemeFilePath?: string
 ): ValidationResult {
-  const duplicates = detectDuplicates(items, config)
-  const limits = checkLimits(items, config, isWorldBuildFilePath(schemeFilePath))
-
-  return {
-    duplicateGroups: duplicates,
-    limitIssues: limits,
-  }
+  return validateSchemeItems(items, config, {
+    buildableAreas,
+    furnitureConstraints,
+    schemeFilePath,
+  })
 }
 
 // --- 持久化逻辑 ---

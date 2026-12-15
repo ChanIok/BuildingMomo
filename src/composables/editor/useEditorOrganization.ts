@@ -104,7 +104,16 @@ export function useEditorOrganization() {
         throw new SceneAnalysisError('out_of_scope', 'Destination collection is hidden or locked')
       }
     }
-    const origins = reconcileGroupOrigins(scheme.groupOrigins.value, items)
+    const reconciledOrigins = reconcileGroupOrigins(scheme.groupOrigins.value, items)
+    const hasNewOrigin = command.groups.some((group) => group.originItemId !== undefined)
+    const origins = hasNewOrigin ? new Map(reconciledOrigins) : reconciledOrigins
+    if (hasNewOrigin) {
+      command.groups.forEach((group, index) => {
+        if (group.originItemId !== undefined) {
+          origins.set(groups[index]!.groupId, group.originItemId)
+        }
+      })
+    }
     const movedByGroup = new Map<number, number>(),
       previousCounts = new Map<number, number>()
     for (const item of scheme.items.value) {

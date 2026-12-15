@@ -1,4 +1,5 @@
 import { collectionAncestors, isCollectionTree } from '@/lib/scheme/collectionTree'
+import { decodeColorMapToRecord } from '@/lib/scheme/colorMap'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
 import { dataScaleToVisualScale } from '@/lib/transform/selectionScaleTransform'
 import {
@@ -65,6 +66,7 @@ export function createAnalysisSnapshot(input: AnalysisSnapshotInput): AnalysisSn
         position: readVector(matrixTransform.dataPositionToWorld(item)),
         rotation: readVector(matrixTransform.dataRotationToVisual(item.rotation)),
         scale: readVector(dataScaleToVisualScale(item.extra.Scale)),
+        colors: decodeColorMapToRecord(item.extra.ColorMap),
         bounds,
       }
     })

@@ -36,9 +36,22 @@ export function readOrganizeItems(
     }
   })
   const groups = input.groups.map((value, index) => {
-    const group = readObject(value, ['id', 'name', 'collectionId', 'itemIds', 'order'])
+    const group = readObject(value, [
+      'id',
+      'name',
+      'collectionId',
+      'itemIds',
+      'order',
+      'originItemId',
+    ])
     const itemIds = readStrings(group.itemIds, 'group item IDs')
     if (!itemIds.length) invalidInput('Groups cannot be empty')
+    const originItemId =
+      group.originItemId === undefined
+        ? undefined
+        : readString(group.originItemId, 'group origin item ID')
+    if (originItemId !== undefined && !itemIds.includes(originItemId))
+      invalidInput('Group origin must belong to that group')
     return {
       id: readString(group.id, 'local group ID', 100),
       name: readString(group.name, 'group name', 200),
@@ -46,6 +59,7 @@ export function readOrganizeItems(
         group.collectionId === null ? null : readString(group.collectionId, 'collection ID', 100),
       itemIds,
       order: group.order === undefined ? index : (group.order as number),
+      ...(originItemId === undefined ? {} : { originItemId }),
     }
   })
   if (new Set(groups.map((group) => group.id)).size !== groups.length)

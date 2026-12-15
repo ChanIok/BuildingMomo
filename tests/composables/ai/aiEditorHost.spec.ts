@@ -268,16 +268,36 @@ it('returns the original single scene blob, with panel metadata and no compositi
   expect(env.encode).not.toHaveBeenCalled()
 })
 
-it('captures the active viewport with camera metadata and no furniture candidates', async () => {
+it('reads live camera metadata via camera() and captures viewport panels via render()', async () => {
+  const getCamera = vi.fn(() => ({
+    projection: 'perspective' as const,
+    position: { x: 100, y: 0, z: 50 },
+    forward: { x: -1, y: 0, z: 0 },
+    azimuth: 0,
+    elevation: 0,
+    fov: 45,
+    viewMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    projectionMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+  }))
   const captureViewport = vi.fn(async () => ({
     ...sceneImage(),
     details: { camera: { projection: 'perspective' } },
   }))
-  const provider = { render: vi.fn(), captureViewport }
+  const provider = { render: vi.fn(), getCamera, captureViewport }
   const { host, scheme } = setup({ getCaptureProvider: () => provider })
-  const result = await host.viewport(scheme.id, new AbortController().signal)
+
+  expect(host.camera()).toMatchObject({ projection: 'perspective', azimuth: 0, fov: 45 })
+  expect(getCamera).toHaveBeenCalledOnce()
+
+  const result = await host.render(
+    null,
+    [{ label: '当前画布', kind: 'viewport' }],
+    new AbortController().signal
+  )
   expect(captureViewport).toHaveBeenCalledOnce()
-  expect(result.details).toMatchObject({ schemeId: scheme.id, revision: expect.any(String) })
+  expect(result.details).toMatchObject({
+    panels: [{ panel: 1, label: '当前画布', schemeId: scheme.id, revision: expect.any(String) }],
+  })
   expect(captureViewport.mock.calls[0]).toHaveLength(1)
 })
 
@@ -375,3 +395,171 @@ it.each(['abort', 'edit', 'switch', 'resources'])(
     expect(env.createElement).not.toHaveBeenCalled()
   }
 )
+
+it('exposes categories, world-space buildArea, full scheme validate, catalog atlas, and group origins', async () => {
+  const env = imageEnvironment()
+  const { host, scheme } = setup()
+  const game = useGameDataStore()
+  game.furnitureCategories = {
+    1: { id: 1, name_cn: '园林', name_en: 'Garden', iconId: 1, parentId: null },
+    2: { id: 2, name_cn: '假山', name_en: 'Rock', iconId: 2, parentId: 1 },
+  }
+  game.furnitureData = {
+    100: {
+      name_cn: '太湖石',
+      name_en: 'Taihu Rock',
+      icon: '',
+      size: [100, 80, 120],
+      scaleRange: [0.5, 2],
+      rotationAllowed: { x: false, y: false, z: true },
+      categoryId: 2,
+      colors: { 1: { 1: { idx: 1 }, 2: { idx: 2 } } },
+    },
+  }
+  game.isInitialized = true
+  // Data-space square [0..100] x [10..110] -> world-space Y negated to [-110..-10]
+  game.buildableAreas = {
+    main: [
+      [0, 10],
+      [100, 10],
+      [100, 110],
+      [0, 110],
+    ],
+  }
+
+  expect(host.categories()).toEqual([
+    { id: 1, nameZh: '园林', nameEn: 'Garden', parentId: null, itemCount: 1 },
+    { id: 2, nameZh: '假山', nameEn: 'Rock', parentId: 1, itemCount: 1 },
+  ])
+  expect(host.catalog()).toMatchObject([
+    { gameId: 100, categoryId: 2, colors: { '1': [1, 2] }, combination: false },
+  ])
+
+  const area = host.buildArea()
+  expect(area.loaded).toBe(true)
+  expect(area.bounds).toEqual({
+    min: { x: 0, y: -110, z: -3500 },
+    max: { x: 100, y: -10, z: 10200 },
+  })
+
+  // Render catalog atlas without a scheme or capture provider
+  const atlas = await host.render(
+    null,
+    [{ label: '山石', kind: 'atlas', gameIds: [100], layout: { columns: 1 } }],
+    new AbortController().signal
+  )
+  expect(atlas.details).toMatchObject({
+    panels: [{ panel: 1, label: '山石', labels: [{ label: 'C1', gameId: 100, nameZh: '太湖石' }] }],
+  })
+  expect(env.canvases[0]).toMatchObject({ width: 240, height: 232 })
+
+  // Place invalid items to verify validate() reports all violations in real time
+  scheme.items.value = [
+    makeAppItem({
+      internalId: 'ok-1',
+      instanceId: 10,
+      gameId: 100,
+      x: 50,
+      y: 50,
+      z: 0,
+      rotation: { x: 25, y: 0, z: 0 },
+      extra: { Scale: { X: 5, Y: 1, Z: 1 }, AttachID: 0, TempInfo: {}, ColorMap: { '1': 19 } },
+    }),
+    makeAppItem({
+      internalId: 'oob-1',
+      instanceId: 11,
+      gameId: 100,
+      x: 500,
+      y: 50,
+      z: 0,
+    }),
+  ]
+  const report = host.validate(scheme.id)
+  expect(report.ok).toBe(false)
+  expect(report.checks).toEqual({ rotation: true, groupSize: true })
+  expect(report.outOfBounds).toEqual([{ instanceId: 11, gameId: 100, reason: 'xy' }])
+  expect(report.invalidScale).toHaveLength(1)
+  expect(report.invalidRotation).toHaveLength(1)
+  expect(report.invalidColor).toEqual([{ instanceId: 10, gameId: 100 }])
+
+  // When enableLimitDetection is off, rotation & >50 group checks default off, but can be forced on
+  const settings = useSettingsStore()
+  const oversized = Array.from({ length: 51 }, (_, index) =>
+    makeAppItem({
+      internalId: `g-${index}`,
+      instanceId: 200 + index,
+      gameId: 100,
+      groupId: 9,
+      x: 50,
+      y: 50 + index * 0.1,
+      z: 0,
+      rotation: { x: 20, y: 0, z: 0 },
+    })
+  )
+  scheme.items.value = oversized
+  settings.settings.enableLimitDetection = false
+  const relaxed = host.validate(scheme.id)
+  expect(relaxed.ok).toBe(true)
+  expect(relaxed.checks).toEqual({ rotation: false, groupSize: false })
+  expect(relaxed.invalidRotation).toEqual([])
+  expect(relaxed.oversizedGroups).toEqual([])
+
+  const forced = host.validate(scheme.id, { checkRotation: true, checkGroupSize: true })
+  expect(forced.ok).toBe(false)
+  expect(forced.checks).toEqual({ rotation: true, groupSize: true })
+  expect(forced.invalidRotation).toHaveLength(51)
+  expect(forced.oversizedGroups).toEqual([{ groupId: 9, count: 51, max: 50 }])
+
+  // Restore original two items for group origin verification below
+  settings.settings.enableLimitDetection = true
+  scheme.items.value = [
+    makeAppItem({ internalId: 'ok-1', instanceId: 10, gameId: 100, x: 50, y: 50, z: 0 }),
+    makeAppItem({ internalId: 'oob-1', instanceId: 11, gameId: 100, x: 500, y: 50, z: 0 }),
+  ]
+
+  // Organizing with originItemId exposes originInstanceId in structure()
+  host.apply(
+    scheme.id,
+    {
+      collections: [],
+      groups: [
+        {
+          id: 'g0',
+          name: '假山组',
+          collectionId: null,
+          itemIds: ['ok-1', 'oob-1'],
+          originItemId: 'ok-1',
+        },
+      ],
+    },
+    host.revision(scheme.id)
+  )
+  expect(host.structure(scheme.id).groups).toMatchObject([{ name: '假山组', originInstanceId: 10 }])
+})
+
+it('creates and switches local schemes', async () => {
+  const { host, scheme, store } = setup()
+  expect(host.schemes()).toEqual([
+    { id: scheme.id, name: 'house', active: true, source: 'local', itemCount: 2 },
+  ])
+
+  const created = await host.createScheme('园林草稿')
+  expect(created).toMatchObject({
+    name: '园林草稿',
+    active: true,
+    source: 'local',
+    itemCount: 0,
+  })
+  expect(store.activeSchemeId).toBe(created.id)
+  expect(host.schemes().find((entry) => entry.id === scheme.id)?.active).toBe(false)
+
+  const switched = await host.switchScheme(scheme.id)
+  expect(switched).toEqual({
+    id: scheme.id,
+    name: 'house',
+    active: true,
+    source: 'local',
+    itemCount: 2,
+  })
+  expect(store.activeSchemeId).toBe(scheme.id)
+})

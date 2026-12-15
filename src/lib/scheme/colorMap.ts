@@ -1,4 +1,5 @@
 import type { GameColorMap } from '@/types/editor'
+import type { FurnitureColorConfig } from '@/types/furniture'
 
 export function cloneColorMap(colorMap: GameColorMap | undefined): GameColorMap | undefined {
   if (Array.isArray(colorMap)) return [...colorMap]
@@ -122,4 +123,44 @@ export function parseColorMapSlots(
 ): number[] {
   const groupMap = decodeColorMapToGroupMap(colorMap)
   return slotIds.map((slotId) => groupMap.get(slotId) ?? 0)
+}
+
+/** 将 ColorMap 解码为按区域编号升序排列的普通对象 `{ [area]: colorIndex }`。 */
+export function decodeColorMapToRecord(colorMap: GameColorMap | undefined): Record<string, number> {
+  const groupMap = decodeColorMapToGroupMap(colorMap)
+  const result: Record<string, number> = {}
+  for (const [area, colorIndex] of [...groupMap.entries()].sort((a, b) => a[0] - b[0])) {
+    result[String(area)] = colorIndex
+  }
+  return result
+}
+
+/** 判断家具染色配置是否属于简单单组模式（仅含 group 0 或无染色配置）。 */
+export function isSimpleColorConfig(config: FurnitureColorConfig | undefined): boolean {
+  if (!config) return true
+  const areas = Object.keys(config)
+    .map(Number)
+    .filter((id) => Number.isFinite(id))
+  return areas.length === 0 || (areas.length === 1 && areas[0] === 0)
+}
+
+/** 将 `{ [area]: colorIndex }` 编码为标准存档 `ColorMap`（0 表示该区域恢复默认色）。 */
+export function encodeColorRecordToColorMap(
+  colors: Readonly<Record<string, number>>,
+  config: FurnitureColorConfig | undefined
+): Record<string, number> {
+  const entries = Object.entries(colors)
+    .map(([key, value]) => [Number(key), value] as const)
+    .filter(([area, colorIndex]) => Number.isSafeInteger(area) && area >= 0 && colorIndex > 0)
+    .sort((a, b) => a[0] - b[0])
+
+  if (entries.length === 0) {
+    return isSimpleColorConfig(config) ? { '0': 0 } : {}
+  }
+
+  const normalized: Record<string, number> = {}
+  for (const [area, colorIndex] of entries) {
+    normalized[String(area)] = area === 0 ? colorIndex : area * 10 + colorIndex
+  }
+  return normalized
 }

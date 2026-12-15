@@ -64,8 +64,8 @@ it('sends the basic API and batch-render example in the first tool declaration, 
   const description = body.tools[0].function.description
   for (const signature of [
     'api.items(schemeId?)',
+    'api.camera()',
     'api.render(panels,layout?)',
-    'api.viewport()',
     'api.organize(groups,collections=[])',
     'vars.batches',
     'flatMap',

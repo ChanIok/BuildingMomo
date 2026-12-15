@@ -192,24 +192,87 @@ export interface ScriptItem {
   position: import('@/lib/sceneAnalysis/types').AnalysisVector3
   rotation: import('@/lib/sceneAnalysis/types').AnalysisVector3
   scale: import('@/lib/sceneAnalysis/types').AnalysisVector3
+  colors: Record<string, number>
   bounds: import('@/lib/sceneAnalysis/types').AnalysisBounds | null
+}
+export interface CatalogCategory {
+  id: number
+  nameZh: string | null
+  nameEn: string | null
+  parentId: number | null
+  itemCount: number
 }
 /** 完整物品库目录条目；场景里没有的家具也能被检索到。 */
 export interface CatalogEntry {
   gameId: number
   nameZh: string | null
   nameEn: string | null
+  categoryId: number | null
   categoryZh: string | null
   categoryEn: string | null
+  iconUrl: string | null
   sizeCm: readonly [number, number, number] | null
   scaleRange: readonly [number, number] | null
   rotationAllowed: { x: boolean; y: boolean; z: boolean }
+  colors: Record<string, number[]> | null
   combination: boolean
+  combinationColorPresets: number[] | null
+}
+export interface BuildAreaPolygon {
+  id: string
+  bounds: { min: { x: number; y: number }; max: { x: number; y: number } }
+  points: { x: number; y: number }[]
+}
+export interface BuildAreaInfo {
+  loaded: boolean
+  coordinateSystem: 'world-z-up'
+  zRange: { min: number; max: number }
+  maxGroupSize: number
+  bounds: {
+    min: { x: number; y: number; z: number }
+    max: { x: number; y: number; z: number }
+  } | null
+  polygons: BuildAreaPolygon[]
+}
+export interface SchemeValidationOptions {
+  /** 是否检测游戏内旋转轴限制；省略时跟随编辑器 enableLimitDetection 设置。 */
+  checkRotation?: boolean
+  /** 是否检测单组 50 件上限；省略时跟随编辑器 enableLimitDetection 设置。 */
+  checkGroupSize?: boolean
+}
+export interface SchemeValidationReport {
+  ok: boolean
+  limitDetectionEnabled: boolean
+  checks: {
+    rotation: boolean
+    groupSize: boolean
+  }
+  buildAreaLoaded: boolean
+  coordinateChecksSkipped: boolean
+  totalItems: number
+  outOfBounds: { instanceId: number; gameId: number; reason: 'xy' | 'z' | 'xy+z' }[]
+  oversizedGroups: { groupId: number; count: number; max: number }[]
+  invalidScale: {
+    instanceId: number
+    gameId: number
+    scale: { x: number; y: number; z: number }
+    allowed: [number, number]
+  }[]
+  invalidRotation: {
+    instanceId: number
+    gameId: number
+    rotation: { x: number; y: number; z: number }
+    allowed: { x: boolean; y: boolean; z: boolean }
+  }[]
+  invalidColor: { instanceId: number; gameId: number }[]
+  conflictingColor: { instanceId: number; gameId: number }[]
+  duplicates: number[][]
 }
 export interface RenderPanel {
   label: string
-  members: string[]
-  kind: 'scene' | 'atlas'
+  members?: string[]
+  gameIds?: number[]
+  kind: 'scene' | 'atlas' | 'viewport'
   focus?: string[]
   camera?: import('@/lib/sceneAnalysis/images').AnalysisCamera
   width?: number
@@ -218,30 +281,41 @@ export interface RenderPanel {
   color?: string
   labels?: boolean | string[]
 }
+export interface SchemeSummary {
+  id: string
+  name: string
+  active: boolean
+  source: 'local' | 'cloud'
+  itemCount: number
+}
 export interface EditorHost {
   context(): { schemeId: string | null; title?: string }
-  schemes(): { id: string; name: string }[]
+  schemes(): SchemeSummary[]
+  createScheme(name?: string): Promise<SchemeSummary>
+  switchScheme(schemeId: string): Promise<SchemeSummary>
   revision(schemeId: string): string
   selection(schemeId: string): string[]
   structure(schemeId: string): {
-    groups: import('@/lib/scheme/collectionTree').GroupMetadata[]
+    groups: (import('@/lib/scheme/collectionTree').GroupMetadata & {
+      originInstanceId: number | null
+    })[]
     collections: import('@/lib/scheme/collectionTree').SchemeCollection[]
   }
   snapshot(
     schemeId: string,
     members?: string[]
   ): import('@/lib/sceneAnalysis/types').AnalysisSnapshot
+  categories(): CatalogCategory[]
   catalog(): CatalogEntry[]
+  buildArea(): BuildAreaInfo
+  validate(schemeId: string, options?: SchemeValidationOptions): SchemeValidationReport
+  /** Read the live 3D viewport camera without capturing an image or changing scene state. */
+  camera(): import('@/lib/sceneAnalysis/images').ViewportCameraInfo | null
   render(
-    schemeId: string,
+    schemeId: string | null,
     panels: RenderPanel[],
     signal: AbortSignal,
     layout?: import('@/lib/sceneAnalysis/images').ImageLayout
-  ): Promise<import('@/lib/sceneAnalysis/images').AnalysisImageOutput>
-  /** Capture the active 3D viewport without changing camera, selection, or scene data. */
-  viewport(
-    schemeId: string,
-    signal: AbortSignal
   ): Promise<import('@/lib/sceneAnalysis/images').AnalysisImageOutput>
   apply(schemeId: string, parameters: unknown, version: string): ToolOutput
   verify(edit: EditOutcome): boolean

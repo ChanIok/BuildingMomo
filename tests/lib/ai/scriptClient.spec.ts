@@ -1,7 +1,9 @@
 import { expect, it, vi } from 'vitest'
 import { Worker as NodeWorker } from 'node:worker_threads'
+import { PerspectiveCamera, Vector3 } from 'three'
 import { createScriptExecutor } from '@/lib/ai/scriptClient'
 import { scriptMath } from '@/lib/ai/math'
+import { frameAnalysisCamera } from '@/composables/viewport/sceneCapture'
 import { analysisSnapshot } from '../../fixtures/sceneAnalysis'
 it('reuses coordinate transforms, statistics and conservative geometry', () => {
   const items = [...analysisSnapshot().items]
@@ -23,6 +25,57 @@ it('reuses coordinate transforms, statistics and conservative geometry', () => {
   expect(restored.x).toBeCloseTo(point.x)
   expect(restored.y).toBeCloseTo(point.y)
   expect(restored.z).toBe(point.z)
+})
+
+it('filters in-viewport items accurately with Three.js camera matrices and matches azimuth/elevation', () => {
+  const camera = new PerspectiveCamera(60, 1, 1, 5000)
+  camera.up.set(0, 0, 1)
+  camera.position.set(1000, 0, 0)
+  camera.lookAt(0, 0, 0)
+  camera.updateMatrixWorld(true)
+
+  const camInfo = {
+    position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+    viewMatrix: camera.matrixWorldInverse.toArray(),
+    projectionMatrix: camera.projectionMatrix.toArray(),
+  }
+
+  const candidates = [
+    { id: 'far', position: { x: -200, y: 0, z: 0 }, bounds: null },
+    { id: 'near', position: { x: 400, y: 0, z: 0 }, bounds: null },
+    { id: 'right-top', position: { x: 0, y: 200, z: 200 }, bounds: null },
+    { id: 'offscreen', position: { x: 0, y: 4000, z: 0 }, bounds: null },
+    { id: 'behind', position: { x: 1500, y: 0, z: 0 }, bounds: null },
+    {
+      id: 'wide-bounds',
+      position: { x: 0, y: 2000, z: 0 },
+      bounds: {
+        min: { x: -10, y: -10, z: -10 },
+        max: { x: 10, y: 2000, z: 10 },
+        source: 'model-aabb' as const,
+      },
+    },
+  ]
+  const visible = scriptMath.inViewport(candidates, camInfo)
+  expect(visible.map((entry) => entry.item.id)).toEqual(['near', 'right-top', 'far', 'wide-bounds'])
+  expect(visible[0]!.screen.x).toBeCloseTo(0.5)
+  expect(visible[0]!.screen.y).toBeCloseTo(0.5)
+  expect(visible[0]!.distance).toBeCloseTo(600)
+  // Looking from +X toward origin with Z-up: +Y is right (x > 0.5), +Z is up (y < 0.5)
+  expect(visible[1]!.screen.x).toBeGreaterThan(0.5)
+  expect(visible[1]!.screen.y).toBeLessThan(0.5)
+
+  // Verify azimuth/elevation convention matches frameAnalysisCamera
+  const framed = frameAnalysisCamera(
+    [new Vector3(-50, -50, 0), new Vector3(50, 50, 100)],
+    { azimuth: 135, elevation: 30, fov: 45 },
+    1
+  )
+  const forward = framed.getWorldDirection(new Vector3())
+  const elevation = (Math.asin(Math.max(-1, Math.min(1, -forward.z))) * 180) / Math.PI
+  const azimuth = ((Math.atan2(-forward.y, -forward.x) * 180) / Math.PI + 360) % 360
+  expect(azimuth).toBeCloseTo(135)
+  expect(elevation).toBeCloseTo(30)
 })
 /** Node 24 bridge loads the actual TS module worker. No duplicate evaluator. */
 function nativeWorkerFactory() {

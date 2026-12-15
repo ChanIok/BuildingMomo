@@ -11,7 +11,11 @@ import {
 } from '@/lib/transform/selectionScaleTransform'
 import { createSelectionTransformFrame, translateItems } from '@/lib/transform/selectionTransform'
 import { rotateItemsInWorkingCoordinate } from '@/lib/transform/rotationTransform'
-import { remapColorMapGroupIds } from '@/lib/scheme/colorMap'
+import {
+  decodeColorMapToRecord,
+  encodeColorRecordToColorMap,
+  remapColorMapGroupIds,
+} from '@/lib/scheme/colorMap'
 import { SceneAnalysisError, type AnalysisVector3 } from '@/lib/sceneAnalysis/types'
 import {
   invalidInput,
@@ -31,6 +35,7 @@ export interface SceneItemPatch {
   scale?: AnalysisVector3
   gameId?: number
   groupId?: number
+  colors?: Record<string, number>
 }
 
 export interface SceneItemPlacement {
@@ -39,6 +44,8 @@ export interface SceneItemPlacement {
   rotation?: AnalysisVector3
   scale?: AnalysisVector3
   groupId?: number
+  colors?: Record<string, number>
+  colorPresetId?: number
 }
 
 export interface SceneRotateCommand {
@@ -90,10 +97,35 @@ interface EditFields {
   scale?: AnalysisVector3
   gameId?: number
   groupId?: number
+  colors?: Record<string, number>
+  colorPresetId?: number
 }
 
-const editKeys = ['itemId', 'gameId', 'position', 'rotation', 'scale', 'groupId'] as const
-const placeKeys = ['gameId', 'position', 'rotation', 'scale', 'groupId'] as const
+const editKeys = ['itemId', 'gameId', 'position', 'rotation', 'scale', 'groupId', 'colors'] as const
+const placeKeys = [
+  'gameId',
+  'position',
+  'rotation',
+  'scale',
+  'groupId',
+  'colors',
+  'colorPresetId',
+] as const
+
+function readColors(value: unknown): Record<string, number> {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    invalidInput('colors must be an object mapping area IDs to color indices')
+  const result: Record<string, number> = {}
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    const area = Number(key)
+    if (!Number.isSafeInteger(area) || area < 0 || String(area) !== key)
+      invalidInput(`Invalid color area key: ${key}`)
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0)
+      invalidInput(`colors[${key}] must be a nonnegative integer`)
+    result[key] = raw
+  }
+  return result
+}
 
 function readFields(spec: Record<string, unknown>): EditFields {
   const fields: EditFields = {}
@@ -109,10 +141,16 @@ function readFields(spec: Record<string, unknown>): EditFields {
     if (!Number.isSafeInteger(spec.groupId)) invalidInput('groupId must be an integer')
     fields.groupId = spec.groupId as number
   }
+  if (spec.colors !== undefined) fields.colors = readColors(spec.colors)
+  if (spec.colorPresetId !== undefined) {
+    if (!Number.isSafeInteger(spec.colorPresetId) || (spec.colorPresetId as number) < 0)
+      invalidInput('colorPresetId must be a nonnegative integer')
+    fields.colorPresetId = spec.colorPresetId as number
+  }
   return fields
 }
 
-/** 校验输入形状；宿主提供目录时同时校验家具存在、旋转权限和缩放范围。 */
+/** 校验输入形状；宿主提供目录时同时校验家具存在、缩放范围与合法染色（写入不拦截自由 XYZ 旋转）。 */
 export function readSceneEditCommand(value: unknown): SceneEditCommand {
   const raw = readObject(value, [
     'kind',
@@ -196,18 +234,8 @@ export interface SceneEditRules {
   isReady: () => boolean
   getFurniture: (gameId: number) => FurnitureItem | null
   getScaleRange: (gameId: number) => [number, number] | null
-}
-
-const ROTATION_EPSILON = 1e-6
-
-function validateRotation(gameId: number, rotation: AnalysisVector3, furniture: FurnitureItem) {
-  const allowed = furniture.rotationAllowed
-  if (!allowed.x && Math.abs(rotation.x) > ROTATION_EPSILON)
-    invalidInput(`Furniture ${gameId} does not allow visual X rotation`)
-  if (!allowed.y && Math.abs(rotation.y) > ROTATION_EPSILON)
-    invalidInput(`Furniture ${gameId} does not allow visual Y rotation`)
-  if (!allowed.z && Math.abs(rotation.z) > ROTATION_EPSILON)
-    invalidInput(`Furniture ${gameId} does not allow visual Z rotation`)
+  /** 未提供时默认开启缩放限制检查；接入设置后与编辑器 enableLimitDetection 保持一致。 */
+  isLimitDetectionEnabled?: () => boolean
 }
 
 function validateScale(gameId: number, scale: AnalysisVector3, rules: SceneEditRules) {
@@ -215,6 +243,50 @@ function validateScale(gameId: number, scale: AnalysisVector3, rules: SceneEditR
   if (!range) return
   if ([scale.x, scale.y, scale.z].some((value) => value < range[0] || value > range[1]))
     invalidInput(`Furniture ${gameId} scale must stay within ${range[0]}..${range[1]}`)
+}
+
+function validateColors(gameId: number, colors: Record<string, number>, furniture: FurnitureItem) {
+  const active = Object.entries(colors).filter(([, colorIndex]) => colorIndex > 0)
+  if (!active.length) return
+  const config = furniture.colors
+  if (!config) invalidInput(`Furniture ${gameId} does not support dyeing`)
+  for (const [key, colorIndex] of active) {
+    const area = Number(key)
+    const variants = config[area]
+    if (!variants) {
+      const areas = Object.keys(config).sort((a, b) => Number(a) - Number(b))
+      invalidInput(`Furniture ${gameId} has no color area ${key} (available: ${areas.join(', ')})`)
+    }
+    if (!variants[colorIndex]) {
+      const indices = Object.keys(variants)
+        .map(Number)
+        .filter((n) => n > 0)
+        .sort((a, b) => a - b)
+      invalidInput(
+        `Furniture ${gameId} area ${key} does not support color ${colorIndex} (available: ${indices.join(', ')})`
+      )
+    }
+  }
+}
+
+function sameColorRecord(
+  a: Readonly<Record<string, number>>,
+  b: Readonly<Record<string, number>>
+): boolean {
+  const aEntries = Object.entries(a).filter(([, v]) => v > 0)
+  const bEntries = Object.entries(b).filter(([, v]) => v > 0)
+  if (aEntries.length !== bEntries.length) return false
+  return aEntries.every(([k, v]) => b[k] === v)
+}
+
+function sameColorMap(
+  current: AppItem['extra']['ColorMap'],
+  next: Record<string, number>
+): boolean {
+  if (!current || Array.isArray(current)) return false
+  const entries = Object.entries(current)
+  if (entries.length !== Object.keys(next).length) return false
+  return entries.every(([key, value]) => next[key] === value)
 }
 
 function sameVector(
@@ -225,7 +297,7 @@ function sameVector(
 }
 
 /** 不可变写回：只有真正变化的层级生成新引用，未变化的家具保留原引用。 */
-function applyPatch(item: AppItem, patch: SceneItemPatch): AppItem {
+function applyPatch(item: AppItem, patch: SceneItemPatch, furniture: FurnitureItem): AppItem {
   const position = patch.position
     ? matrixTransform.worldPositionToData(patch.position)
     : { x: item.x, y: item.y, z: item.z }
@@ -236,18 +308,36 @@ function applyPatch(item: AppItem, patch: SceneItemPatch): AppItem {
   const scale = patch.scale ? visualScaleToDataScale(patch.scale) : currentScale
   const gameId = patch.gameId ?? item.gameId
   const groupId = patch.groupId ?? item.groupId
+  const currentColors = decodeColorMapToRecord(item.extra.ColorMap)
+  const colorPatchEffective =
+    patch.colors !== undefined && !sameColorRecord(currentColors, patch.colors)
+  const nextColorMap = colorPatchEffective
+    ? encodeColorRecordToColorMap(patch.colors!, furniture.colors)
+    : undefined
   const positionChanged = !sameVector(position, item)
   const rotationChanged = !sameVector(rotation, item.rotation)
   const scaleChanged =
     scale.X !== currentScale.X || scale.Y !== currentScale.Y || scale.Z !== currentScale.Z
+  const colorChanged =
+    nextColorMap !== undefined && !sameColorMap(item.extra.ColorMap, nextColorMap)
   if (
     !positionChanged &&
     !rotationChanged &&
     !scaleChanged &&
+    !colorChanged &&
     gameId === item.gameId &&
     groupId === item.groupId
   )
     return item
+
+  const nextExtra =
+    scaleChanged || colorChanged
+      ? {
+          ...item.extra,
+          ...(scaleChanged ? { Scale: { ...scale } } : {}),
+          ...(colorChanged ? { ColorMap: { ...nextColorMap } } : {}),
+        }
+      : item.extra
 
   return {
     ...item,
@@ -257,7 +347,7 @@ function applyPatch(item: AppItem, patch: SceneItemPatch): AppItem {
     rotation: rotationChanged ? { ...rotation } : item.rotation,
     gameId,
     groupId,
-    extra: scaleChanged ? { ...item.extra, Scale: { ...scale } } : item.extra,
+    extra: nextExtra,
   }
 }
 
@@ -281,6 +371,7 @@ export function sceneEditPostcondition(scheme: HomeScheme, itemIds: string[]) {
       scale.Y,
       scale.Z,
       item.groupId,
+      decodeColorMapToRecord(item.extra.ColorMap),
     ]
   })
   return JSON.stringify({ kind: 'scene', itemIds, state })
@@ -309,9 +400,11 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
     return furniture
   }
 
+  const enforceLimits = () => rules.isLimitDetectionEnabled?.() ?? true
+
   function validateItem(item: AppItem) {
-    const furniture = furnitureRule(item.gameId)
-    validateRotation(item.gameId, matrixTransform.dataRotationToVisual(item.rotation), furniture)
+    furnitureRule(item.gameId)
+    if (!enforceLimits()) return
     validateScale(item.gameId, dataScaleToVisualScale(item.extra.Scale), rules)
   }
 
@@ -373,23 +466,54 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
         const furniture = furnitureRule(spec.gameId)
         const rotation = spec.rotation ?? { x: 0, y: 0, z: 0 }
         const scale = spec.scale ?? { x: 1, y: 1, z: 1 }
-        if (furniture) {
-          validateRotation(spec.gameId, rotation, furniture)
+        if (enforceLimits()) {
           validateScale(spec.gameId, scale, rules)
+        }
+        let combinationPreset:
+          NonNullable<FurnitureItem['combinationColorPresets']>[number] | undefined
+        if (furniture.combination?.length) {
           if (
-            furniture.combination?.length &&
-            (rotation.x !== 0 ||
-              rotation.y !== 0 ||
-              rotation.z !== 0 ||
-              scale.x !== 1 ||
-              scale.y !== 1 ||
-              scale.z !== 1)
+            rotation.x !== 0 ||
+            rotation.y !== 0 ||
+            rotation.z !== 0 ||
+            scale.x !== 1 ||
+            scale.y !== 1 ||
+            scale.z !== 1
           )
             invalidInput(
               `Combination furniture ${spec.gameId} only accepts default rotation and scale`
             )
+          if (spec.colors !== undefined)
+            invalidInput(
+              `Combination furniture ${spec.gameId} uses colorPresetId rather than colors; edit expanded members individually for custom colors`
+            )
+          if (spec.colorPresetId !== undefined) {
+            combinationPreset = furniture.combinationColorPresets?.find(
+              (preset) => preset.id === spec.colorPresetId
+            )
+            if (
+              !combinationPreset ||
+              combinationPreset.colorMaps.length !== furniture.combination.length
+            ) {
+              const ids = (furniture.combinationColorPresets ?? []).map((preset) => preset.id)
+              invalidInput(
+                `Combination furniture ${spec.gameId} has no colorPresetId ${spec.colorPresetId} (available: ${ids.join(', ')})`
+              )
+            }
+          } else {
+            const defaultPreset = furniture.combinationColorPresets?.find(
+              (preset) => preset.id === 0
+            )
+            if (defaultPreset && defaultPreset.colorMaps.length === furniture.combination.length) {
+              combinationPreset = defaultPreset
+            }
+          }
+        } else {
+          if (spec.colorPresetId !== undefined)
+            invalidInput(`colorPresetId only applies to combination furniture (${spec.gameId})`)
+          if (spec.colors !== undefined) validateColors(spec.gameId, spec.colors, furniture)
         }
-        return { spec, furniture }
+        return { spec, furniture, combinationPreset }
       })
       const itemCount = prepared.reduce(
         (count, { furniture }) => count + (furniture?.combination?.length || 1),
@@ -398,12 +522,12 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
       if (!Number.isSafeInteger(maxInstanceId + itemCount))
         invalidInput('Instance ID allocator exhausted')
       const created: AppItem[] = []
-      for (const { spec, furniture } of prepared) {
+      for (const { spec, furniture, combinationPreset } of prepared) {
         if (spec.groupId !== undefined) maxGroupId = Math.max(maxGroupId, spec.groupId)
         const position = matrixTransform.worldPositionToData(spec.position)
         if (furniture?.combination?.length) {
           const groupId = spec.groupId ?? ++maxGroupId
-          for (const member of furniture.combination)
+          for (const [index, member] of furniture.combination.entries())
             created.push(
               createPlacedItem(member.itemId, ++maxInstanceId, {
                 position: {
@@ -418,6 +542,7 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
                 },
                 scale: { X: member.scale[0], Y: member.scale[1], Z: member.scale[2] },
                 groupId,
+                colorMap: combinationPreset ? { ...combinationPreset.colorMaps[index] } : undefined,
               })
             )
         } else {
@@ -429,6 +554,10 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
                 : undefined,
               scale: spec.scale ? visualScaleToDataScale(spec.scale) : undefined,
               groupId: spec.groupId,
+              colorMap:
+                spec.colors !== undefined
+                  ? encodeColorRecordToColorMap(spec.colors, furniture.colors)
+                  : undefined,
             })
           )
         }
@@ -503,23 +632,28 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
       nextItems = previous.filter((item) => !removed.has(item.internalId))
     } else if (command.kind === 'edit') {
       const patches = new Map(command.items.map((item) => [item.itemId, item]))
+      const furnitureById = new Map<string, FurnitureItem>()
       itemIds = command.items.map((item) => item.itemId)
       for (const patch of command.items) {
         const current = previous.find((item) => item.internalId === patch.itemId)!
         const gameId = patch.gameId ?? current.gameId
         const furniture = furnitureRule(gameId)
+        furnitureById.set(patch.itemId, furniture)
         if (furniture.combination?.length && patch.gameId !== undefined)
           invalidInput(`Cannot edit an item into combination furniture ${gameId}; place it instead`)
-        validateRotation(
-          gameId,
-          patch.rotation ?? matrixTransform.dataRotationToVisual(current.rotation),
-          furniture
+        if (enforceLimits()) {
+          validateScale(gameId, patch.scale ?? dataScaleToVisualScale(current.extra.Scale), rules)
+        }
+        if (
+          patch.colors !== undefined &&
+          (patch.gameId !== undefined ||
+            !sameColorRecord(decodeColorMapToRecord(current.extra.ColorMap), patch.colors))
         )
-        validateScale(gameId, patch.scale ?? dataScaleToVisualScale(current.extra.Scale), rules)
+          validateColors(gameId, patch.colors, furniture)
       }
       nextItems = previous.map((item) => {
         const patch = patches.get(item.internalId)
-        return patch ? applyPatch(item, patch) : item
+        return patch ? applyPatch(item, patch, furnitureById.get(item.internalId)!) : item
       })
     } else {
       itemIds = command.itemIds
