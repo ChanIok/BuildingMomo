@@ -84,20 +84,29 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   let rebuildPending = false
   let rebuildRunner: Promise<void> | null = null
   let requestedRebuildSeq = 0
+  let committedScheme: typeof editorStore.activeScheme = null
+  let committedSceneVersion = -1
+  let deferredRebuildAfterDrag = false
   let modelPickBVH: ObjectBVH | null = null
   let modelPickMeshMap: Map<string, InstancedMesh> | null = null
   let modelPickBoundsDirty = false
 
-  function isModelCaptureReady() {
+  function isViewportCaptureReady() {
+    const mode = settingsStore.settings.threeDisplayMode
     return (
       !isDisposed &&
       !rebuildPending &&
       !rebuildRunner &&
       !isTransformDragging?.value &&
       interactionReady.value &&
-      settingsStore.settings.threeDisplayMode === 'model' &&
-      modelMode.isProjectionCurrent()
+      committedScheme === editorStore.activeScheme &&
+      committedSceneVersion === editorStore.sceneVersion &&
+      (mode !== 'model' || modelMode.isProjectionCurrent())
     )
+  }
+
+  function isModelCaptureReady() {
+    return settingsStore.settings.threeDisplayMode === 'model' && isViewportCaptureReady()
   }
 
   function buildSidebarHoveredItemIds(): Set<string> | null {
@@ -163,14 +172,23 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   }
 
   /** Wait for the same projection used by picking and the live viewport. */
-  async function waitUntilModelCaptureReady(signal: AbortSignal, timeoutMs = 10_000) {
+  async function waitUntilCaptureReady(
+    mode: 'model' | 'viewport',
+    signal: AbortSignal,
+    timeoutMs = 10_000
+  ) {
     const deadline = performance.now() + timeoutMs
-    while (!isModelCaptureReady()) {
+    const isReady = () => (mode === 'model' ? isModelCaptureReady() : isViewportCaptureReady())
+    while (!isReady()) {
       if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
+      if (mode === 'model' && settingsStore.settings.threeDisplayMode !== 'model')
+        throw new SceneAnalysisError('unavailable', 'Switch to model view before scene rendering')
       if (performance.now() >= deadline)
         throw new SceneAnalysisError(
           'unavailable',
-          'Model viewport did not finish rebuilding before capture timed out'
+          mode === 'model'
+            ? 'Model viewport did not finish rebuilding before capture timed out'
+            : 'The model viewport did not become ready before capture timed out'
         )
 
       const runner = rebuildRunner
@@ -186,10 +204,14 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     if (isDisposed) return
 
     const mode = settingsStore.settings.threeDisplayMode
+    const currentScheme = editorStore.activeScheme
     const items = getRenderItems()
     const version = editorStore.sceneVersion
     const isStale = () =>
-      isDisposed || seq !== requestedRebuildSeq || editorStore.sceneVersion !== version
+      isDisposed ||
+      seq !== requestedRebuildSeq ||
+      editorStore.activeScheme !== currentScheme ||
+      editorStore.sceneVersion !== version
     const meshTarget = boxMode.mesh.value
     const iconMeshTarget = iconMode.mesh.value
     const simpleBoxMeshTarget = simpleBoxMode.mesh.value
@@ -230,10 +252,12 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
           items,
           isStale,
         })
-        if (!committed || isDisposed || seq !== requestedRebuildSeq) {
+        if (!committed || isStale()) {
           return
         }
 
+        committedScheme = currentScheme
+        committedSceneVersion = version
         interactionReady.value = true
         if (!modelMode.structureChanged) {
           colorManager.updateModelItems(
@@ -282,7 +306,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     }
 
     // 当前构建已过期，直接丢弃结果（下一轮会提交最新状态）
-    if (isDisposed || seq !== requestedRebuildSeq) {
+    if (isStale()) {
       return
     }
 
@@ -302,6 +326,8 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       reverseMap.set(id, index)
     }
     idToIndexMap.value = reverseMap
+    committedScheme = currentScheme
+    committedSceneVersion = version
     interactionReady.value = true
 
     // 更新颜色
@@ -799,6 +825,8 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
 
   function invalidateVisibleInstances() {
     suspendInteraction()
+    committedScheme = null
+    committedSceneVersion = -1
     for (const mesh of [
       boxMode.mesh.value,
       iconMode.mesh.value,
@@ -867,12 +895,23 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     ([schemeId], previous) => {
       // 拖拽时不触发全量更新，由 handleGizmoChange 直接更新实例矩阵
       if (isTransformDragging?.value && schemeId === previous?.[0]) {
+        deferredRebuildAfterDrag = true
         return
       }
+      deferredRebuildAfterDrag = false
       scheduleRebuild()
     },
     { deep: false, immediate: true }
   )
+
+  if (isTransformDragging) {
+    watch(isTransformDragging, (dragging) => {
+      if (!dragging && deferredRebuildAfterDrag) {
+        deferredRebuildAfterDrag = false
+        scheduleRebuild()
+      }
+    })
+  }
 
   // 监听显示模式变化，立即重建实例
   watch(
@@ -1120,6 +1159,9 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   onUnmounted(() => {
     isDisposed = true
     rebuildPending = false
+    committedScheme = null
+    committedSceneVersion = -1
+    deferredRebuildAfterDrag = false
     modelPickBVH = null
     modelPickMeshMap = null
     console.log('[ThreeInstancedRenderer] Disposing resources')
@@ -1132,8 +1174,9 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
 
   // 返回统一接口
   return {
+    isViewportCaptureReady,
     isModelCaptureReady,
-    waitUntilModelCaptureReady,
+    waitUntilCaptureReady,
     isInteractionReady: computed(() => interactionReady.value),
     instancedMesh: boxMode.mesh,
     iconInstancedMesh: iconMode.mesh,

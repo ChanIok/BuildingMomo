@@ -385,8 +385,9 @@ const {
   updateSelectedInstancesMatrix,
   interactionAdapter: standardInteractionAdapter,
   isInteractionReady,
+  isViewportCaptureReady,
   isModelCaptureReady,
-  waitUntilModelCaptureReady,
+  waitUntilCaptureReady: waitUntilRendererCaptureReady,
   setHoveredItemId: setStandardHoveredItemId,
   setupIconFacing,
   renderSelectionOutlineMaskPass,
@@ -394,31 +395,33 @@ const {
   syncOutlineSceneTransform,
 } = useThreeInstancedRenderer(isTransformDragging)
 
-async function waitUntilCaptureReady(signal: AbortSignal) {
-  const deadline = performance.now() + 10_000
-  while (environmentTransition?.pending || !isModelCaptureReady()) {
-    if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
-    if (performance.now() >= deadline)
-      throw new SceneAnalysisError(
-        'unavailable',
-        'Model viewport did not finish preparing before capture timed out'
-      )
-    if (!environmentTransition?.pending)
-      await waitUntilModelCaptureReady(signal, Math.max(1, deadline - performance.now()))
-    else await new Promise((resolve) => setTimeout(resolve, 16))
-  }
+function isCaptureReady(mode: 'scene' | 'viewport') {
+  return (
+    !environmentTransition?.pending &&
+    (mode === 'scene' ? isModelCaptureReady() : isViewportCaptureReady())
+  )
 }
 
-async function waitUntilViewportReady(signal: AbortSignal) {
+async function waitUntilCaptureReady(mode: 'scene' | 'viewport', signal: AbortSignal) {
   const deadline = performance.now() + 10_000
-  while (environmentTransition?.pending || !isInteractionReady.value) {
+  while (!isCaptureReady(mode)) {
     if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
+    if (mode === 'scene' && settingsStore.settings.threeDisplayMode !== 'model')
+      throw new SceneAnalysisError('unavailable', 'Switch to model view before scene rendering')
     if (performance.now() >= deadline)
       throw new SceneAnalysisError(
         'unavailable',
-        'The model viewport did not become ready before capture timed out'
+        mode === 'scene'
+          ? 'Model viewport did not finish preparing before capture timed out'
+          : 'The model viewport did not become ready before capture timed out'
       )
-    await new Promise((resolve) => setTimeout(resolve, 16))
+    if (!environmentTransition?.pending)
+      await waitUntilRendererCaptureReady(
+        mode === 'scene' ? 'model' : 'viewport',
+        signal,
+        Math.max(1, deadline - performance.now())
+      )
+    else await new Promise((resolve) => setTimeout(resolve, 16))
   }
 }
 
@@ -634,14 +637,14 @@ function handleTresReady(context: any) {
       renderer,
       scene,
       getLayer: () => furnitureRender.value,
-      isReady: () => !environmentTransition?.pending && isModelCaptureReady(),
-      waitUntilReady: waitUntilCaptureReady,
+      isReady: () => isCaptureReady('scene'),
+      waitUntilReady: (signal) => waitUntilCaptureReady('scene', signal),
       beforeRender: () => furniture.beforeRender(),
       invalidate: () => context.renderer.invalidate(),
       getRevision: () => captureRevision.value,
       getViewportCamera: () => activeCameraRef.value,
-      isViewportReady: () => !environmentTransition?.pending && isInteractionReady.value,
-      waitUntilViewportReady,
+      isViewportReady: () => isCaptureReady('viewport'),
+      waitUntilViewportReady: (signal) => waitUntilCaptureReady('viewport', signal),
       withCamera(camera, draw) {
         const previous = captureCamera
         captureCamera = camera

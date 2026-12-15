@@ -58,6 +58,7 @@ export interface AnalysisCaptureProvider {
   /** Environment/context generation, not camera or hover state. */
   revision?: () => number
   getCamera?(): ViewportCameraInfo | null
+  waitUntilReady?(mode: 'scene' | 'viewport', signal: AbortSignal): Promise<void>
   render(
     snapshot: AnalysisRenderSnapshot,
     request: AnalysisViewRequest,

@@ -393,8 +393,11 @@ export function createSceneCapture(options: {
         '3D viewport is not ready; wait for loading and end dragging before capturing'
       )
     }
-    if ((!options.getLayer() || !options.isReady()) && options.waitUntilReady)
+    if ((!options.getLayer() || !options.isReady()) && options.waitUntilReady) {
       await options.waitUntilReady(task.signal)
+      assertImageTask(task)
+      if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
+    }
     const layer = options.getLayer()
     if (!layer || !options.isReady()) {
       throw new SceneAnalysisError(
@@ -514,8 +517,11 @@ export function createSceneCapture(options: {
         '3D viewport is not ready; wait for loading and end dragging before capturing'
       )
     const viewportReady = options.isViewportReady ?? options.isReady
-    if (!viewportReady() && options.waitUntilViewportReady)
+    if (!viewportReady() && options.waitUntilViewportReady) {
       await options.waitUntilViewportReady(task.signal)
+      assertImageTask(task)
+      if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
+    }
     if (!viewportReady())
       throw new SceneAnalysisError(
         'unavailable',
@@ -583,6 +589,26 @@ export function createSceneCapture(options: {
       if (disposed) return null
       const camera = options.getViewportCamera?.()
       return camera ? viewportCameraDetails(camera) : null
+    },
+    async waitUntilReady(mode, signal) {
+      if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
+      if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
+      if (options.renderer.getContext().isContextLost()) {
+        throw new SceneAnalysisError(
+          'unavailable',
+          '3D viewport is not ready; wait for loading and end dragging before capturing'
+        )
+      }
+      if (mode === 'scene') {
+        if ((!options.getLayer() || !options.isReady()) && options.waitUntilReady)
+          await options.waitUntilReady(signal)
+      } else {
+        const viewportReady = options.isViewportReady ?? options.isReady
+        if (!viewportReady() && options.waitUntilViewportReady)
+          await options.waitUntilViewportReady(signal)
+      }
+      if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
+      if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
     },
     render(snapshot, request, task) {
       // Serialize encoding as well as draws to bound transient framebuffer memory.

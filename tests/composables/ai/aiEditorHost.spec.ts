@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { effectScope } from 'vue'
+import { Box3, Vector3 } from 'three'
 import { useAiEditorHost } from '@/composables/ai/useAiEditorHost'
+import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -19,6 +21,7 @@ beforeEach(() => {
   useSettingsStore().isAuthenticated = true
 })
 afterEach(() => {
+  furnitureRender.value = null
   scopes.splice(0).forEach((scope) => scope.stop())
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -563,6 +566,82 @@ it('creates and switches local schemes', async () => {
   })
   expect(store.activeSchemeId).toBe(scheme.id)
 })
+
+it('waits for model readiness before snapshotting bounds and sampling captureRevision', async () => {
+  const gameId = 1170000010
+  const game = useGameDataStore()
+  game.furnitureData = {
+    [gameId]: {
+      name_cn: '木箱',
+      name_en: 'Crate',
+      icon: '',
+      size: [100, 100, 100],
+      scaleRange: [0.5, 2],
+      rotationAllowed: { x: true, y: true, z: true },
+      categoryId: 1,
+    },
+  }
+  game.furnitureDB = new Map([[gameId, { meshes: [{}] } as never]])
+  let loaded = false
+  let generation = 0
+  furnitureRender.value = {
+    getModelBounds: (id: number) =>
+      loaded && id === gameId
+        ? new Box3(new Vector3(-10, -10, 0), new Vector3(10, 10, 20))
+        : undefined,
+  } as never
+
+  const render = vi.fn(async () => sceneImage())
+  const waitUntilReady = vi.fn(async () => {
+    loaded = true
+    generation++
+  })
+  const provider = { render, waitUntilReady, revision: () => generation }
+  const { host, scheme } = setup({ getCaptureProvider: () => provider })
+
+  const result = await host.render(
+    scheme.id,
+    [{ label: 'Cold model', kind: 'scene', members: ['a'] }],
+    new AbortController().signal
+  )
+  expect(waitUntilReady).toHaveBeenCalledWith('scene', expect.any(AbortSignal))
+  expect(render).toHaveBeenCalledOnce()
+  const descriptor = render.mock.calls[0]![0]
+  expect(descriptor.items[0]).toMatchObject({
+    itemId: 'a',
+    bounds: { source: 'model-aabb' },
+  })
+  expect(descriptor.items[0]?.worldMatrix).toHaveLength(16)
+  expect(result.details).toMatchObject({ panels: [{ panel: 1, rendered: 1 }] })
+})
+
+it.each(['edit', 'provider'])(
+  'rejects as stale when %s changes while waiting for capture readiness',
+  async (action) => {
+    let release!: () => void
+    const render = vi.fn(async () => sceneImage())
+    const waitUntilReady = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+        })
+    )
+    let activeProvider: Record<string, unknown> = { render, waitUntilReady }
+    const { host, scheme } = setup({ getCaptureProvider: () => activeProvider as never })
+    const run = host.render(
+      scheme.id,
+      [{ label: 'A', kind: 'scene', members: ['a'] }],
+      new AbortController().signal
+    )
+    expect(waitUntilReady).toHaveBeenCalledOnce()
+    if (action === 'edit')
+      scheme.items.value = scheme.items.value.map((item) => ({ ...item, x: 5 }))
+    if (action === 'provider') activeProvider = { render: vi.fn(), waitUntilReady: vi.fn() }
+    release()
+    await expect(run).rejects.toMatchObject({ code: 'stale' })
+    expect(render).not.toHaveBeenCalled()
+  }
+)
 
 it('never reuses a revision when a closed scheme ID is reopened', () => {
   const { host, scheme, store } = setup()

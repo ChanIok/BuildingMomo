@@ -1,7 +1,7 @@
 import { useEditorRemoval } from '@/composables/editor/useEditorRemoval'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { effectScope, nextTick, type EffectScope } from 'vue'
+import { effectScope, nextTick, ref, type EffectScope } from 'vue'
 import { Color, Matrix4, OrthographicCamera, Raycaster, Vector3 } from 'three'
 import type { AppItem } from '@/types/editor'
 import { useEditorStore } from '@/stores/editorStore'
@@ -460,4 +460,38 @@ it('filters slide-path segments and nodes through group visibility', () => {
   store.showAllGroups()
   expect(renderer.segmentMesh.value!.count).toBe(2)
   expect(renderer.pointMesh.value!.count).toBe(4)
+})
+
+it('tracks committed sceneVersion for viewport readiness, fails fast outside model mode, and flushes drag-deferred rebuilds', async () => {
+  const { store, scheme } = setup()
+  useSettingsStore().settings.threeDisplayMode = 'simple-box'
+  const dragging = ref(false)
+  const renderer = scope.run(() => useThreeInstancedRenderer(dragging))!
+  await vi.waitFor(() => expect(renderer.isViewportCaptureReady()).toBe(true))
+
+  // Outside model mode, waiting for model capture must reject immediately instead of timing out.
+  await expect(
+    renderer.waitUntilCaptureReady('model', new AbortController().signal, 10_000)
+  ).rejects.toMatchObject({ code: 'unavailable' })
+
+  // A new sceneVersion immediately marks viewport capture unready until rebuilt.
+  scheme.items.value = [...scheme.items.value, item('added', 0, 500)]
+  store.triggerSceneUpdate()
+  expect(renderer.isViewportCaptureReady()).toBe(false)
+  await renderer.waitUntilCaptureReady('viewport', new AbortController().signal, 2_000)
+  expect(renderer.isViewportCaptureReady()).toBe(true)
+  expect(renderer.simpleBoxInstancedMesh.value?.count).toBe(4)
+
+  // A sceneVersion change skipped during drag must still rebuild when drag ends without a new edit.
+  dragging.value = true
+  scheme.items.value = [...scheme.items.value, item('during-drag', 0, 700)]
+  store.triggerSceneUpdate()
+  await nextTick()
+  expect(renderer.simpleBoxInstancedMesh.value?.count).toBe(4)
+  expect(renderer.isViewportCaptureReady()).toBe(false)
+
+  dragging.value = false
+  await renderer.waitUntilCaptureReady('viewport', new AbortController().signal, 2_000)
+  expect(renderer.isViewportCaptureReady()).toBe(true)
+  expect(renderer.simpleBoxInstancedMesh.value?.count).toBe(5)
 })

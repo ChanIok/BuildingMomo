@@ -624,3 +624,54 @@ it('waits for the live projection before capturing after a scene edit', async ()
   material.dispose()
   mesh.dispose()
 })
+
+it('exposes waitUntilReady and re-checks task validity after async wait before drawing', async () => {
+  const { mesh, snapshot, geometry, material } = fixture()
+  const { renderer } = rendererMock()
+  let ready = false
+  let stale = false
+  const waitUntilReady = vi.fn(async () => {
+    ready = true
+    stale = true
+  })
+  const waitUntilViewportReady = vi.fn(async () => {
+    ready = true
+  })
+  const glRenderer = { ...renderer, getContext: () => ({ isContextLost: () => false }) }
+  const provider = createSceneCapture({
+    renderer: glRenderer as never,
+    scene: new Scene(),
+    getLayer: () => ({ getInstance: () => ({ mesh, index: 0 }) }) as never,
+    isReady: () => ready,
+    waitUntilReady,
+    isViewportReady: () => ready,
+    waitUntilViewportReady,
+    beforeRender() {},
+    invalidate() {},
+    getRevision: () => 0,
+    withCamera(_camera, draw) {
+      return draw()
+    },
+  })
+  await provider.waitUntilReady!('viewport', new AbortController().signal)
+  expect(waitUntilViewportReady).toHaveBeenCalledOnce()
+
+  ready = false
+  await expect(
+    provider.render(
+      snapshot,
+      { itemIds: ['a'] },
+      {
+        signal: new AbortController().signal,
+        assertCurrent() {
+          if (stale) throw new Error('stale')
+        },
+      }
+    )
+  ).rejects.toThrow('stale')
+  expect(waitUntilReady).toHaveBeenCalledOnce()
+  expect(glRenderer.render).not.toHaveBeenCalled()
+  geometry.dispose()
+  material.dispose()
+  mesh.dispose()
+})

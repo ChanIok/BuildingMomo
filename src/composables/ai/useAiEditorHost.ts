@@ -429,6 +429,7 @@ export function useAiEditorHost(
     },
     async render(id, panels, signal, layout) {
       const hasViewportPanel = panels.some((panel) => panel.kind === 'viewport')
+      const hasScenePanel = panels.some((panel) => panel.kind === 'scene')
       const needsScheme = panels.some((panel) => panel.kind === 'scene' || panel.members?.length)
       const scheme = needsScheme
         ? getScheme(
@@ -447,9 +448,7 @@ export function useAiEditorHost(
         )
       // The capture provider borrows instance geometry/materials from the live
       // viewport. Another scheme can reuse internal IDs: never borrow its slots.
-      const needsViewport = panels.some(
-        (panel) => panel.kind === 'scene' || panel.kind === 'viewport'
-      )
+      const needsViewport = hasScenePanel || hasViewportPanel
       const assertViewport = () => {
         if (needsViewport && editor.activeScheme !== scheme)
           throw new AiError(
@@ -458,10 +457,22 @@ export function useAiEditorHost(
           )
       }
       assertViewport()
+      if (scheme) {
+        const editable = editor.getEditableItemIds(scheme)
+        for (const panel of panels) {
+          if (panel.kind === 'viewport' || (panel.kind === 'atlas' && panel.gameIds)) continue
+          const members = panel.members ?? []
+          if (members.some((memberId) => !editable.has(memberId)))
+            throw new AiError('scope', 'Members must exist and be visible and unlocked')
+        }
+      }
       const version = scheme ? revision(scheme.id) : null
       const dbRevision = game.furnitureDBRevision
       const capture = needsViewport ? provider() : null
-      const captureRevision = capture?.revision?.()
+      if (hasScenePanel && !capture)
+        throw new AiError('image', 'Load the model viewport before rendering')
+      if (hasViewportPanel && !capture?.captureViewport)
+        throw new AiError('image', 'Load the model viewport before capturing the current view')
       const policy = () =>
         JSON.stringify([
           settings.settings.threeDisplayMode,
@@ -473,21 +484,25 @@ export function useAiEditorHost(
           settings.settings.shadowsEnabled,
         ])
       const renderPolicy = needsViewport ? policy() : null
+      const assertDataCurrent = () => {
+        assertNotAborted(signal)
+        if (disposed) throw new AiError('cancelled')
+        assertViewport()
+        if (scheme && revision(scheme.id) !== version) throw new AiError('stale')
+        if (!scheme && game.furnitureDBRevision !== dbRevision) throw new AiError('stale')
+        if (needsViewport && (capture !== provider() || renderPolicy !== policy()))
+          throw new AiError('stale')
+      }
+      if (needsViewport && capture?.waitUntilReady) {
+        await capture.waitUntilReady(hasScenePanel ? 'scene' : 'viewport', signal)
+        assertDataCurrent()
+      }
+      const captureRevision = capture?.revision?.()
       const task = {
         signal,
         assertCurrent: () => {
-          assertNotAborted(signal)
-          if (disposed) throw new AiError('cancelled')
-          assertViewport()
-          if (scheme && revision(scheme.id) !== version) throw new AiError('stale')
-          if (!scheme && game.furnitureDBRevision !== dbRevision) throw new AiError('stale')
-          if (
-            needsViewport &&
-            (capture !== provider() ||
-              captureRevision !== capture?.revision?.() ||
-              renderPolicy !== policy())
-          )
-            throw new AiError('stale')
+          assertDataCurrent()
+          if (needsViewport && captureRevision !== capture?.revision?.()) throw new AiError('stale')
         },
       }
       // Preflight every member set before the first image. Repeated views share
@@ -531,10 +546,7 @@ export function useAiEditorHost(
         task.assertCurrent()
         let output: AnalysisImageOutput
         if (panel.kind === 'viewport') {
-          const activeCapture = provider()
-          if (!activeCapture?.captureViewport)
-            throw new AiError('image', 'Load the model viewport before capturing the current view')
-          const captured = await activeCapture.captureViewport(task)
+          const captured = await capture!.captureViewport!(task)
           output = {
             ...captured,
             details: {
@@ -550,14 +562,12 @@ export function useAiEditorHost(
         } else {
           const batch = item.batch!
           const snapshot = batch.snapshot
-          const activeCapture = provider()
-          if (!activeCapture) throw new AiError('image', 'Load the model viewport before rendering')
           const descriptor = (batch.descriptor ??= createAnalysisRenderSnapshot(
             snapshot,
             scheme!.items.value,
             geometry()
           ))
-          output = await activeCapture.render(
+          output = await capture!.render(
             descriptor,
             {
               camera: panel.camera,
