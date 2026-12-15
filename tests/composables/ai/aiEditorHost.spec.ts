@@ -563,3 +563,21 @@ it('creates and switches local schemes', async () => {
   })
   expect(store.activeSchemeId).toBe(scheme.id)
 })
+
+it('never reuses a revision when a closed scheme ID is reopened', () => {
+  const { host, scheme, store } = setup()
+  const originalId = scheme.id
+  const firstRevision = host.revision(originalId)
+  store.closeScheme(originalId)
+  store.openArchivedSchemeSnapshot(
+    {
+      name: 'reopened',
+      items: [makeAppItem({ internalId: 'a', instanceId: 1, gameId: 100 })],
+      groupOrigins: [],
+      collectionTree: { nodes: [], groups: [] },
+    },
+    { schemeId: originalId }
+  )
+  const reopenedRevision = host.revision(originalId)
+  expect(reopenedRevision).not.toBe(firstRevision)
+})

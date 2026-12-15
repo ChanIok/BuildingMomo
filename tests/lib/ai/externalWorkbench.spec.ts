@@ -172,3 +172,78 @@ it('does not publish new vars or images when the outcome batch fails to save', a
   expect(next.variables.values).toEqual({ keep: 1 })
   expect(next.tools.at(-1)).toMatchObject({ state: 'interrupted', assets: [] })
 })
+
+it('reuses cached records via etag until storage changes externally', async () => {
+  const f = await setup()
+  const first = await f.run('vars.step=1')
+  const loadSpy = vi.spyOn(f.repository, 'load')
+  const second = await f.run('vars.step=2', first.conversation.id)
+  expect(loadSpy).not.toHaveBeenCalled()
+  expect(second.variables.values).toEqual({ step: 2 })
+  await f.repository.save(second.conversation)
+  const third = await f.run('vars.step=3', first.conversation.id)
+  expect(loadSpy).toHaveBeenCalledWith(first.conversation.id)
+  expect(third.variables.values).toEqual({ step: 3 })
+})
+
+it('compacts dead references without shifting ref IDs and slims external edit records', async () => {
+  const f = await setup()
+  const first = await f.run('const all=await api.items();vars.first=all[0]')
+  expect(first.variables.references).toHaveLength(1)
+  expect(first.variables.references[0]).toMatchObject({ ref: 1, internalId: 'a' })
+  expect(first.variables.nextRef).toBe(4)
+  const second = await f.run(
+    'await api.edit([{ref:vars.first.ref,position:{x:1,y:2,z:3}}]);vars.first=(await api.refresh([vars.first]))[0]',
+    first.conversation.id
+  )
+  expect(second.variables.references).toHaveLength(1)
+  expect(second.variables.references[0]?.ref).toBe(4)
+  expect(second.tools.at(-1)?.edits[0]).toMatchObject({
+    input: { kind: 'edit', count: 1 },
+  })
+  expect(second.tools.at(-1)?.edits[0]?.outcome).toBeUndefined()
+})
+
+it('retains logged refs for recent turns and sweeps them once stale and unreferenced', async () => {
+  const f = await setup()
+  const first = await f.run('const all=await api.items();console.log(all[1])')
+  const loggedRef = (first.tools[0]?.result?.data as { logs: [[{ ref: number }]] }).logs[0][0].ref
+  expect(first.variables.references.map((r) => r.ref)).toEqual([loggedRef])
+  const edited = await f.run(
+    `await api.edit([{ref:${loggedRef},position:{x:5,y:6,z:7}}])`,
+    first.conversation.id
+  )
+  expect(edited.tools.at(-1)?.state).toBe('succeeded')
+  await f.run('vars.n=1', first.conversation.id)
+  await f.run('vars.n=2', first.conversation.id)
+  const swept = await f.run('vars.n=3', first.conversation.id)
+  expect(swept.variables.references).toEqual([])
+})
+
+it('advances nextRef on failed runs, keeps nested refs on furniture objects, and avoids mutating cached records before save', async () => {
+  const f = await setup()
+  const failed = await f.run('const all=await api.items();console.log(all[0]);throw Error("boom")')
+  expect(failed.variables.values).toEqual({})
+  expect(failed.variables.references).toEqual([])
+  expect(failed.variables.nextRef).toBe(4)
+
+  // Next run must never reuse ref 1 from the failed log; custom nested furniture props stay reachable.
+  const nested = await f.run(
+    'const all=await api.items();vars.pair={...all[0],neighbor:all[1]}',
+    failed.conversation.id
+  )
+  expect(nested.variables.references.map((r) => r.ref)).toEqual([4, 5])
+  const refreshed = await f.run(
+    'vars.neighbor=(await api.refresh([vars.pair.neighbor]))[0]',
+    failed.conversation.id
+  )
+  expect(refreshed.tools.at(-1)?.state).toBe('succeeded')
+
+  // Initial save failure on a cached context must not mutate previously published records.
+  const beforeTools = refreshed.tools
+  const beforeSeq = refreshed.conversation.nextSequence
+  vi.spyOn(f.repository, 'save').mockRejectedValueOnce(new Error('Disk full'))
+  await expect(f.run('vars.x=1', failed.conversation.id)).rejects.toThrow('Disk full')
+  expect(beforeTools).toHaveLength(refreshed.tools.length)
+  expect(refreshed.conversation.nextSequence).toBe(beforeSeq)
+})

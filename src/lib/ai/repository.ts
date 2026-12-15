@@ -99,7 +99,7 @@ export function createConversationRepository(store: UseStore = defaultStore) {
   ) {
     // Snapshot at admission: an older streaming save must not serialize a later mutable draft.
     const values = clone(records)
-    const meta = clone({ ...conversation, updatedAt: Date.now() })
+    const meta = clone({ ...conversation, updatedAt: Date.now(), etag: crypto.randomUUID() })
     await transaction('readwrite', async (db) => {
       const key = conversationKey(meta.id)
       // 其它标签页中尚未结束的写入不能恢复已删除的会话和附件。
@@ -117,6 +117,7 @@ export function createConversationRepository(store: UseStore = defaultStore) {
       createdAt: time,
       updatedAt: time,
       nextSequence: 0,
+      etag: crypto.randomUUID(),
       ...(external ? { external } : {}),
     }
     await transaction('readwrite', async (db) => {
@@ -139,7 +140,12 @@ export function createConversationRepository(store: UseStore = defaultStore) {
         sequence,
         id: `message:${current.id}:${String(sequence).padStart(12, '0')}`,
       }
-      const next = { ...conversation, nextSequence: sequence + 1, updatedAt: Date.now() }
+      const next = {
+        ...conversation,
+        nextSequence: sequence + 1,
+        updatedAt: Date.now(),
+        etag: crypto.randomUUID(),
+      }
       db.put(record, record.id)
       db.put(next, key)
       return { conversation: next, message: record }
@@ -198,12 +204,12 @@ export function createConversationRepository(store: UseStore = defaultStore) {
           ? { ...conversation.lastRun, state: 'interrupted' as const }
           : undefined,
       }
-      await save(next, [
+      const saved = await save(next, [
         ...repairedMessages.filter((m, i) => m !== messages[i]),
         ...repairedTools.filter((t, i) => t !== tools[i]),
       ])
       return {
-        conversation: next,
+        conversation: saved,
         messages: repairedMessages,
         tools: repairedTools,
         variables: vars,
@@ -242,6 +248,7 @@ export function createConversationRepository(store: UseStore = defaultStore) {
       }),
     save,
     append,
+    meta: (id: string) => read<Conversation>(conversationKey(id)),
     load,
     remove,
     read,

@@ -38,6 +38,8 @@ export interface Conversation {
   createdAt: number
   updatedAt: number
   nextSequence: number
+  /** Stamped on every storage write so in-memory caches can validate in O(1). */
+  etag?: string
   lastRun?: { id: string; state: RunState; error?: Failure; warnings?: CallWarning[] }
   checkpointId?: string
   /** Absent for existing built-in chats. External contexts never contain model messages. */
@@ -165,6 +167,8 @@ export interface ConversationRecords {
 export type JsonValue =
   null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 export interface ItemReference {
+  /** Monotonic host-assigned ref ID; legacy records without ref fall back to index + 1. */
+  ref?: number
   schemeId: string
   internalId: string
   revision: string
@@ -174,6 +178,8 @@ export interface VariablesRecord {
   conversationId: string
   values: Record<string, JsonValue>
   references: ItemReference[]
+  /** Next monotonic ref ID to allocate; prevents shifted/reused IDs after compaction. */
+  nextRef?: number
 }
 export interface EditRecord {
   id: string

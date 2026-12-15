@@ -58,8 +58,18 @@ export function createExternalWorkbench(options: {
   }
   async function load(contextId: string) {
     // Loading a live record from storage would run crash recovery on a healthy task.
-    const records =
-      active && current?.conversation.id === contextId ? current : await repository.load(contextId)
+    if (active && current?.conversation.id === contextId) return current
+    if (current?.conversation.id === contextId) {
+      const meta = await repository.meta(contextId)
+      if (!meta?.external)
+        throw new AiError(
+          'scope',
+          'Unknown external contextId; create a new context by omitting contextId.'
+        )
+      if (meta.etag && meta.etag === current.conversation.etag && meta.lastRun?.state !== 'running')
+        return current
+    }
+    const records = await repository.load(contextId)
     if (!records?.conversation.external)
       throw new AiError(
         'scope',
@@ -76,7 +86,7 @@ export function createExternalWorkbench(options: {
     const records = input.contextId ? await load(input.contextId) : await createContext()
     assertNotAborted(signal)
     const runId = crypto.randomUUID()
-    const sequence = records.conversation.nextSequence++
+    const sequence = records.conversation.nextSequence
     const tool: ToolRecord = {
       id: `tool:${records.conversation.id}:${String(sequence).padStart(12, '0')}:000000`,
       conversationId: records.conversation.id,
@@ -88,9 +98,13 @@ export function createExternalWorkbench(options: {
       assets: [],
       edits: [],
     }
-    records.tools.push(tool)
-    records.conversation.lastRun = { id: runId, state: 'running' }
-    records.conversation = await repository.save(records.conversation, [tool])
+    const nextConversation = {
+      ...records.conversation,
+      nextSequence: sequence + 1,
+      lastRun: { id: runId, state: 'running' as const },
+    }
+    records.conversation = await repository.save(nextConversation, [tool])
+    records.tools = [...records.tools, tool]
     publish(records)
     try {
       assertNotAborted(signal)
@@ -147,6 +161,10 @@ export function createExternalWorkbench(options: {
         const done = execute(input, AbortSignal.any([signal, controller.signal]), language)
         active = { controller, done }
         return await done
+      } catch (error) {
+        // An uncaught storage failure may leave in-memory records ahead of storage.
+        current = null
+        throw error
       } finally {
         active = null
         release()

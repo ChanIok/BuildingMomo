@@ -245,3 +245,52 @@ it('creates and switches schemes without altering the fixed default scheme', asy
   expect(f.scene.createScheme).toHaveBeenCalledWith('江南园林')
   expect(f.scene.switchScheme).toHaveBeenCalledWith('scheme-1')
 })
+
+it('persists compact edit inputs and strips transient itemIds from built-in outcomes while keeping postcondition', async () => {
+  const f = await setup()
+  const { tool, output } = await f.run(`
+    const sel = await api.selection()
+    const copies = await api.duplicate(sel, { offsets: [{ x: 100, y: 0, z: 0 }] })
+    vars.copied = copies[0]
+  `)
+  expect(output.ok).toBe(true)
+  expect(tool.edits[0]).toMatchObject({
+    input: { kind: 'duplicate', count: 2, copies: 1 },
+    outcome: { schemeId: 'scheme-1', postcondition: 'groups' },
+  })
+  expect(tool.edits[0]?.outcome?.itemIds).toBeUndefined()
+  expect(tool.edits[0]?.outcome?.itemIdGroups).toBeUndefined()
+})
+
+it('retains prior logged refs even when future tool calls are already queued in records.tools', async () => {
+  const f = await setup()
+  const first = await f.run('const all=await api.items();console.log(all[1])')
+  const loggedRef = (first.output.data as { logs: [[{ ref: number }]] }).logs[0][0].ref
+
+  // Simulate runner.ts queueing multiple tool calls before executing them sequentially.
+  const makePendingTool = (id: string, code: string) => ({
+    id,
+    conversationId: f.records.conversation.id,
+    messageId: 'm-batch',
+    providerCallId: id,
+    name: 'execute_js',
+    input: { code },
+    state: 'requested' as const,
+    assets: [],
+    edits: [],
+  })
+  const firstQueued = makePendingTool('tool-batch-1', 'console.log("step1")')
+  const secondQueued = makePendingTool('tool-batch-2', 'console.log("step2")')
+  const thirdQueued = makePendingTool('tool-batch-3', 'console.log("step3")')
+  f.records.tools.push(firstQueued, secondQueued, thirdQueued)
+
+  const out1 = await createWorkbenchTools(
+    f.records,
+    f.repository,
+    f.scene,
+    'zh',
+    localScript
+  ).execute(firstQueued, new AbortController().signal)
+  expect(out1.ok).toBe(true)
+  expect(out1.variables?.references.map((r) => r.ref)).toContain(loggedRef)
+})

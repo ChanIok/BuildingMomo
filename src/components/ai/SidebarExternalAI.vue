@@ -14,6 +14,7 @@ import {
 import { externalAiKey } from '@/composables/ai/useExternalAi'
 import { useI18n } from '@/composables/app/useI18n'
 import { aiExecutionBusy } from '@/lib/ai/executionGate'
+import { publicEdit } from '@/lib/ai/tools'
 import type { ImageReference, ToolRecord } from '@/lib/ai/types'
 import { Button } from '@/components/ui/button'
 import {
@@ -113,7 +114,7 @@ function toggle(id: string) {
 }
 
 function output(tool: ToolRecord) {
-  return JSON.stringify({ ...tool.result, edits: tool.edits }, null, 2)
+  return JSON.stringify({ ...tool.result, edits: tool.edits.map(publicEdit) }, null, 2)
 }
 
 function stateLabel(tool: ToolRecord) {

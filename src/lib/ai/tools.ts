@@ -145,12 +145,69 @@ export function toolModelResult(tool: ToolRecord, maxBytes = TOOL_OUTPUT_BYTES) 
       '输出已保存，用 api.history({id:recordId,offset,limit}) 分段读取；从已记录的编辑结果继续。',
   })
 }
-function publicEdit(edit: ToolRecord['edits'][number]) {
+export function publicEdit(edit: ToolRecord['edits'][number]) {
   return {
     id: edit.id,
     schemeId: edit.schemeId,
     state: edit.state,
     ...(edit.result === undefined ? {} : { result: edit.result }),
+  }
+}
+
+function summarizeEditInput(command: unknown): Record<string, unknown> {
+  if (!command || typeof command !== 'object' || Array.isArray(command)) return {}
+  const raw = command as Record<string, unknown>
+  if (typeof raw.kind === 'string') {
+    return {
+      kind: raw.kind,
+      ...(Array.isArray(raw.items) ? { count: raw.items.length } : {}),
+      ...(Array.isArray(raw.itemIds) ? { count: raw.itemIds.length } : {}),
+      ...(Array.isArray(raw.offsets) ? { copies: raw.offsets.length } : {}),
+    }
+  }
+  return {
+    kind: 'organize',
+    groups: Array.isArray(raw.groups) ? raw.groups.length : 0,
+    collections: Array.isArray(raw.collections) ? raw.collections.length : 0,
+  }
+}
+
+const standardFurnitureFields = new Set([
+  'ref',
+  'instanceId',
+  'gameId',
+  'groupId',
+  'name',
+  'position',
+  'rotation',
+  'scale',
+  'colors',
+  'bounds',
+])
+
+function collectReachableRefs(
+  value: unknown,
+  knownRefs: ReadonlyMap<number, ItemReference>,
+  target: Set<number>
+) {
+  if (typeof value === 'number') {
+    if (Number.isSafeInteger(value) && knownRefs.has(value)) target.add(value)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    for (const entry of value) collectReachableRefs(entry, knownRefs, target)
+    return
+  }
+  const obj = value as Record<string, unknown>
+  const ref = obj.ref
+  const hasKnownRef = typeof ref === 'number' && Number.isSafeInteger(ref) && knownRefs.has(ref)
+  if (hasKnownRef) target.add(ref)
+  // Skip standard furniture scalar/geometry subfields, but still inspect custom nested properties.
+  const isFurnitureLike = hasKnownRef && typeof obj.gameId === 'number'
+  for (const [key, entry] of Object.entries(obj)) {
+    if (isFurnitureLike && standardFurnitureFields.has(key)) continue
+    collectReachableRefs(entry, knownRefs, target)
   }
 }
 
@@ -168,7 +225,26 @@ export function createWorkbenchTools(
       const variables = structuredClone(records.variables)
       const attachments: ImageAttachment[] = []
       const referenceKey = (r: ItemReference) => `${r.schemeId}:${r.internalId}:${r.revision}`
-      const referenceIndices = new Map(variables.references.map((r, i) => [referenceKey(r), i]))
+      const refById = new Map<number, ItemReference>()
+      const referenceKeyToRef = new Map<string, number>()
+      let maxRef = 0
+      variables.references.forEach((raw, index) => {
+        const ref =
+          typeof raw.ref === 'number' && Number.isSafeInteger(raw.ref) && raw.ref >= 1
+            ? raw.ref
+            : index + 1
+        const entry: ItemReference = raw.ref === ref ? raw : { ...raw, ref }
+        refById.set(ref, entry)
+        referenceKeyToRef.set(referenceKey(entry), ref)
+        if (ref > maxRef) maxRef = ref
+      })
+      let nextRef = Math.max(
+        typeof variables.nextRef === 'number' && Number.isSafeInteger(variables.nextRef)
+          ? variables.nextRef
+          : 1,
+        maxRef + 1
+      )
+      const initialNextRef = nextRef
       const data = (value: unknown): JsonValue => JSON.parse(JSON.stringify(value))
       let storageFailure: unknown
       const controller = new AbortController()
@@ -182,12 +258,16 @@ export function createWorkbenchTools(
           throw new AiError('invalid_input', 'Expected a furniture array, e.g. vars.selected')
         const refs = items.map((item) => {
           const ref = item?.ref
-          if (!Number.isSafeInteger(ref) || ref < 1 || !variables.references[ref - 1])
+          const resolved =
+            typeof ref === 'number' && Number.isSafeInteger(ref) && ref >= 1
+              ? refById.get(ref)
+              : undefined
+          if (!resolved)
             throw new AiError(
               'invalid_input',
               'Use furniture returned by api.items/selection/refresh, without rebuilding objects'
             )
-          return variables.references[ref - 1]!
+          return resolved
         })
         if (new Set(refs.map((r) => `${r.schemeId}:${r.internalId}`)).size !== refs.length)
           throw new AiError('invalid_input', 'Furniture array contains duplicate members')
@@ -197,16 +277,19 @@ export function createWorkbenchTools(
         const snapshot = host.snapshot(schemeId, members)
         const catalog = new Map(snapshot.furniture.map((f) => [f.gameId, f]))
         return snapshot.items.map(({ id, ...item }) => {
-          const reference = { schemeId, internalId: id, revision: snapshot.id }
-          let index = referenceIndices.get(referenceKey(reference))
-          if (index === undefined) {
-            index = variables.references.push(reference) - 1
-            referenceIndices.set(referenceKey(reference), index)
+          const reference: ItemReference = { schemeId, internalId: id, revision: snapshot.id }
+          const key = referenceKey(reference)
+          let ref = referenceKeyToRef.get(key)
+          if (ref === undefined) {
+            ref = nextRef++
+            const stored: ItemReference = { ...reference, ref }
+            refById.set(ref, stored)
+            referenceKeyToRef.set(key, ref)
           }
           const info = catalog.get(item.gameId)
           return {
             ...item,
-            ref: index + 1,
+            ref,
             name: (language === 'en' ? info?.nameEn : info?.nameZh) ?? null,
           }
         })
@@ -244,11 +327,11 @@ export function createWorkbenchTools(
           id: `${tool.id}:edit:${tool.edits.length}`,
           schemeId,
           state: 'prepared',
-          input: command,
+          input: summarizeEditInput(command),
         }
         tool.edits.push(edit)
         try {
-          await repository.save(records.conversation, [tool])
+          records.conversation = await repository.save(records.conversation, [tool])
         } catch (error) {
           storageFailure = error
           edit.state = 'failed'
@@ -259,17 +342,24 @@ export function createWorkbenchTools(
           assertNotAborted(controller.signal)
           const result = host.apply(schemeId, command, version)
           edit.result = result.data
-          edit.outcome = result.edit
           appliedEdit = result.edit
+          if (result.edit && !records.conversation.external) {
+            const {
+              itemIds: _itemIds,
+              itemIdGroups: _itemIdGroups,
+              ...persistedOutcome
+            } = result.edit
+            edit.outcome = persistedOutcome
+          }
           edit.state = result.ok ? 'succeeded' : 'failed'
         } catch (error) {
           edit.state = 'failed'
           edit.result = { error: error instanceof Error ? error.message : String(error) }
-          await repository.save(records.conversation, [tool])
+          records.conversation = await repository.save(records.conversation, [tool])
           throw error
         }
         try {
-          await repository.save(records.conversation, [tool])
+          records.conversation = await repository.save(records.conversation, [tool])
         } catch (error) {
           storageFailure = error
           edit.state = 'uncertain'
@@ -391,7 +481,7 @@ export function createWorkbenchTools(
               id,
               group.map((r) => r.internalId)
             )) {
-              const ref = variables.references[item.ref - 1]!
+              const ref = refById.get(item.ref)!
               refreshed.set(`${id}:${ref.internalId}`, item)
             }
           return serializeData(refs.map((r) => refreshed.get(`${r.schemeId}:${r.internalId}`)!))
@@ -932,7 +1022,33 @@ export function createWorkbenchTools(
         if (result.ok) {
           assertNotAborted(controller.signal)
           variables.values = result.values!
+          // Retain refs reachable from persisted vars and recent outputs without shifting ref IDs.
+          const live = new Set<number>()
+          collectReachableRefs(variables.values, refById, live)
+          collectReachableRefs(result.logs, refById, live)
+          collectReachableRefs(result.result, refById, live)
+          const currentIndex = records.tools.findIndex((entry) => entry.id === tool.id)
+          const startIndex = currentIndex >= 0 ? currentIndex - 1 : records.tools.length - 1
+          let retainedTurns = 0
+          for (let i = startIndex; i >= 0 && retainedTurns < 2; i--) {
+            const previous = records.tools[i]!
+            const output = previous.result?.data as { logs?: unknown; result?: unknown } | undefined
+            if (!output) continue
+            retainedTurns++
+            collectReachableRefs(output.logs, refById, live)
+            collectReachableRefs(output.result, refById, live)
+          }
+          variables.references = [...refById.entries()]
+            .filter(([ref]) => live.has(ref))
+            .map(([, reference]) => reference)
+          variables.nextRef = nextRef
         }
+        // Failed runs keep old vars/references, but still advance nextRef so logged IDs never collide.
+        const nextVariables = result.ok
+          ? variables
+          : nextRef > initialNextRef
+            ? { ...records.variables, nextRef }
+            : undefined
         return {
           ok: result.ok,
           data: {
@@ -942,7 +1058,7 @@ export function createWorkbenchTools(
           },
           error: result.error,
           attachments,
-          ...(result.ok ? { variables } : {}),
+          ...(nextVariables ? { variables: nextVariables } : {}),
         }
       } finally {
         accepting = false

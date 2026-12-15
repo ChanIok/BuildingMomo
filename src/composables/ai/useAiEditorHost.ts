@@ -40,6 +40,7 @@ import {
   type SchemeValidationReport,
 } from '@/lib/ai/types'
 import type { AnalysisCaptureProvider, AnalysisImageOutput } from '@/lib/sceneAnalysis/images'
+import type { HomeScheme } from '@/types/editor'
 import type { FurnitureColorConfig } from '@/types/furniture'
 
 function summarizeColorConfig(
@@ -85,10 +86,12 @@ export function useAiEditorHost(
   })
   const provider = options.getCaptureProvider ?? (() => null)
   const epoch = crypto.randomUUID()
-  const revisions = new Map<string, { tokens: unknown[]; revision: number }>()
+  let revisions = new WeakMap<HomeScheme, { tokens: unknown[]; revision: number }>()
+  let nextRevision = 0
   let disposed = false
   onScopeDispose(() => {
     disposed = true
+    revisions = new WeakMap()
   })
   function getScheme(id: string) {
     if (disposed) throw new AiError('cancelled')
@@ -123,10 +126,10 @@ export function useAiEditorHost(
       s.lockedCollectionIds.value,
       game.furnitureDBRevision,
     ]
-    const previous = revisions.get(id)
+    const previous = revisions.get(s)
     const changed = !previous || tokens.some((v, i) => previous.tokens[i] !== v)
-    const next = changed ? { tokens, revision: (previous?.revision ?? 0) + 1 } : previous!
-    revisions.set(id, next)
+    const next = changed ? { tokens, revision: ++nextRevision } : previous!
+    revisions.set(s, next)
     return `${epoch}:${id}:${next.revision}`
   }
   const host: EditorHost = {

@@ -38,6 +38,15 @@ async function show() {
     if (mine === generation) unavailable.value = true
   }
 }
+function findScrollRoot(node: HTMLElement | null): Element | null {
+  let cursor = node?.parentElement ?? null
+  while (cursor) {
+    const overflowY = getComputedStyle(cursor).overflowY
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') return cursor
+    cursor = cursor.parentElement
+  }
+  return null
+}
 watch(() => props.image.id, show)
 onMounted(() => {
   if (props.eager || !('IntersectionObserver' in window)) {
@@ -47,12 +56,16 @@ onMounted(() => {
   }
   observer = new IntersectionObserver(
     ([entry]) => {
-      if (!entry?.isIntersecting || activated) return
-      activated = true
-      observer?.disconnect()
-      void show()
+      if (!entry) return
+      if (entry.isIntersecting && !activated) {
+        activated = true
+        void show()
+      } else if (!entry.isIntersecting && activated) {
+        activated = false
+        release()
+      }
     },
-    { rootMargin: '200px' }
+    { root: findScrollRoot(element.value), rootMargin: '600px' }
   )
   if (element.value) observer.observe(element.value)
 })
