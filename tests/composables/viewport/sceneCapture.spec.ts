@@ -255,6 +255,14 @@ it('renders detached world-space paths using shared segment geometry without ori
 })
 
 function rendererMock() {
+  const gl = {
+    isContextLost: () => false,
+    RENDERBUFFER: 0x8d41,
+    RGBA16F: 0x881a,
+    DEPTH_COMPONENT24: 0x81a6,
+    SAMPLES: 0x80a9,
+    getInternalformatParameter: vi.fn(() => new Int32Array([8, 4, 2])),
+  }
   const state = {
     target: { name: 'user-target' } as unknown,
     viewport: new Vector4(2, 3, 400, 300),
@@ -264,6 +272,8 @@ function rendererMock() {
     alpha: 0.4,
   }
   const renderer = {
+    getContext: () => gl,
+    capabilities: { maxSamples: 8 },
     outputColorSpace: 'srgb',
     toneMapping: 3,
     toneMappingExposure: 0.8,
@@ -303,6 +313,37 @@ function rendererMock() {
   }
   return { renderer, state }
 }
+
+it('uses the best shared HDR/depth MSAA up to 4x only for the scene pass, rechecking after context restore', () => {
+  const { renderer } = rendererMock()
+  const gl = renderer.getContext()
+  const scene = new Scene()
+  const camera = frameAnalysisCamera([new Vector3()])
+  const draw = (samples: number) => {
+    renderer.setRenderTarget.mockClear()
+    readAnalysisPixels(renderer as never, scene, camera, new Group(), () => {}, {
+      width: 64,
+      height: 48,
+    })
+    const [hdr, output] = renderer.setRenderTarget.mock.calls
+    expect(hdr![0]).toMatchObject({ samples, depthBuffer: true, resolveDepthBuffer: false })
+    expect(output![0]).toMatchObject({ samples: 0, width: 64, height: 48 })
+  }
+  draw(4)
+  draw(4)
+  expect(gl.getInternalformatParameter.mock.calls).toEqual([
+    [gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES],
+    [gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, gl.SAMPLES],
+  ])
+  renderer.capabilities = { maxSamples: 4 }
+  gl.getInternalformatParameter.mockReturnValueOnce(new Int32Array([2]))
+  draw(2)
+  renderer.capabilities = { maxSamples: 4 }
+  gl.getInternalformatParameter
+    .mockReturnValueOnce(new Int32Array([4]))
+    .mockReturnValueOnce(new Int32Array([2]))
+  draw(0)
+})
 
 it.each([
   'success',
@@ -449,7 +490,7 @@ it.each([false, true])(
     const width = explicitSize ? 640 : 1024,
       height = explicitSize ? 480 : 1024
     const { mesh, snapshot, geometry, material } = fixture()
-    const { renderer } = rendererMock()
+    const { renderer: glRenderer } = rendererMock()
     let encode!: (blob: Blob) => void
     let encodingCamera: unknown
     const originalCamera = {},
@@ -473,7 +514,6 @@ it.each([false, true])(
         },
       }),
     })
-    const glRenderer = { ...renderer, getContext: () => ({ isContextLost: () => false }) }
     glRenderer.readRenderTargetPixels.mockImplementation(
       (_target: unknown, _x: number, _y: number, w: number, h: number, bytes: Uint8Array) => {
         bytes[0] = 42
@@ -571,7 +611,7 @@ it('tints capture-owned instance colors without changing source buffers or mater
 
 it('waits for the live projection before capturing after a scene edit', async () => {
   const { mesh, snapshot, geometry, material } = fixture()
-  const { renderer } = rendererMock()
+  const { renderer: glRenderer } = rendererMock()
   let ready = false
   const waitUntilReady = vi.fn(async () => {
     ready = true
@@ -593,7 +633,6 @@ it('waits for the live projection before capturing after a scene edit', async ()
       },
     }),
   })
-  const glRenderer = { ...renderer, getContext: () => ({ isContextLost: () => false }) }
   glRenderer.readRenderTargetPixels.mockImplementation(
     (_target: unknown, _x: number, _y: number, _w: number, _h: number, bytes: Uint8Array) => {
       bytes[0] = 1
@@ -627,7 +666,7 @@ it('waits for the live projection before capturing after a scene edit', async ()
 
 it('exposes waitUntilReady and re-checks task validity after async wait before drawing', async () => {
   const { mesh, snapshot, geometry, material } = fixture()
-  const { renderer } = rendererMock()
+  const { renderer: glRenderer } = rendererMock()
   let ready = false
   let stale = false
   const waitUntilReady = vi.fn(async () => {
@@ -637,7 +676,6 @@ it('exposes waitUntilReady and re-checks task validity after async wait before d
   const waitUntilViewportReady = vi.fn(async () => {
     ready = true
   })
-  const glRenderer = { ...renderer, getContext: () => ({ isContextLost: () => false }) }
   const provider = createSceneCapture({
     renderer: glRenderer as never,
     scene: new Scene(),

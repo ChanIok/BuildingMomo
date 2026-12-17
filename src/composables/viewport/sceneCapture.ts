@@ -225,6 +225,23 @@ export function buildAnalysisCaptureGroup(
   }
 }
 
+// Three replaces capabilities on context restore. Query once per generation,
+// not once per panel: the global MAX_SAMPLES may overstate RGBA16F support.
+const captureSamples = new WeakMap<WebGLRenderer['capabilities'], number>()
+
+function getCaptureSamples(renderer: WebGLRenderer) {
+  const cached = captureSamples.get(renderer.capabilities)
+  if (cached !== undefined) return cached
+  const gl = renderer.getContext() as WebGL2RenderingContext
+  const supported = (format: number): Int32Array | null =>
+    gl.getInternalformatParameter(gl.RENDERBUFFER, format, gl.SAMPLES)
+  const color = supported(gl.RGBA16F)
+  const depth = supported(gl.DEPTH_COMPONENT24)
+  const samples = [4, 2].find((n) => color?.includes(n) && depth?.includes(n)) ?? 0
+  captureSamples.set(renderer.capabilities, samples)
+  return samples
+}
+
 /** A synchronous draw/readback lease on the existing scene/context. Native
  * materials require that exact scene identity. Restore the scene children and
  * framebuffer in finally, BEFORE any asynchronous PNG encoding can yield.
@@ -241,7 +258,12 @@ export function readAnalysisPixels(
   // Three disables tone mapping/output transfer on ordinary render targets.
   // Keep HDR linear until the standard OutputPass applies the viewport curve
   // and sRGB transfer (including our existing home film uniforms).
-  const hdr = new WebGLRenderTarget(width, height, { depthBuffer: true, type: HalfFloatType })
+  const hdr = new WebGLRenderTarget(width, height, {
+    type: HalfFloatType,
+    samples: getCaptureSamples(renderer),
+    depthBuffer: true,
+    resolveDepthBuffer: false, // OutputPass only reads the resolved color.
+  })
   const target = new WebGLRenderTarget(width, height, { depthBuffer: false })
   const output = new OutputPass()
   Object.assign(output.uniforms, homeOutputUniforms(renderer))
