@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch, onMounted, onUnmounted } from 'vue'
-import { useSettingsStore } from '@/stores/settingsStore'
+import {
+  HOME_DOCK_THEMES,
+  HOME_DOCK_ZONES,
+  isHomeDockTheme,
+  useSettingsStore,
+  type HomeDockSettingKey,
+  type HomeDockTheme,
+} from '@/stores/settingsStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useLoadingStore } from '@/stores/loadingStore'
 import { useI18n } from '@/composables/app/useI18n'
@@ -21,7 +28,7 @@ import { RadioGroup, RadioGroupButton } from '@/components/ui/radio-group'
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { CircleAlert, Clock } from 'lucide-vue-next'
+import { ChevronDown, CircleAlert, Clock } from 'lucide-vue-next'
 
 const settingsStore = useSettingsStore()
 const gameDataStore = useGameDataStore()
@@ -91,6 +98,27 @@ const backgroundMode = computed({
     settingsStore.settings.homeTerrainEnabled = value === 'real'
   },
 })
+const dockPresetMode = computed<HomeDockTheme | ''>(() => {
+  const first = settingsStore.settings[HOME_DOCK_ZONES[0]!.settingKey]
+  const allSame = HOME_DOCK_ZONES.every(
+    ({ settingKey }) => settingsStore.settings[settingKey] === first
+  )
+  return allSame ? first : ''
+})
+const isHomeDecorMixed = computed(() => dockPresetMode.value === '')
+const dockPartsExpanded = ref(isHomeDecorMixed.value)
+
+function applyDockPreset(value: unknown) {
+  if (!isHomeDockTheme(value)) return
+  for (const { settingKey } of HOME_DOCK_ZONES) {
+    settingsStore.settings[settingKey] = value
+  }
+}
+
+function applyDockZone(settingKey: HomeDockSettingKey, value: unknown) {
+  if (!isHomeDockTheme(value)) return
+  settingsStore.settings[settingKey] = value
+}
 const useHomeLighting = computed({
   get: () => settingsStore.settings.lightingMode === 'home',
   set: (value: boolean) => {
@@ -331,6 +359,87 @@ function updateThreeSymbolScale(value: number[] | undefined) {
                 {{ t(`settings.background.${option}`) }}
               </RadioGroupButton>
             </RadioGroup>
+          </div>
+
+          <div
+            v-if="settingsStore.canUseExperimentalFeatures && backgroundMode === 'real'"
+            class="flex flex-col gap-2"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <Label class="shrink-0 text-xs">{{ t('settings.homeDecor.label') }}</Label>
+                <span
+                  v-if="isHomeDecorMixed"
+                  class="rounded bg-muted px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
+                >
+                  {{ t('settings.homeDecor.mixed') }}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                :aria-expanded="dockPartsExpanded"
+                @click="dockPartsExpanded = !dockPartsExpanded"
+              >
+                <span>{{ t('settings.homeDecor.customize') }}</span>
+                <ChevronDown
+                  class="size-3 transition-transform"
+                  :class="dockPartsExpanded ? 'rotate-180' : ''"
+                />
+              </button>
+            </div>
+
+            <RadioGroup
+              :model-value="dockPresetMode"
+              :aria-label="t('settings.homeDecor.label')"
+              orientation="horizontal"
+              class="grid grid-cols-3 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+              @update:model-value="applyDockPreset"
+            >
+              <RadioGroupButton
+                v-for="theme in HOME_DOCK_THEMES"
+                :key="theme"
+                :value="theme"
+                :disabled="preparingEnvironment"
+                :title="t(`settings.homeDecor.themes.${theme}`)"
+                class="w-full min-w-0 px-1"
+              >
+                {{ t(`settings.homeDecor.themesPreset.${theme}`) }}
+              </RadioGroupButton>
+            </RadioGroup>
+
+            <div
+              v-if="dockPartsExpanded"
+              class="flex flex-col gap-1.5 rounded-md border border-sidebar-border/70 bg-muted/20 p-2"
+            >
+              <div
+                v-for="zone in HOME_DOCK_ZONES"
+                :key="zone.id"
+                class="flex items-center justify-between gap-2"
+              >
+                <Label class="shrink-0 text-[11px] text-muted-foreground">
+                  {{ t(`settings.homeDecor.zones.${zone.id}`) }}
+                </Label>
+                <RadioGroup
+                  :model-value="settingsStore.settings[zone.settingKey]"
+                  :aria-label="t(`settings.homeDecor.zones.${zone.id}`)"
+                  orientation="horizontal"
+                  class="inline-flex shrink-0 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+                  @update:model-value="applyDockZone(zone.settingKey, $event)"
+                >
+                  <RadioGroupButton
+                    v-for="theme in HOME_DOCK_THEMES"
+                    :key="theme"
+                    :value="theme"
+                    :disabled="preparingEnvironment"
+                    :title="t(`settings.homeDecor.themes.${theme}`)"
+                    class="h-5 min-w-6 px-1 text-[10px]"
+                  >
+                    {{ t(`settings.homeDecor.themesShort.${theme}`) }}
+                  </RadioGroupButton>
+                </RadioGroup>
+              </div>
+            </div>
           </div>
 
           <div class="flex items-center justify-between gap-2">

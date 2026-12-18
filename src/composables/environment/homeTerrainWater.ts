@@ -1,72 +1,16 @@
 import {
-  BufferAttribute,
   DoubleSide,
-  InstancedMesh,
-  Matrix4,
   Mesh,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
-  Ray,
   RepeatWrapping,
   Vector3,
   type Object3D,
 } from 'three'
-import { MeshBVH } from 'three-mesh-bvh'
 import { sampleHomeTod } from '@/lib/environment/homeTod'
 import { applyEnvironmentLighting } from '@nuan5-pro/render'
 
 const RIVER_MATERIAL = 'MI_River_SLW_Home'
-
-/** Immutable terrain only. Temporary BVHs never reorder the displayed geometry. */
-function riverDepths(root: Object3D, river: Mesh) {
-  const beds: MeshBVH[] = []
-  const matrix = new Matrix4()
-  root.traverse((object) => {
-    if (!(object instanceof Mesh)) return
-    const materials = Array.isArray(object.material) ? object.material : [object.material]
-    if (!materials.some((material) => /^S_NHBldg_Foundation_/.test(material.name))) return
-    const count = object instanceof InstancedMesh ? object.count : 1
-    for (let i = 0; i < count; i++) {
-      matrix.copy(object.matrixWorld)
-      if (object instanceof InstancedMesh) {
-        const instance = new Matrix4()
-        object.getMatrixAt(i, instance)
-        matrix.multiply(instance)
-      }
-      const geometry = object.geometry.clone().applyMatrix4(matrix)
-      beds.push(new MeshBVH(geometry))
-    }
-  })
-
-  matrix.copy(river.matrixWorld)
-  if (river instanceof InstancedMesh) {
-    if (river.count !== 1) throw new Error('Standalone home river expects one authored instance')
-    const instance = new Matrix4()
-    river.getMatrixAt(0, instance)
-    matrix.multiply(instance)
-  }
-  const position = river.geometry.getAttribute('position')
-  const depths = new Float32Array(position.count)
-  const point = new Vector3()
-  const ray = new Ray(new Vector3(), new Vector3(0, 0, -1))
-  try {
-    for (let i = 0; i < position.count; i++) {
-      point.fromBufferAttribute(position, i).applyMatrix4(matrix)
-      ray.origin.set(point.x, point.y, point.z + 1000)
-      let floor = -Infinity
-      for (const bed of beds) {
-        const hit = bed.raycastFirst(ray, DoubleSide, 0, 4000)
-        if (hit) floor = Math.max(floor, hit.point.z)
-      }
-      // The authored river continues beyond the island at the waterfall. There
-      // is no bed there; retain a modest optical depth rather than delete it.
-      depths[i] = Number.isFinite(floor) ? Math.max(0, point.z - floor) : 180
-    }
-  } finally {
-    beds.forEach((bed) => bed.geometry.dispose())
-  }
-  river.geometry.setAttribute('terrainWaterDepth', new BufferAttribute(depths, 1))
-}
 
 /** Static river shading with river-bed absorption and world-space normal detail. */
 export function installHomeTerrainWater(
@@ -82,7 +26,12 @@ export function installHomeTerrainWater(
     const source = Array.isArray(object.material) ? null : object.material
     if (!(source instanceof MeshStandardMaterial) || source.name !== RIVER_MATERIAL) return
     if (!source.normalMap) throw new Error('Authored home river normal is missing')
-    riverDepths(root, object)
+    const position = object.geometry.getAttribute('position')
+    const prebaked = object.geometry.getAttribute('_terrain_water_depth')
+    if (!prebaked || !position || prebaked.itemSize !== 1 || prebaked.count !== position.count) {
+      throw new Error('Authored home river depth is missing')
+    }
+    object.geometry.setAttribute('terrainWaterDepth', prebaked)
     source.normalMap.wrapS = source.normalMap.wrapT = RepeatWrapping
     source.normalMap.needsUpdate = true
 

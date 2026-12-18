@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
-import { useSettingsStore } from '@/stores/settingsStore'
+import { HOME_DOCK_ZONES, isHomeDockTheme, useSettingsStore } from '@/stores/settingsStore'
 
 vi.mock('@vueuse/core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@vueuse/core')>()
@@ -44,6 +44,12 @@ it.each([
         threeDisplayMode: 'model',
         lightingMode: 'home',
         homeTerrainEnabled: true,
+        homeDockArch: 'default',
+        homeDockGift: 'journey',
+        homeDockDeck: 'prismatic',
+        homeDockSignpost: 'default',
+        homeDockLike: 'journey',
+        homeDockGround: 'prismatic',
         showBackground: true,
       })
     )
@@ -53,6 +59,12 @@ it.each([
       threeDisplayMode: allowed ? 'model' : 'simple-box',
       lightingMode: allowed ? 'home' : 'studio',
       homeTerrainEnabled: allowed,
+      homeDockArch: 'default',
+      homeDockGift: allowed ? 'journey' : 'default',
+      homeDockDeck: allowed ? 'prismatic' : 'default',
+      homeDockSignpost: 'default',
+      homeDockLike: allowed ? 'journey' : 'default',
+      homeDockGround: allowed ? 'prismatic' : 'default',
       showBackground: true,
     })
   }
@@ -69,6 +81,10 @@ it('corrects restricted edits, replacement settings and defaults without changin
   expect(store.settings.lightingMode).toBe('studio')
   store.settings.homeTerrainEnabled = true
   expect(store.settings.homeTerrainEnabled).toBe(false)
+  store.settings.homeDockArch = 'journey'
+  store.settings.homeDockGround = 'prismatic'
+  expect(store.settings.homeDockArch).toBe('default')
+  expect(store.settings.homeDockGround).toBe('default')
   store.settings.threeDisplayMode = 'model'
   expect(store.settings.threeDisplayMode).toBe('simple-box')
   store.settings = {
@@ -76,6 +92,9 @@ it('corrects restricted edits, replacement settings and defaults without changin
     threeDisplayMode: 'model',
     lightingMode: 'home',
     homeTerrainEnabled: true,
+    homeDockArch: 'default',
+    homeDockGift: 'journey',
+    homeDockDeck: 'prismatic',
     showBackground: false,
     theme: 'dark',
   }
@@ -83,6 +102,9 @@ it('corrects restricted edits, replacement settings and defaults without changin
     threeDisplayMode: 'simple-box',
     lightingMode: 'studio',
     homeTerrainEnabled: false,
+    homeDockArch: 'default',
+    homeDockGift: 'default',
+    homeDockDeck: 'default',
     showBackground: false,
     theme: 'dark',
   })
@@ -91,6 +113,12 @@ it('corrects restricted edits, replacement settings and defaults without changin
     threeDisplayMode: 'simple-box',
     lightingMode: 'studio',
     homeTerrainEnabled: false,
+    homeDockArch: 'default',
+    homeDockGift: 'default',
+    homeDockDeck: 'default',
+    homeDockSignpost: 'default',
+    homeDockLike: 'default',
+    homeDockGround: 'default',
     showBackground: true,
   })
 })
@@ -103,24 +131,63 @@ it('disables restricted rendering immediately on revocation and does not restore
     threeDisplayMode: 'model',
     lightingMode: 'home',
     homeTerrainEnabled: true,
+    homeDockArch: 'default',
+    homeDockGift: 'journey',
+    homeDockDeck: 'prismatic',
+    homeDockSignpost: 'default',
+    homeDockLike: 'journey',
+    homeDockGround: 'prismatic',
   })
   expect(store.settings).toMatchObject({
     threeDisplayMode: 'model',
     lightingMode: 'home',
     homeTerrainEnabled: true,
+    homeDockArch: 'default',
+    homeDockGift: 'journey',
+    homeDockDeck: 'prismatic',
+    homeDockSignpost: 'default',
+    homeDockLike: 'journey',
+    homeDockGround: 'prismatic',
   })
   store.isAuthenticated = false
   expect(store.settings).toMatchObject({
     threeDisplayMode: 'simple-box',
     lightingMode: 'studio',
     homeTerrainEnabled: false,
+    homeDockArch: 'default',
+    homeDockGift: 'default',
+    homeDockDeck: 'default',
+    homeDockSignpost: 'default',
+    homeDockLike: 'default',
+    homeDockGround: 'default',
   })
   store.isAuthenticated = true
   expect(store.settings).toMatchObject({
     threeDisplayMode: 'simple-box',
     lightingMode: 'studio',
     homeTerrainEnabled: false,
+    homeDockArch: 'default',
+    homeDockGift: 'default',
+    homeDockDeck: 'default',
+    homeDockSignpost: 'default',
+    homeDockLike: 'default',
+    homeDockGround: 'default',
   })
   store.settings.threeDisplayMode = 'model'
+  store.settings.homeDockArch = 'prismatic'
   expect(store.settings.threeDisplayMode).toBe('model')
+  expect(store.settings.homeDockArch).toBe('prismatic')
+})
+
+it('exposes dock zones in game ShowOrder', () => {
+  expect(isHomeDockTheme('prismatic')).toBe(true)
+  expect(isHomeDockTheme('invalid')).toBe(false)
+  expect(HOME_DOCK_ZONES.map((zone) => [zone.id, zone.groupName, zone.showOrder])).toEqual([
+    ['arch', 'group-5', 0],
+    ['gift', 'group-3', 1],
+    ['deck', 'group-4', 2],
+    ['signpost', 'group-1', 3],
+    ['like', 'group-6', 4],
+    ['ground', 'group-2', 5],
+  ])
 })

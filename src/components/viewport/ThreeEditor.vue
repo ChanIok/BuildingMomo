@@ -33,7 +33,7 @@ import {
 import backgroundUrl from '@/assets/home.webp'
 import { useEditorStore } from '@/stores/editorStore'
 import { useCommandStore } from '@/stores/commandStore'
-import { useSettingsStore } from '@/stores/settingsStore'
+import { useSettingsStore, type HomeDockSelection } from '@/stores/settingsStore'
 import { useLoadingStore } from '@/stores/loadingStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useThreeSelection } from '@/composables/viewport/useThreeSelection'
@@ -235,11 +235,26 @@ const terrainEnabled = computed(
     settingsStore.settings.showBackground &&
     !isWorldBuildScheme.value
 )
+const dockSelection = computed<HomeDockSelection>(() => {
+  const s = settingsStore.settings
+  return {
+    arch: s.homeDockArch,
+    gift: s.homeDockGift,
+    deck: s.homeDockDeck,
+    signpost: s.homeDockSignpost,
+    like: s.homeDockLike,
+    ground: s.homeDockGround,
+  }
+})
 const {
-  object: terrainObject,
-  bounds: terrainBounds,
-  error: terrainError,
-} = useHomeTerrain(terrainEnabled, renderQuality.shadingQuality)
+  baseObject: terrainObject,
+  baseBounds: terrainBounds,
+  baseError: terrainError,
+  decorObjects: terrainDecorObjects,
+  decorError: terrainDecorError,
+  decorRevision: terrainDecorRevision,
+  combinedBounds: terrainCombinedBounds,
+} = useHomeTerrain(terrainEnabled, dockSelection, renderQuality.shadingQuality)
 
 const activeCameraComponentRef = computed(() => {
   return currentViewPreset.value !== 'perspective' ? orthoCameraRef.value : cameraRef.value
@@ -469,8 +484,8 @@ const cameraNearPlane = 10
 
 function computeClipFarAt(x: number, y: number, z: number): number {
   let far = computeClipFarFromWorldBounds([x, y, z], sceneWorldBoundsMetrics.value)
-  if (terrainEnabled.value && terrainBounds.value) {
-    const bounds = terrainBounds.value
+  const bounds = terrainCombinedBounds.value
+  if (bounds) {
     far = Math.max(
       far,
       Math.hypot(
@@ -944,7 +959,11 @@ function handleTresReady(context: any) {
   }
 }
 
-watch([terrainEnabled, terrainObject], () => invalidateScene({ shadows: true }), { flush: 'post' })
+watch(
+  [terrainEnabled, terrainObject, terrainDecorObjects, terrainDecorRevision],
+  () => invalidateScene({ shadows: true }),
+  { flush: 'post' }
+)
 watch(
   () => settingsStore.settings.onDemandRendering,
   (onDemand) => furnitureContext?.setMaterialAnimation(!onDemand),
@@ -1424,8 +1443,20 @@ onDeactivated(() => {
           @end="handleOrbitEnd"
         />
 
-        <!-- Standalone export already contains world-space Z-up cm transforms. -->
-        <primitive v-if="terrainEnabled && terrainObject" :object="terrainObject" />
+        <!-- Standalone exports already contain world-space Z-up cm transforms. -->
+        <primitive
+          v-if="terrainEnabled && terrainObject"
+          :object="terrainObject"
+          :dispose="false"
+        />
+        <template v-if="terrainEnabled && !terrainError">
+          <primitive
+            v-for="decor in terrainDecorObjects"
+            :key="decor.uuid"
+            :object="decor"
+            :dispose="false"
+          />
+        </template>
 
         <!-- 场景内容容器：Y轴翻转以实现左手坐标系视觉（Y轴朝南） -->
         <TresGroup :scale="[1, -1, 1]">
@@ -1534,10 +1565,15 @@ onDeactivated(() => {
 
     <!-- 所有 UI 叠加层 (统一子组件) -->
     <div
-      v-if="terrainEnabled && terrainError"
-      class="pointer-events-none absolute bottom-3 left-3 max-w-md rounded bg-background/90 px-3 py-2 text-xs text-destructive"
+      v-if="terrainEnabled && (terrainError || terrainDecorError)"
+      class="pointer-events-none absolute bottom-3 left-3 flex max-w-md flex-col gap-1 rounded bg-background/90 px-3 py-2 text-xs text-destructive"
     >
-      {{ t('sidebar.environment.terrainError', { message: terrainError }) }}
+      <div v-if="terrainError">
+        {{ t('sidebar.environment.terrainError', { message: terrainError }) }}
+      </div>
+      <div v-if="terrainDecorError">
+        {{ t('sidebar.environment.decorError', { message: terrainDecorError }) }}
+      </div>
     </div>
     <ThreeEditorOverlays
       :context-menu="contextMenuState"

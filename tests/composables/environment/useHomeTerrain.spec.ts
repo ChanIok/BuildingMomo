@@ -1,0 +1,588 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { effectScope, nextTick, ref } from 'vue'
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import {
+  BoxGeometry,
+  BufferAttribute,
+  BufferGeometry,
+  Group,
+  InstancedMesh,
+  Matrix4,
+  Mesh,
+  MeshStandardMaterial,
+  NoColorSpace,
+  SRGBColorSpace,
+  Texture,
+  type Object3D,
+} from 'three'
+import {
+  BASE_TERRAIN_URL,
+  DOCK_DEFAULT_URL,
+  DOCK_GLOWUP_URL,
+  disposeTerrain,
+  useHomeTerrain,
+} from '@/composables/environment/useHomeTerrain'
+import { HOME_DOCK_ZONES, type HomeDockSelection } from '@/stores/settingsStore'
+
+const mocks = vi.hoisted(() => ({
+  dracoSetDecoderPath: vi.fn(),
+  dracoDispose: vi.fn(),
+  parseAsync: vi.fn<(bytes: ArrayBuffer, path: string) => Promise<{ scene: Object3D }>>(),
+  invalidateScene: vi.fn(),
+  applyFoliageNormals: vi.fn(),
+  applyFoliageTransmission: vi.fn(),
+  applyEnvironmentLighting: vi.fn((material: unknown) => material),
+  applyShadingQuality: vi.fn(),
+}))
+
+vi.mock('@vueuse/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@vueuse/core')>()
+  return {
+    ...actual,
+    useLocalStorage: (key: string, value: unknown, options?: object) =>
+      actual.useStorage(key, value, globalThis.localStorage, options),
+  }
+})
+
+vi.mock('three/addons/loaders/DRACOLoader.js', () => ({
+  DRACOLoader: class {
+    setDecoderPath(path: string) {
+      mocks.dracoSetDecoderPath(path)
+      return this
+    }
+    dispose() {
+      mocks.dracoDispose()
+    }
+  },
+}))
+
+vi.mock('three/addons/loaders/GLTFLoader.js', () => ({
+  GLTFLoader: class {
+    setDRACOLoader() {
+      return this
+    }
+    setMeshoptDecoder() {
+      return this
+    }
+    parseAsync(bytes: ArrayBuffer, path: string) {
+      return mocks.parseAsync(bytes, path)
+    }
+  },
+}))
+
+vi.mock('three/addons/libs/meshopt_decoder.module.js', () => ({
+  MeshoptDecoder: {},
+}))
+
+vi.mock('@nuan5-pro/render', () => ({
+  applyFoliageNormals: mocks.applyFoliageNormals,
+  applyFoliageTransmission: mocks.applyFoliageTransmission,
+  applyEnvironmentLighting: mocks.applyEnvironmentLighting,
+  applyShadingQuality: mocks.applyShadingQuality,
+}))
+
+vi.mock('@/composables/viewport/useSceneInvalidate', () => ({
+  invalidateScene: mocks.invalidateScene,
+}))
+
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function defaultSelection(): HomeDockSelection {
+  return {
+    arch: 'default',
+    gift: 'default',
+    deck: 'default',
+    signpost: 'default',
+    like: 'default',
+    ground: 'default',
+  }
+}
+
+function uniformSelection(theme: 'default' | 'journey' | 'prismatic'): HomeDockSelection {
+  return {
+    arch: theme,
+    gift: theme,
+    deck: theme,
+    signpost: theme,
+    like: theme,
+    ground: theme,
+  }
+}
+
+function encodeUrlTag(url: string): ArrayBuffer {
+  const bytes = new TextEncoder().encode(url)
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+}
+
+function decodeUrlTag(bytes: ArrayBuffer): string {
+  return new TextDecoder().decode(new Uint8Array(bytes))
+}
+
+function makeBoxMesh(x: number, y: number, z: number, size = 10) {
+  const mesh = new Mesh(new BoxGeometry(size, size, size), new MeshStandardMaterial())
+  mesh.position.set(x, y, z)
+  return mesh
+}
+
+function makeBaseScene() {
+  const scene = new Group()
+  scene.add(makeBoxMesh(0, 0, 0, 20))
+  return scene
+}
+
+function makeDockRoot(dockName: 'dock-1' | 'dock-2' | 'dock-3', xOffset: number, dedupSuffix = '') {
+  const dock = new Group()
+  dock.name = dockName
+  HOME_DOCK_ZONES.forEach(({ groupName }, index) => {
+    const group = new Group()
+    group.name = `${groupName}${dedupSuffix}`
+    group.add(makeBoxMesh(xOffset + (index + 1) * 100, 0, 0, 10))
+    dock.add(group)
+  })
+  return dock
+}
+
+function makeDockDefaultScene() {
+  const scene = new Group()
+  scene.add(makeDockRoot('dock-1', 1000))
+  return scene
+}
+
+function makeDockGlowupScene() {
+  const scene = new Group()
+  scene.add(makeDockRoot('dock-2', 2000))
+  // Mirror Three.js GLTFLoader.createUniqueName deduplication for the second dock root in the same GLB.
+  scene.add(makeDockRoot('dock-3', 3000, '_1'))
+  return scene
+}
+
+async function flushAsync() {
+  await nextTick()
+  for (let i = 0; i < 6; i++) {
+    await Promise.resolve()
+  }
+  await nextTick()
+}
+
+let pinia: ReturnType<typeof createPinia>
+
+beforeEach(() => {
+  const values = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  })
+  pinia = createPinia()
+  setActivePinia(pinia)
+
+  mocks.dracoSetDecoderPath.mockClear()
+  mocks.dracoDispose.mockClear()
+  mocks.parseAsync.mockReset()
+  mocks.invalidateScene.mockClear()
+  mocks.applyFoliageNormals.mockClear()
+  mocks.applyFoliageTransmission.mockClear()
+  mocks.applyEnvironmentLighting.mockClear()
+  mocks.applyShadingQuality.mockClear()
+})
+
+afterEach(() => {
+  disposePinia(pinia)
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe('useHomeTerrain', () => {
+  it('loads base, dock-default, and dock-glowup lazily on demand and caches across toggles', async () => {
+    const fetchMock = vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => encodeUrlTag(url),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const scenes: Record<string, Object3D> = {
+      [BASE_TERRAIN_URL]: makeBaseScene(),
+      [DOCK_DEFAULT_URL]: makeDockDefaultScene(),
+      [DOCK_GLOWUP_URL]: makeDockGlowupScene(),
+    }
+    mocks.parseAsync.mockImplementation(async (bytes) => ({
+      scene: scenes[decodeUrlTag(bytes)]!,
+    }))
+
+    const baseEnabled = ref(false)
+    const selection = ref<HomeDockSelection>(defaultSelection())
+    const scope = effectScope()
+    const state = scope.run(() => useHomeTerrain(baseEnabled, selection, 'original'))!
+
+    // In simple/off background mode (baseEnabled=false), neither base terrain nor dock decorations load.
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(state.baseObject.value).toBeNull()
+    expect(state.decorObjects.value).toEqual([])
+    expect(state.combinedBounds.value).toBeNull()
+
+    baseEnabled.value = true
+    await flushAsync()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenCalledWith(BASE_TERRAIN_URL, expect.any(Object))
+    expect(fetchMock).toHaveBeenCalledWith(DOCK_DEFAULT_URL, expect.any(Object))
+    expect(state.baseObject.value).toBe(scenes[BASE_TERRAIN_URL])
+    expect(state.baseBounds.value?.min.x).toBe(-10)
+    expect(state.baseBounds.value?.max.x).toBe(10)
+    expect(state.decorObjects.value).toEqual([scenes[DOCK_DEFAULT_URL]])
+
+    selection.value = { ...selection.value, gift: 'journey' }
+    await flushAsync()
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock).toHaveBeenLastCalledWith(DOCK_GLOWUP_URL, expect.any(Object))
+    expect(state.decorObjects.value).toEqual([scenes[DOCK_DEFAULT_URL], scenes[DOCK_GLOWUP_URL]])
+
+    // Toggling back to simple/off background hides decorations immediately and reuses cache on re-enable.
+    baseEnabled.value = false
+    await flushAsync()
+    expect(state.decorObjects.value).toEqual([])
+    expect(state.combinedBounds.value).toBeNull()
+
+    baseEnabled.value = true
+    selection.value = { ...defaultSelection(), like: 'prismatic' }
+    await flushAsync()
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(state.decorObjects.value).toEqual([scenes[DOCK_DEFAULT_URL], scenes[DOCK_GLOWUP_URL]])
+
+    scope.stop()
+    expect(mocks.dracoDispose).toHaveBeenCalledTimes(1)
+  })
+
+  it('deduplicates in-flight glowup requests when switching journey -> prismatic and applies latest selection', async () => {
+    const fetchGate = createDeferred<{
+      ok: boolean
+      status: number
+      arrayBuffer: () => Promise<ArrayBuffer>
+    }>()
+    const fetchMock = vi.fn((url: string) => {
+      if (url === BASE_TERRAIN_URL) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => encodeUrlTag(url),
+        })
+      }
+      return fetchGate.promise
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const baseScene = makeBaseScene()
+    const glowupScene = makeDockGlowupScene()
+    mocks.parseAsync.mockImplementation(async (bytes) => ({
+      scene: decodeUrlTag(bytes) === BASE_TERRAIN_URL ? baseScene : glowupScene,
+    }))
+
+    const baseEnabled = ref(true)
+    const selection = ref<HomeDockSelection>(uniformSelection('journey'))
+    const scope = effectScope()
+    const state = scope.run(() => useHomeTerrain(baseEnabled, selection))!
+
+    const glowupCalls = () => fetchMock.mock.calls.filter(([url]) => url === DOCK_GLOWUP_URL)
+    expect(glowupCalls()).toHaveLength(1)
+
+    // Switch from journey -> prismatic while glowup GLB is still loading.
+    selection.value = uniformSelection('prismatic')
+    await nextTick()
+    expect(glowupCalls()).toHaveLength(1)
+
+    fetchGate.resolve({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => encodeUrlTag(DOCK_GLOWUP_URL),
+    })
+    await flushAsync()
+
+    expect(state.decorObjects.value).toEqual([glowupScene])
+    const dock2 = glowupScene.getObjectByName('dock-2')!
+    const dock3 = glowupScene.getObjectByName('dock-3')!
+    expect(dock2.visible).toBe(false)
+    expect(dock2.getObjectByName('group-3')!.visible).toBe(false)
+    expect(dock3.visible).toBe(true)
+    expect(dock3.getObjectByName('group-6')!.visible).toBe(true)
+    expect(dock3.getObjectByName('group-5')!.visible).toBe(true)
+
+    scope.stop()
+  })
+
+  it('toggles all 6 free-combination dock zones accurately and recomputes combinedBounds', async () => {
+    const fetchMock = vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => encodeUrlTag(url),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const baseScene = makeBaseScene()
+    const defaultScene = makeDockDefaultScene()
+    const glowupScene = makeDockGlowupScene()
+    const scenes: Record<string, Object3D> = {
+      [BASE_TERRAIN_URL]: baseScene,
+      [DOCK_DEFAULT_URL]: defaultScene,
+      [DOCK_GLOWUP_URL]: glowupScene,
+    }
+    mocks.parseAsync.mockImplementation(async (bytes) => ({
+      scene: scenes[decodeUrlTag(bytes)]!,
+    }))
+
+    const baseEnabled = ref(true)
+    const selection = ref<HomeDockSelection>({
+      arch: 'default', // dock-1 / group-5 (x = 1100, [1095, 1105])
+      gift: 'journey', // dock-2 / group-3 (x = 2200, [2195, 2205])
+      deck: 'default',
+      signpost: 'default',
+      like: 'default',
+      ground: 'prismatic', // dock-3 / group-2 (x = 3600, [3595, 3605])
+    })
+
+    const scope = effectScope()
+    const state = scope.run(() => useHomeTerrain(baseEnabled, selection))!
+    await flushAsync()
+
+    const dock1 = defaultScene.getObjectByName('dock-1')!
+    const dock2 = glowupScene.getObjectByName('dock-2')!
+    const dock3 = glowupScene.getObjectByName('dock-3')!
+
+    expect(dock1.visible).toBe(true)
+    expect(dock1.getObjectByName('group-5')!.visible).toBe(true)
+    expect(dock1.getObjectByName('group-3')!.visible).toBe(false)
+
+    expect(dock2.visible).toBe(true)
+    expect(dock2.getObjectByName('group-3')!.visible).toBe(true)
+    expect(dock2.getObjectByName('group-5')!.visible).toBe(false)
+
+    expect(dock3.visible).toBe(true)
+    expect(dock3.getObjectByName('group-2')!.visible).toBe(true)
+    expect(dock3.getObjectByName('group-6')!.visible).toBe(false)
+
+    // Base bounds [-10, 10] unioned with visible dock groups up to x = 3605.
+    expect(state.baseBounds.value?.min.x).toBe(-10)
+    expect(state.baseBounds.value?.max.x).toBe(10)
+    expect(state.combinedBounds.value?.min.x).toBe(-10)
+    expect(state.combinedBounds.value?.max.x).toBe(3605)
+
+    // Switching ground from prismatic -> journey shrinks combinedBounds to dock-2 / group-2 max (2605) and bumps decorRevision.
+    const prevRevision = state.decorRevision.value
+    selection.value = { ...selection.value, ground: 'journey' }
+    await flushAsync()
+    expect(state.decorRevision.value).toBeGreaterThan(prevRevision)
+    expect(dock3.visible).toBe(false)
+    expect(state.combinedBounds.value?.min.x).toBe(-10)
+    expect(state.combinedBounds.value?.max.x).toBe(2605)
+
+    // Switching to simple/off background clears decorObjects and combinedBounds completely.
+    baseEnabled.value = false
+    await flushAsync()
+    expect(state.decorObjects.value).toEqual([])
+    expect(state.combinedBounds.value).toBeNull()
+
+    scope.stop()
+  })
+
+  it('aborts cancelled requests and disposes scenes whose parseAsync resolves after cancel', async () => {
+    const signals: AbortSignal[] = []
+    const parseGate = createDeferred<{ scene: Object3D }>()
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal)
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => encodeUrlTag(url),
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    mocks.parseAsync.mockReturnValue(parseGate.promise)
+
+    const baseEnabled = ref(true)
+    const selection = ref<HomeDockSelection>(defaultSelection())
+    const scope = effectScope()
+    const state = scope.run(() => useHomeTerrain(baseEnabled, selection))!
+
+    await nextTick()
+    expect(signals).toHaveLength(2)
+    expect(signals[0]!.aborted).toBe(false)
+
+    baseEnabled.value = false
+    await nextTick()
+    expect(signals.every((s) => s.aborted)).toBe(true)
+
+    const lateScene = makeBaseScene()
+    const lateMesh = lateScene.children[0] as Mesh
+    const geoDispose = vi.spyOn(lateMesh.geometry, 'dispose')
+    parseGate.resolve({ scene: lateScene })
+    await flushAsync()
+
+    expect(state.baseObject.value).toBeNull()
+    expect(geoDispose).toHaveBeenCalled()
+
+    scope.stop()
+  })
+
+  it('isolates dock errors from base terrain and retries after toggling off and back on', async () => {
+    let failDockDefault = true
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === DOCK_DEFAULT_URL && failDockDefault) {
+        return { ok: false, status: 500, arrayBuffer: async () => new ArrayBuffer(0) }
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => encodeUrlTag(url) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const baseScene = makeBaseScene()
+    const defaultScene = makeDockDefaultScene()
+    mocks.parseAsync.mockImplementation(async (bytes) => ({
+      scene: decodeUrlTag(bytes) === BASE_TERRAIN_URL ? baseScene : defaultScene,
+    }))
+
+    const baseEnabled = ref(true)
+    const selection = ref<HomeDockSelection>(defaultSelection())
+    const scope = effectScope()
+    const state = scope.run(() => useHomeTerrain(baseEnabled, selection))!
+    await flushAsync()
+
+    expect(state.baseObject.value).toBe(baseScene)
+    expect(state.baseError.value).toBeNull()
+    expect(state.decorError.value).toContain('HTTP 500')
+    expect(state.decorObjects.value).toEqual([])
+    expect(errorSpy).toHaveBeenCalled()
+
+    // Switching away from default clears decorError; switching back retries and succeeds.
+    selection.value = uniformSelection('journey')
+    await flushAsync()
+    expect(state.decorError.value).toBeNull()
+
+    failDockDefault = false
+    selection.value = defaultSelection()
+    await flushAsync()
+    expect(state.decorError.value).toBeNull()
+    expect(state.decorObjects.value).toEqual([defaultScene])
+
+    scope.stop()
+  })
+
+  it('deduplicates shared geometries, materials, textures, ImageBitmaps, and disposes InstancedMeshes once', async () => {
+    class MockImageBitmap {
+      close = vi.fn()
+    }
+    vi.stubGlobal('ImageBitmap', MockImageBitmap)
+
+    const sharedBitmap = new MockImageBitmap()
+    const sharedTexture = new Texture(sharedBitmap as unknown as HTMLImageElement)
+    const sharedGeometry = new BoxGeometry(4, 4, 4)
+    const sharedMaterial = new MeshStandardMaterial({ map: sharedTexture })
+
+    const texDispose = vi.spyOn(sharedTexture, 'dispose')
+    const geoDispose = vi.spyOn(sharedGeometry, 'dispose')
+    const matDispose = vi.spyOn(sharedMaterial, 'dispose')
+
+    const instA = new InstancedMesh(sharedGeometry, sharedMaterial, 2)
+    instA.setMatrixAt(0, new Matrix4())
+    instA.setMatrixAt(1, new Matrix4())
+    const instB = new InstancedMesh(sharedGeometry, sharedMaterial, 1)
+    instB.setMatrixAt(0, new Matrix4())
+    const instADispose = vi.spyOn(instA, 'dispose')
+    const instBDispose = vi.spyOn(instB, 'dispose')
+
+    const root = new Group()
+    const dock2 = new Group()
+    dock2.name = 'dock-2'
+    dock2.add(new Mesh(sharedGeometry, sharedMaterial), instA)
+    const dock3 = new Group()
+    dock3.name = 'dock-3'
+    dock3.add(new Mesh(sharedGeometry, sharedMaterial), instB)
+    root.add(dock2, dock3)
+
+    disposeTerrain(root)
+
+    expect(geoDispose).toHaveBeenCalledTimes(1)
+    expect(matDispose).toHaveBeenCalledTimes(1)
+    expect(texDispose).toHaveBeenCalledTimes(1)
+    expect(sharedBitmap.close).toHaveBeenCalledTimes(1)
+    expect(instADispose).toHaveBeenCalledTimes(1)
+    expect(instBDispose).toHaveBeenCalledTimes(1)
+  })
+
+  it('prepares ST9 foliageRed and SSS transmission mask carriers on shared dock meshes', async () => {
+    const fetchMock = vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => encodeUrlTag(url),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const sharedGeo = new BufferGeometry()
+    sharedGeo.setAttribute(
+      'position',
+      new BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), 3)
+    )
+    const foliageRed = new BufferAttribute(new Float32Array([0.2, 0.5, 0.8]), 1)
+    sharedGeo.setAttribute('_foliage_red', foliageRed)
+
+    const aoMap = new Texture()
+    const st9Mat = new MeshStandardMaterial({ aoMap, aoMapIntensity: 0 })
+    st9Mat.userData.render = {
+      foliageTransmission: { model: 'face-mask', vertex: true, mask: true },
+      foliageTransmissionMaskSRGB: false,
+    }
+
+    const srgbAo = new Texture()
+    const srgbMat = new MeshStandardMaterial({ aoMap: srgbAo, aoMapIntensity: 0 })
+    srgbMat.userData.render = {
+      foliageTransmission: { model: 'sss', mask: true },
+      foliageTransmissionMaskSRGB: true,
+    }
+
+    const glowupScene = new Group()
+    const dock2 = new Group()
+    dock2.name = 'dock-2'
+    const g5a = new Group()
+    g5a.name = 'group-5'
+    g5a.add(new Mesh(sharedGeo, st9Mat))
+    dock2.add(g5a)
+
+    const dock3 = new Group()
+    dock3.name = 'dock-3'
+    const g5b = new Group()
+    g5b.name = 'group-5'
+    g5b.add(new Mesh(sharedGeo, srgbMat))
+    dock3.add(g5b)
+    glowupScene.add(dock2, dock3)
+
+    mocks.parseAsync.mockImplementation(async (bytes) => ({
+      scene: decodeUrlTag(bytes) === BASE_TERRAIN_URL ? makeBaseScene() : glowupScene,
+    }))
+
+    const baseEnabled = ref(true)
+    const selection = ref<HomeDockSelection>(uniformSelection('journey'))
+    const scope = effectScope()
+    scope.run(() => useHomeTerrain(baseEnabled, selection, 'performance'))
+    await flushAsync()
+
+    expect(sharedGeo.getAttribute('foliageRed')).toBe(foliageRed)
+    const maskA = st9Mat.userData.foliageTransmissionMask as Texture
+    const maskB = srgbMat.userData.foliageTransmissionMask as Texture
+    expect(maskA).toBeInstanceOf(Texture)
+    expect(maskA).not.toBe(aoMap)
+    expect(maskA.colorSpace).toBe(NoColorSpace)
+    expect(maskB).toBeInstanceOf(Texture)
+    expect(maskB.colorSpace).toBe(SRGBColorSpace)
+    expect(mocks.applyFoliageTransmission).toHaveBeenCalledWith(st9Mat, maskA)
+    expect(mocks.applyFoliageTransmission).toHaveBeenCalledWith(srgbMat, maskB)
+    expect(mocks.applyShadingQuality).toHaveBeenCalledWith(st9Mat, 'performance', 'standard')
+
+    scope.stop()
+  })
+})

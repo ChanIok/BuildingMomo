@@ -9,6 +9,44 @@ import type { Locale } from '@/composables/app/useI18n'
 import { readOverrides } from '@/lib/input/conflicts'
 import type { Overrides } from '@/lib/input/bindings'
 
+export const HOME_DOCK_THEMES = ['default', 'journey', 'prismatic'] as const
+export type HomeDockTheme = (typeof HOME_DOCK_THEMES)[number]
+
+export type HomeDockZoneId = 'arch' | 'gift' | 'deck' | 'signpost' | 'like' | 'ground'
+export type HomeDockSettingKey =
+  | 'homeDockArch'
+  | 'homeDockGift'
+  | 'homeDockDeck'
+  | 'homeDockSignpost'
+  | 'homeDockLike'
+  | 'homeDockGround'
+
+export type HomeDockGroupName =
+  'group-1' | 'group-2' | 'group-3' | 'group-4' | 'group-5' | 'group-6'
+
+export interface HomeDockZoneSpec {
+  readonly id: HomeDockZoneId
+  readonly settingKey: HomeDockSettingKey
+  readonly groupName: HomeDockGroupName
+  readonly showOrder: number
+}
+
+// Ordered by in-game TbHomeDockTabUIConfig ShowOrder (0..5).
+export const HOME_DOCK_ZONES: readonly HomeDockZoneSpec[] = [
+  { id: 'arch', settingKey: 'homeDockArch', groupName: 'group-5', showOrder: 0 },
+  { id: 'gift', settingKey: 'homeDockGift', groupName: 'group-3', showOrder: 1 },
+  { id: 'deck', settingKey: 'homeDockDeck', groupName: 'group-4', showOrder: 2 },
+  { id: 'signpost', settingKey: 'homeDockSignpost', groupName: 'group-1', showOrder: 3 },
+  { id: 'like', settingKey: 'homeDockLike', groupName: 'group-6', showOrder: 4 },
+  { id: 'ground', settingKey: 'homeDockGround', groupName: 'group-2', showOrder: 5 },
+] as const
+
+export type HomeDockSelection = Record<HomeDockZoneId, HomeDockTheme>
+
+export function isHomeDockTheme(value: unknown): value is HomeDockTheme {
+  return value === 'default' || value === 'journey' || value === 'prismatic'
+}
+
 // 应用设置接口
 export interface AppSettings {
   // 显示设置
@@ -40,6 +78,12 @@ export interface AppSettings {
   lightingMode: 'studio' | 'home'
   todMinute: number // Fixed game time, minutes since midnight.
   homeTerrainEnabled: boolean
+  homeDockArch: HomeDockTheme
+  homeDockGift: HomeDockTheme
+  homeDockDeck: HomeDockTheme
+  homeDockSignpost: HomeDockTheme
+  homeDockLike: HomeDockTheme
+  homeDockGround: HomeDockTheme
   showGrid: boolean // 地面网格线
   shadowsEnabled: boolean
   modelGroupColorTint: boolean // 模型模式下用组合配色标记同组家具（关闭时保持贴图原色）
@@ -101,6 +145,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   lightingMode: 'home',
   todMinute: 12 * 60,
   homeTerrainEnabled: false,
+  homeDockArch: 'default',
+  homeDockGift: 'default',
+  homeDockDeck: 'default',
+  homeDockSignpost: 'default',
+  homeDockLike: 'default',
+  homeDockGround: 'default',
   showGrid: true,
   shadowsEnabled: true,
   modelGroupColorTint: false,
@@ -160,6 +210,9 @@ export const useSettingsStore = defineStore('settings', () => {
       if (s.threeDisplayMode === 'model') s.threeDisplayMode = 'simple-box'
       if (s.lightingMode === 'home') s.lightingMode = 'studio'
       if (s.homeTerrainEnabled) s.homeTerrainEnabled = false
+      for (const { settingKey } of HOME_DOCK_ZONES) {
+        if (s[settingKey] !== 'default') s[settingKey] = 'default'
+      }
     },
     { flush: 'sync' }
   )

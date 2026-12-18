@@ -928,6 +928,34 @@ export const zhLocale = {
       simple: '简易',
       real: '真实',
     },
+    homeDecor: {
+      label: '家园装饰',
+      mixed: '混搭',
+      customize: '自由组合',
+      themes: {
+        default: '初始风貌',
+        journey: '奇珍纪行',
+        prismatic: '奇珍纪行・斓晖',
+      },
+      themesPreset: {
+        default: '初始',
+        journey: '纪行',
+        prismatic: '斓晖',
+      },
+      themesShort: {
+        default: '初始',
+        journey: '纪行',
+        prismatic: '斓晖',
+      },
+      zones: {
+        arch: '花藤门',
+        gift: '赠礼区',
+        deck: '甲板',
+        signpost: '路牌',
+        like: '点赞台',
+        ground: '地面',
+      },
+    },
     modelAssets: {
       label: '材质质量',
     },
@@ -1193,6 +1221,7 @@ export const zhLocale = {
       presetMidnight: '午夜',
       terrain: '真实家园地形',
       terrainError: '真实地形加载失败：{message}',
+      decorError: '家园装饰加载失败：{message}',
     },
     header: {
       expand: '展开顶部工具',

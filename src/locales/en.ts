@@ -979,6 +979,34 @@ export const enLocale = {
       simple: 'Simple',
       real: 'Real',
     },
+    homeDecor: {
+      label: 'Home Decorations',
+      mixed: 'Mixed',
+      customize: 'Customize Parts',
+      themes: {
+        default: 'Default',
+        journey: 'Treasured Journey',
+        prismatic: 'Treasured Journey: Prismatic',
+      },
+      themesPreset: {
+        default: 'Default',
+        journey: 'Journey',
+        prismatic: 'Prismatic',
+      },
+      themesShort: {
+        default: 'Base',
+        journey: 'Jrny',
+        prismatic: 'Prism',
+      },
+      zones: {
+        arch: 'Guest Arch',
+        gift: 'Gift Area',
+        deck: 'Deck',
+        signpost: 'Signpost',
+        like: 'Heart Grove',
+        ground: 'Ground',
+      },
+    },
     modelAssets: {
       label: 'Material Quality',
     },
@@ -1247,6 +1275,7 @@ export const enLocale = {
       presetMidnight: 'Midnight',
       terrain: 'Home island terrain',
       terrainError: 'Failed to load home island terrain: {message}',
+      decorError: 'Failed to load home decorations: {message}',
     },
     header: {
       expand: 'Expand Header Tools',
