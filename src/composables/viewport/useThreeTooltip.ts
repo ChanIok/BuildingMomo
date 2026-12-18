@@ -62,7 +62,18 @@ export function useThreeTooltip(
     flush: 'sync',
   })
 
+  let hasActiveHover = false
+
   function hideTooltip() {
+    if (
+      !isRaycasting &&
+      pendingRaycast === null &&
+      !tooltipVisible.value &&
+      !tooltipData.value &&
+      !hasActiveHover
+    ) {
+      return
+    }
     raycastRevision++
     // 取消进行中的异步检测
     interactionAdapter.value.cancelPick()
@@ -73,7 +84,8 @@ export function useThreeTooltip(
       tooltipVisible.value = false
       tooltipData.value = null
     }
-    if (setHoveredItemId) {
+    if (hasActiveHover && setHoveredItemId) {
+      hasActiveHover = false
       setHoveredItemId(null, null)
     }
   }
@@ -162,6 +174,7 @@ export function useThreeTooltip(
     tooltipVisible.value = true
 
     if (setHoveredItemId) {
+      hasActiveHover = true
       setHoveredItemId(hit.internalId, hit)
     }
   }

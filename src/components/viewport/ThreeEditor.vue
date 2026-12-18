@@ -139,6 +139,19 @@ const axesRef = shallowRef()
 const gizmoPivot = ref<Object3D | null>(markRaw(new Object3D()))
 let isWritingOrbitRuntimePose = false
 
+// 透视轨道视角 VSync 帧级指数平滑（消除 500–1000Hz 鼠标采样与显示器刷新率拍频锯齿）
+const ORBIT_SMOOTH_LAMBDA = 36
+const smoothOrbitPos = new Vector3()
+const smoothOrbitTarget = new Vector3()
+const savedGoalPos = new Vector3()
+const savedGoalTarget = new Vector3()
+const smoothOffsetScratch = new Vector3()
+const goalOffsetScratch = new Vector3()
+let smoothOrbitReady = false
+let isOrbitInteracting = false
+let orbitSmoothingPending = false
+let lastOrbitFrameTime = 0
+
 function unwrapTresInstance<T>(raw: any): T | null {
   if (!raw) return null
   return toRaw(raw.instance || raw.value || raw) as T
@@ -279,9 +292,96 @@ function writeOrbitRuntimePose(pose: {
 
     controls.target.set(...pose.target)
     controls.update()
+    smoothOrbitPos.set(...pose.position)
+    smoothOrbitTarget.set(...pose.target)
+    smoothOrbitReady = true
+    orbitSmoothingPending = false
     return true
   } finally {
     isWritingOrbitRuntimePose = false
+  }
+}
+
+function translateOrbitRuntimePose(delta: [number, number, number]): boolean {
+  const controls: any = getOrbitControlsInstance()
+  if (!controls?.target) return false
+
+  const cam = (controls.object as Camera | undefined) || activeCameraRef.value
+  if (!cam) return false
+
+  const [dx, dy, dz] = delta
+  cam.position.x += dx
+  cam.position.y += dy
+  cam.position.z += dz
+  controls.target.x += dx
+  controls.target.y += dy
+  controls.target.z += dz
+  if (smoothOrbitReady) {
+    smoothOrbitPos.x += dx
+    smoothOrbitPos.y += dy
+    smoothOrbitPos.z += dz
+    smoothOrbitTarget.x += dx
+    smoothOrbitTarget.y += dy
+    smoothOrbitTarget.z += dz
+  }
+  cam.updateMatrixWorld()
+  syncDynamicCameraFar(cam)
+  invalidateScene()
+  return true
+}
+
+function writeFlightRuntimePose(pose: {
+  position: [number, number, number]
+  target: [number, number, number]
+  up: [number, number, number]
+}) {
+  const cam = activeCameraRef.value
+  if (!cam) return
+  cam.position.set(...pose.position)
+  cam.up.set(...pose.up)
+  cam.lookAt(...pose.target)
+  cam.updateMatrixWorld()
+  syncDynamicCameraFar(cam)
+  invalidateScene()
+}
+
+function handleOrbitStart() {
+  if (!isOrbitInteracting && !orbitSmoothingPending) {
+    lastOrbitFrameTime = performance.now()
+  }
+  isOrbitInteracting = true
+  if (!smoothOrbitReady) {
+    const controls: any = getOrbitControlsInstance()
+    const cam = (controls?.object as Camera | undefined) || activeCameraRef.value
+    if (cam && controls?.target) {
+      smoothOrbitPos.copy(cam.position)
+      smoothOrbitTarget.copy(controls.target)
+      smoothOrbitReady = true
+    }
+  }
+}
+
+function handleOrbitChange() {
+  if (isWritingOrbitRuntimePose || isOrthographic.value || controlMode.value !== 'orbit') return
+  if (!smoothOrbitReady) {
+    const controls: any = getOrbitControlsInstance()
+    const cam = (controls?.object as Camera | undefined) || activeCameraRef.value
+    if (cam && controls?.target) {
+      smoothOrbitPos.copy(cam.position)
+      smoothOrbitTarget.copy(controls.target)
+      smoothOrbitReady = true
+    }
+  }
+  if (!orbitSmoothingPending && !isOrbitInteracting) {
+    lastOrbitFrameTime = performance.now()
+  }
+  orbitSmoothingPending = true
+}
+
+function handleOrbitEnd() {
+  isOrbitInteracting = false
+  if (!orbitSmoothingPending) {
+    syncOrbitRuntimeNow()
   }
 }
 
@@ -316,6 +416,7 @@ const {
   isViewFocused,
   isNavKeyPressed,
   isCameraMoving,
+  syncOrbitRuntimeNow,
   handleNavPointerDown,
   handleNavPointerMove,
   handleNavPointerUp,
@@ -329,7 +430,15 @@ const {
   isTransformDragging,
   readOrbitRuntimePose,
   writeOrbitRuntimePose,
+  translateOrbitRuntimePose,
+  writeFlightRuntimePose,
   defaultCenter: mapCenter,
+})
+
+watch([controlMode, isOrthographic], () => {
+  smoothOrbitReady = false
+  isOrbitInteracting = false
+  orbitSmoothingPending = false
 })
 
 // TresJS 的 look-at 是方法型属性，不会自动请求重绘；在相机绑定更新后通知按需渲染器。
@@ -358,11 +467,10 @@ watch(
 // 对数深度缓冲下 near 无需随场景切换；固定较小值便于贴近视口编辑
 const cameraNearPlane = 10
 
-const clipFar = computed(() => {
-  let far = computeClipFarFromWorldBounds(cameraPosition.value, sceneWorldBoundsMetrics.value)
+function computeClipFarAt(x: number, y: number, z: number): number {
+  let far = computeClipFarFromWorldBounds([x, y, z], sceneWorldBoundsMetrics.value)
   if (terrainEnabled.value && terrainBounds.value) {
     const bounds = terrainBounds.value
-    const [x, y, z] = cameraPosition.value
     far = Math.max(
       far,
       Math.hypot(
@@ -373,6 +481,21 @@ const clipFar = computed(() => {
     )
   }
   return far
+}
+
+function syncDynamicCameraFar(camera: Camera) {
+  const cam = camera as Camera & { far?: number; updateProjectionMatrix?: () => void }
+  if (typeof cam.far !== 'number' || typeof cam.updateProjectionMatrix !== 'function') return
+  const desiredFar = computeClipFarAt(camera.position.x, camera.position.y, camera.position.z)
+  if (Math.abs(cam.far - desiredFar) > cam.far * 0.12) {
+    cam.far = desiredFar
+    cam.updateProjectionMatrix()
+  }
+}
+
+const clipFar = computed(() => {
+  const [x, y, z] = cameraPosition.value
+  return computeClipFarAt(x, y, z)
 })
 
 // 先初始化 renderer 获取 updateSelectedInstancesMatrix 和 interactionAdapter
@@ -708,8 +831,88 @@ function handleTresReady(context: any) {
       // in Three's draw loop off that proxy without caching the active camera.
       const camera = toRaw(context.camera.activeCamera.value)
       if (!camera) return
-      renderer.render(context.scene.value, camera)
-      notifyFrameRendered()
+
+      syncDynamicCameraFar(camera)
+
+      let appliedSmoothedPose = false
+      const controls: any = getOrbitControlsInstance()
+      if (
+        !captureCamera &&
+        controlMode.value === 'orbit' &&
+        !isOrthographic.value &&
+        controls?.target &&
+        (isOrbitInteracting || orbitSmoothingPending)
+      ) {
+        const now = performance.now()
+        const rawDt = lastOrbitFrameTime > 0 ? (now - lastOrbitFrameTime) / 1000 : 1 / 60
+        lastOrbitFrameTime = now
+        const dt = Math.min(0.1, Math.max(1 / 240, rawDt))
+        const alpha = 1 - Math.exp(-ORBIT_SMOOTH_LAMBDA * dt)
+
+        savedGoalPos.copy(camera.position)
+        savedGoalTarget.copy(controls.target)
+
+        if (!smoothOrbitReady) {
+          smoothOrbitPos.copy(savedGoalPos)
+          smoothOrbitTarget.copy(savedGoalTarget)
+          smoothOrbitReady = true
+        }
+
+        // 先提取旧相对球面向量，再推进 target，保证纯平移与环绕旋转完全解耦（不发生切弦缩进或伪俯仰）
+        smoothOffsetScratch.subVectors(smoothOrbitPos, smoothOrbitTarget)
+        goalOffsetScratch.subVectors(savedGoalPos, savedGoalTarget)
+        smoothOrbitTarget.lerp(savedGoalTarget, alpha)
+
+        const prevRadius = smoothOffsetScratch.length()
+        const goalRadius = goalOffsetScratch.length()
+        if (prevRadius > 1e-3 && goalRadius > 1e-3) {
+          const nextRadius = prevRadius + (goalRadius - prevRadius) * alpha
+          smoothOffsetScratch.multiplyScalar(1 / prevRadius)
+          goalOffsetScratch.multiplyScalar(1 / goalRadius)
+          smoothOffsetScratch.lerp(goalOffsetScratch, alpha)
+          const dirLen = smoothOffsetScratch.length()
+          if (dirLen > 1e-5) {
+            smoothOrbitPos
+              .copy(smoothOrbitTarget)
+              .addScaledVector(smoothOffsetScratch, nextRadius / dirLen)
+          } else {
+            smoothOrbitPos.lerp(savedGoalPos, alpha)
+          }
+        } else {
+          smoothOrbitPos.lerp(savedGoalPos, alpha)
+        }
+
+        if (
+          smoothOrbitPos.distanceToSquared(savedGoalPos) <= 0.04 &&
+          smoothOrbitTarget.distanceToSquared(savedGoalTarget) <= 0.04
+        ) {
+          smoothOrbitPos.copy(savedGoalPos)
+          smoothOrbitTarget.copy(savedGoalTarget)
+          if (!isOrbitInteracting) {
+            orbitSmoothingPending = false
+            syncOrbitRuntimeNow()
+          }
+        }
+
+        camera.position.copy(smoothOrbitPos)
+        camera.lookAt(smoothOrbitTarget)
+        camera.updateMatrixWorld()
+        appliedSmoothedPose = true
+      }
+
+      try {
+        renderer.render(context.scene.value, camera)
+        notifyFrameRendered()
+      } finally {
+        if (appliedSmoothedPose) {
+          camera.position.copy(savedGoalPos)
+          camera.lookAt(savedGoalTarget)
+          camera.updateMatrixWorld()
+          if (orbitSmoothingPending) {
+            invalidateScene()
+          }
+        }
+      }
     }
     restoreRenderFunction = () => context.renderer.replaceRenderFunction(renderMainScene)
     context.renderer.replaceRenderFunction((notifyFrameRendered: () => void) => {
@@ -923,6 +1126,8 @@ function isPointerOnGizmoAxis(): boolean {
 const {
   orbitControlsEnabled,
   contextMenuState,
+  handleContainerMouseDown,
+  handleContainerAuxClick,
   handleContainerTouchStartCapture,
   handleContainerPointerDownCapture,
   handleContainerPointerDown,
@@ -1146,6 +1351,8 @@ onDeactivated(() => {
     <div
       ref="threeContainerRef"
       class="absolute inset-0 touch-none overflow-hidden"
+      @mousedown="handleContainerMouseDown"
+      @auxclick="handleContainerAuxClick"
       @touchstart.capture="handleContainerTouchStartCapture"
       @pointerdown.capture="handleContainerPointerDownCapture"
       @pointerdown="handleContainerPointerDown"
@@ -1212,6 +1419,9 @@ onDeactivated(() => {
           :zoomSpeed="settingsStore.settings.cameraZoomSpeed"
           :mouseButtons="orbitMouseButtons"
           :touches="orbitTouches"
+          @start="handleOrbitStart"
+          @change="handleOrbitChange"
+          @end="handleOrbitEnd"
         />
 
         <!-- Standalone export already contains world-space Z-up cm transforms. -->
@@ -1308,6 +1518,7 @@ onDeactivated(() => {
           ref="transformRef"
           :object="gizmoPivot"
           :camera="activeCameraForTransform"
+          :enabled="!isCameraMoving"
           :mode="editorStore.gizmoMode || 'translate'"
           :space="transformSpace"
           :size="gizmoSize"

@@ -1,10 +1,12 @@
 import {
   ref,
   computed,
+  getCurrentInstance,
   onMounted,
   onUnmounted,
   onActivated,
   onDeactivated,
+  onScopeDispose,
   watch,
   type Ref,
   toValue,
@@ -81,6 +83,8 @@ export interface CameraControllerDeps {
   isTransformDragging?: Ref<boolean>
   readOrbitRuntimePose?: () => OrbitRuntimePose | null
   writeOrbitRuntimePose?: (pose: OrbitRuntimePose & { up: Vec3 }) => boolean | void
+  translateOrbitRuntimePose?: (delta: Vec3) => boolean
+  writeFlightRuntimePose?: (pose: { position: Vec3; target: Vec3; up: Vec3 }) => void
   defaultCenter?: Ref<Vec3>
 }
 
@@ -98,6 +102,7 @@ export interface CameraControllerResult {
   sceneCenter: Ref<Vec3>
   sceneBounds: Ref<WorldBoundsMetrics | null>
   cameraDistance: Ref<number>
+  syncOrbitRuntimeNow: () => void
   handleNavPointerDown: (evt: PointerEvent) => void
   handleNavPointerMove: (evt: PointerEvent) => void
   handleNavPointerUp: (evt: PointerEvent) => void
@@ -168,6 +173,13 @@ export function useThreeCamera(
   const hasPendingOrbitRuntimeWrite = ref(false)
   const touchLookPointerId = ref<number | null>(null)
   const touchLookLastPos = ref<{ x: number; y: number } | null>(null)
+  let mouseLookLastPos: { x: number; y: number } | null = null
+  let orbitRuntimeDirty = false
+  let flightLookDirty = false
+  let flightRuntimeDirty = false
+  let liveFlightPosition: Vec3 = [0, 3000, 3000]
+  let liveFlightYaw = 0
+  let liveFlightPitch = 0
   let isActive = false
 
   // === 派生状态 (Computed) ===
@@ -275,21 +287,17 @@ export function useThreeCamera(
     { immediate: true }
   )
 
-  // 2. Sync Internal State -> Store (相机移动时触发)
-  watch(
-    state,
-    (newVal) => {
-      if (editorStore.activeScheme) {
-        editorStore.activeScheme.viewState.value = {
-          position: [...newVal.position],
-          target: [...newVal.target],
-          preset: uiStore.currentViewPreset,
-          zoom: newVal.zoom,
-        }
-      }
-    },
-    { deep: true }
-  )
+  let pendingViewStateSync = false
+
+  function writeSchemeViewState(val: CameraState) {
+    if (!editorStore.activeScheme) return
+    editorStore.activeScheme.viewState.value = {
+      position: [...val.position],
+      target: [...val.target],
+      preset: uiStore.currentViewPreset,
+      zoom: val.zoom,
+    }
+  }
 
   const input = useInputStore()
   const ascending = computed(() => input.active('camera.up'))
@@ -402,19 +410,23 @@ export function useThreeCamera(
    * @param useLockHorizontal 是否锁定在水平面上移动
    * @returns 前进、右移、上下三个方向向量
    */
-  function getMovementVectors(useLockHorizontal: boolean) {
+  function getMovementVectors(
+    useLockHorizontal: boolean,
+    yaw = state.value.yaw,
+    pitch = state.value.pitch
+  ) {
     if (useLockHorizontal) {
       // 锁定水平移动 - 忽略俯仰角，WASD 仅在水平面移动
       return {
-        forward: [Math.sin(state.value.yaw), Math.cos(state.value.yaw), 0] as Vec3,
-        right: [Math.cos(state.value.yaw), -Math.sin(state.value.yaw), 0] as Vec3,
+        forward: [Math.sin(yaw), Math.cos(yaw), 0] as Vec3,
+        right: [Math.cos(yaw), -Math.sin(yaw), 0] as Vec3,
         up: [0, 0, 1] as Vec3,
       }
     } else {
       // 跟随视角移动 - 包含俯仰角，WASD 跟随相机朝向
       return {
-        forward: getForwardVector(state.value.yaw, state.value.pitch),
-        right: getRightVector(state.value.yaw),
+        forward: getForwardVector(yaw, pitch),
+        right: getRightVector(yaw),
         up: [0, 0, 1] as Vec3,
       }
     }
@@ -465,15 +477,80 @@ export function useThreeCamera(
     return isOrbitDragging.value || hasNavKeys()
   })
 
+  function syncLiveFlightFromState() {
+    liveFlightPosition = [...state.value.position]
+    liveFlightYaw = state.value.yaw
+    liveFlightPitch = state.value.pitch
+    flightLookDirty = false
+    flightRuntimeDirty = false
+  }
+
+  function flushPendingFlightRuntime() {
+    if (!flightLookDirty && !flightRuntimeDirty) return
+    if (flightRuntimeDirty) {
+      state.value.position = [...liveFlightPosition]
+    }
+    if (flightLookDirty) {
+      state.value.yaw = liveFlightYaw
+      state.value.pitch = liveFlightPitch
+    }
+    flightLookDirty = false
+    flightRuntimeDirty = false
+    updateLookAtFromYawPitch()
+  }
+
+  function syncOrbitRuntimeNow() {
+    if (isOrbitDragging.value || hasNavKeys()) {
+      orbitRuntimeDirty = true
+      return
+    }
+    orbitRuntimeDirty = false
+    syncOrbitStateFromRuntime()
+  }
+
+  // 2. Sync Internal State -> Store（拖拽/移动期间延后写回，静止时落库，避免高频响应式抖动）
+  watch(
+    state,
+    (newVal) => {
+      if (isCameraMoving.value) {
+        pendingViewStateSync = true
+        return
+      }
+      pendingViewStateSync = false
+      writeSchemeViewState(newVal)
+    },
+    { deep: true }
+  )
+
+  watch(isCameraMoving, (moving) => {
+    if (moving) return
+    if (controlMode.value === 'orbit' && orbitRuntimeDirty) {
+      orbitRuntimeDirty = false
+      syncOrbitStateFromRuntime()
+    } else if (controlMode.value === 'flight' && (flightLookDirty || flightRuntimeDirty)) {
+      flushPendingFlightRuntime()
+    }
+    if (pendingViewStateSync) {
+      pendingViewStateSync = false
+      writeSchemeViewState(state.value)
+    }
+  })
+
   // Flight 模式更新
   function updateFlightMode(deltaSeconds: number) {
     if (!hasNavKeys() || !isViewFocused.value || deps.isTransformDragging?.value) {
       return
     }
 
-    // 根据设置获取移动向量
+    if (!flightLookDirty && !flightRuntimeDirty) {
+      syncLiveFlightFromState()
+    }
+
+    // 根据实时 yaw/pitch 获取移动向量（避免鼠标旋转期间读到旧的 state.yaw/pitch）
     const { forward, right, up } = getMovementVectors(
-      settingsStore.settings.cameraLockHorizontalMovement
+      settingsStore.settings.cameraLockHorizontalMovement,
+      liveFlightYaw,
+      liveFlightPitch
     )
 
     // 应用速度
@@ -482,13 +559,25 @@ export function useThreeCamera(
 
     if (!deltaVec) return
 
-    const newPos: Vec3 = [
-      state.value.position[0] + deltaVec[0],
-      state.value.position[1] + deltaVec[1],
-      state.value.position[2] + deltaVec[2],
+    liveFlightPosition = [
+      liveFlightPosition[0] + deltaVec[0],
+      liveFlightPosition[1] + deltaVec[1],
+      liveFlightPosition[2] + deltaVec[2],
     ]
 
-    state.value.position = newPos
+    if (deps.writeFlightRuntimePose) {
+      flightRuntimeDirty = true
+      const lookForward = getForwardVector(liveFlightYaw, liveFlightPitch)
+      const target = addScaled(liveFlightPosition, lookForward, 2000)
+      deps.writeFlightRuntimePose({
+        position: liveFlightPosition,
+        target,
+        up: state.value.up,
+      })
+      return
+    }
+
+    state.value.position = [...liveFlightPosition]
     updateLookAtFromYawPitch()
   }
 
@@ -496,15 +585,45 @@ export function useThreeCamera(
   // 🔄 Mode Transitions
   // ============================================================
 
+  function applyLiveFlightLook(deltaX: number, deltaY: number) {
+    if (!flightLookDirty && !flightRuntimeDirty) {
+      syncLiveFlightFromState()
+    }
+    liveFlightYaw += deltaX * mouseSensitivity.value
+    liveFlightPitch = clamp(
+      liveFlightPitch - deltaY * mouseSensitivity.value,
+      pitchMinRad.value,
+      pitchMaxRad.value
+    )
+    if (deps.writeFlightRuntimePose) {
+      flightLookDirty = true
+      const forward = getForwardVector(liveFlightYaw, liveFlightPitch)
+      const target = addScaled(liveFlightPosition, forward, 2000)
+      deps.writeFlightRuntimePose({
+        position: liveFlightPosition,
+        target,
+        up: state.value.up,
+      })
+      return
+    }
+    state.value.yaw = liveFlightYaw
+    state.value.pitch = liveFlightPitch
+    updateLookAtFromYawPitch()
+  }
+
   function toggleCameraMode() {
     // 只在透视模式下允许切换
     if (isOrthographic.value) return
 
     if (controlMode.value === 'orbit') {
+      orbitRuntimeDirty = false
+      syncOrbitStateFromRuntime()
+      syncLiveFlightFromState()
       controlMode.value = 'flight'
       // 保存到全局设置
       settingsStore.settings.perspectiveControlMode = 'flight'
     } else {
+      flushPendingFlightRuntime()
       switchToOrbitMode()
       // 保存到全局设置
       settingsStore.settings.perspectiveControlMode = 'orbit'
@@ -559,6 +678,9 @@ export function useThreeCamera(
 
     // Flight 模式下根据配置控制视角
     if (controlMode.value === 'flight') {
+      if (!flightLookDirty && !flightRuntimeDirty) {
+        syncLiveFlightFromState()
+      }
       // 触屏下：单指导航会话直接进入视角拖拽
       if (evt.pointerType === 'touch') {
         touchLookPointerId.value = evt.pointerId
@@ -568,15 +690,18 @@ export function useThreeCamera(
       }
 
       if (cameraInput.shouldTriggerFlightLook(evt.button)) {
+        mouseLookLastPos = { x: evt.clientX, y: evt.clientY }
         isMouseLookActive.value = true
-        evt.preventDefault()
+        evt.preventDefault?.()
       }
     }
 
     // Orbit 模式下追踪鼠标拖拽（中键或右键）
     if (controlMode.value === 'orbit') {
       if (evt.button === 1 || evt.button === 2) {
+        flushOrbitRuntimeWrite()
         isOrbitDragging.value = true
+        evt.preventDefault?.()
       }
     }
   }
@@ -593,27 +718,24 @@ export function useThreeCamera(
       const deltaY = evt.clientY - touchLookLastPos.value.y
 
       touchLookLastPos.value = { x: evt.clientX, y: evt.clientY }
-
-      state.value.yaw += deltaX * mouseSensitivity.value
-      state.value.pitch = clamp(
-        state.value.pitch - deltaY * mouseSensitivity.value,
-        pitchMinRad.value,
-        pitchMaxRad.value
-      )
-
-      updateLookAtFromYawPitch()
+      applyLiveFlightLook(deltaX, deltaY)
       return
     }
 
-    // 更新 yaw/pitch（透视视角下始终视为透视预设的连续变体）
-    state.value.yaw += evt.movementX * mouseSensitivity.value
-    state.value.pitch = clamp(
-      state.value.pitch - evt.movementY * mouseSensitivity.value,
-      pitchMinRad.value,
-      pitchMaxRad.value
-    )
-
-    updateLookAtFromYawPitch()
+    const useLockedDelta = typeof document !== 'undefined' && Boolean(document.pointerLockElement)
+    let deltaX = evt.movementX
+    let deltaY = evt.movementY
+    if (
+      !useLockedDelta &&
+      mouseLookLastPos &&
+      Number.isFinite(evt.clientX) &&
+      Number.isFinite(evt.clientY)
+    ) {
+      deltaX = evt.clientX - mouseLookLastPos.x
+      deltaY = evt.clientY - mouseLookLastPos.y
+      mouseLookLastPos = { x: evt.clientX, y: evt.clientY }
+    }
+    applyLiveFlightLook(deltaX, deltaY)
   }
 
   function handleNavPointerUp(evt: PointerEvent) {
@@ -621,23 +743,37 @@ export function useThreeCamera(
       isMouseLookActive.value = false
       touchLookPointerId.value = null
       touchLookLastPos.value = null
+      if (!hasNavKeys()) {
+        flushPendingFlightRuntime()
+      }
       return
     }
 
     // 检查是否是当前配置的按键
     if (cameraInput.shouldReleaseFlightLook(evt.button)) {
+      mouseLookLastPos = null
       isMouseLookActive.value = false
+      if (!hasNavKeys()) {
+        flushPendingFlightRuntime()
+      }
     }
 
-    // Orbit 模式下释放拖拽状态
+    // Orbit 模式下释放拖拽状态并一次性回写最终相机姿态（若仍在按键平移则延后至松键）
     if (controlMode.value === 'orbit') {
       if (evt.button === 1 || evt.button === 2) {
         isOrbitDragging.value = false
+        if (!hasNavKeys()) {
+          orbitRuntimeDirty = false
+          syncOrbitStateFromRuntime()
+        } else {
+          orbitRuntimeDirty = true
+        }
       }
     }
   }
 
   function moveFlightAlongForward(distance: number) {
+    flushPendingFlightRuntime()
     // 获取移动向量（尊重 lockHorizontalMovement 设置）
     const { forward } = getMovementVectors(settingsStore.settings.cameraLockHorizontalMovement)
 
@@ -649,6 +785,7 @@ export function useThreeCamera(
 
     state.value.position = newPos
     updateLookAtFromYawPitch()
+    syncLiveFlightFromState()
   }
 
   // Flight 模式下的滚轮前进/后退
@@ -690,8 +827,10 @@ export function useThreeCamera(
     const { yaw, pitch } = calculateYawPitchFromDirection(dir, pitchMinRad.value, pitchMaxRad.value)
     state.value.yaw = yaw
     state.value.pitch = pitch
+    syncLiveFlightFromState()
 
     if (source === 'state') {
+      orbitRuntimeDirty = false
       markOrbitRuntimeWriteNeeded()
     }
   }
@@ -705,6 +844,11 @@ export function useThreeCamera(
    * 自动处理透视↔正交的 zoom/distance 转换
    */
   function switchToViewPreset(preset: ViewPreset) {
+    flushPendingFlightRuntime()
+    if (controlMode.value === 'orbit') {
+      orbitRuntimeDirty = false
+      syncOrbitStateFromRuntime()
+    }
     // 调用 switchToOrbitMode() 自动确定合理的 target（选区中心或视线前方点）
     if (controlMode.value === 'flight' && preset !== 'perspective') {
       switchToOrbitMode()
@@ -743,9 +887,11 @@ export function useThreeCamera(
     state.value.yaw = yaw
     state.value.pitch = pitch
     state.value.zoom = newZoom
+    syncLiveFlightFromState()
 
     // 5. 更新 UI Store（唯一写入点）
     uiStore.setCurrentViewPreset(preset)
+    orbitRuntimeDirty = false
     markOrbitRuntimeWriteNeeded()
   }
 
@@ -777,9 +923,11 @@ export function useThreeCamera(
 
     // 3. 重算 yaw/pitch（使用实际的 position 和 target）
     updateYawPitchFromDirection()
+    syncLiveFlightFromState()
 
     // 4. 更新 UI Store
     uiStore.setCurrentViewPreset(preset)
+    orbitRuntimeDirty = false
     markOrbitRuntimeWriteNeeded()
 
     // 5. 控制模式由 watch(currentViewPreset) 自动处理
@@ -796,14 +944,20 @@ export function useThreeCamera(
 
       // 1. Flight 模式下更新移动
       if (controlMode.value === 'flight') {
+        if ((flightLookDirty || flightRuntimeDirty) && !isMouseLookActive.value && !hasNavKeys()) {
+          flushPendingFlightRuntime()
+        }
         updateFlightMode(delta / 1000)
       }
 
       // Orbit 模式采用 runtime controls 作为权威源：
-      // 先尝试将 state 写回 runtime，再从 runtime 拉取最新姿态
+      // 鼠标拖拽或 WASD 平移期间不每帧反向回写 Vue state，避免异步组件重绘与平滑器重置导致抖动
       if (controlMode.value === 'orbit') {
         flushOrbitRuntimeWrite()
-        syncOrbitStateFromRuntime()
+        if (!isOrbitDragging.value && !hasNavKeys()) {
+          orbitRuntimeDirty = false
+          syncOrbitStateFromRuntime()
+        }
       }
 
       // 2. Orbit 模式下检测 WASD → 平移 (Pan)
@@ -814,38 +968,48 @@ export function useThreeCamera(
         isViewFocused.value &&
         !deps.isTransformDragging?.value
       ) {
-        // 计算平移向量
-        // Orbit 下 WASD 类似于 "RTS 地图移动" 或 Blender Shift+Middle Pan
-        // 这里采用平面移动逻辑：W/S 前后，A/D 左右，升降键上下
+        let yaw = state.value.yaw
+        let pitch = state.value.pitch
+        const runtimePose = deps.readOrbitRuntimePose?.()
+        if (runtimePose) {
+          const dir: Vec3 = [
+            runtimePose.target[0] - runtimePose.position[0],
+            runtimePose.target[1] - runtimePose.position[1],
+            runtimePose.target[2] - runtimePose.position[2],
+          ]
+          const angles = calculateYawPitchFromDirection(dir, pitchMinRad.value, pitchMaxRad.value)
+          yaw = angles.yaw
+          pitch = angles.pitch
+        }
 
-        // 1. 获取水平方向的 Forward 和 Right (忽略 pitch，只看 yaw)
-        // 这样 W 总是沿着相机的“水平视线”向前
         const { forward, right, up } = getMovementVectors(
-          settingsStore.settings.cameraLockHorizontalMovement
+          settingsStore.settings.cameraLockHorizontalMovement,
+          yaw,
+          pitch
         )
 
         const speedMultiplier = shift.value ? shiftSpeedMultiplier.value : 1
         const deltaVec = calculateMovementDelta(forward, right, up, delta / 1000, speedMultiplier)
 
         if (deltaVec) {
-          // 同时更新 position 和 target，保持相对视角不变，实现“平移”
-          const newPos: Vec3 = [
-            state.value.position[0] + deltaVec[0],
-            state.value.position[1] + deltaVec[1],
-            state.value.position[2] + deltaVec[2],
-          ]
-
-          state.value.position = newPos
-          state.value.target = [
-            state.value.target[0] + deltaVec[0],
-            state.value.target[1] + deltaVec[1],
-            state.value.target[2] + deltaVec[2],
-          ]
-
-          hasPendingOrbitRuntimeWrite.value = true
-          flushOrbitRuntimeWrite()
-
-          // target 的同步由 watch 自动处理
+          // 优先直接增量平移 runtime 相机、target 与球面平滑缓冲，不重置旋转平滑状态、不触发每帧 Vue prop 回写
+          if (deps.translateOrbitRuntimePose?.(deltaVec)) {
+            orbitRuntimeDirty = true
+          } else {
+            syncOrbitStateFromRuntime()
+            state.value.position = [
+              state.value.position[0] + deltaVec[0],
+              state.value.position[1] + deltaVec[1],
+              state.value.position[2] + deltaVec[2],
+            ]
+            state.value.target = [
+              state.value.target[0] + deltaVec[0],
+              state.value.target[1] + deltaVec[1],
+              state.value.target[2] + deltaVec[2],
+            ]
+            hasPendingOrbitRuntimeWrite.value = true
+            flushOrbitRuntimeWrite()
+          }
         }
       }
     },
@@ -866,27 +1030,28 @@ export function useThreeCamera(
     if (!isActive) return
     isActive = false
     pause()
+    flushPendingFlightRuntime()
+    if (orbitRuntimeDirty) {
+      orbitRuntimeDirty = false
+      syncOrbitStateFromRuntime()
+    }
     isViewFocused.value = false
     isMouseLookActive.value = false
+    isOrbitDragging.value = false
+    mouseLookLastPos = null
     touchLookPointerId.value = null
     touchLookLastPos.value = null
   }
 
-  onMounted(() => {
+  if (getCurrentInstance()) {
+    onMounted(activate)
+    onUnmounted(deactivate)
+    onActivated(activate)
+    onDeactivated(deactivate)
+  } else {
     activate()
-  })
-
-  onUnmounted(() => {
-    deactivate()
-  })
-
-  onActivated(() => {
-    activate()
-  })
-
-  onDeactivated(() => {
-    deactivate()
-  })
+    onScopeDispose(deactivate)
+  }
 
   // ============================================================
   // 🔍 Focus & Fit Logic
@@ -934,15 +1099,22 @@ export function useThreeCamera(
     state.value.yaw = yaw
     state.value.pitch = pitch
     state.value.zoom = zoom
+    syncLiveFlightFromState()
 
     // 5. 同步 UI Store 与控制模式（透视视图保留用户偏好的 orbit / flight）
     uiStore.setCurrentViewPreset(preset)
     controlMode.value =
       preset === 'perspective' ? settingsStore.settings.perspectiveControlMode : 'orbit'
+    orbitRuntimeDirty = false
     markOrbitRuntimeWriteNeeded()
   }
 
   function focusOnSelection() {
+    flushPendingFlightRuntime()
+    if (controlMode.value === 'orbit') {
+      orbitRuntimeDirty = false
+      syncOrbitStateFromRuntime()
+    }
     const scheme = editorStore.activeScheme
     if (!scheme) return
 
@@ -1064,6 +1236,7 @@ export function useThreeCamera(
     sceneCenter,
     sceneBounds: sceneFrameMetrics,
     cameraDistance,
+    syncOrbitRuntimeNow,
 
     // 事件处理
     handleNavPointerDown,
