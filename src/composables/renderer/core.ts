@@ -1169,7 +1169,6 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     iconMode.dispose()
     simpleBoxMode.dispose()
     modelMode.dispose()
-    selectionOutline.dispose()
   })
 
   // 返回统一接口

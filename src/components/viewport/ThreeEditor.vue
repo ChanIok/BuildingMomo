@@ -552,11 +552,13 @@ onMounted(() => {
 })
 
 // 从 TresCanvas ready 事件初始化
+let isEditorDisposed = false
 let restoreRenderFunction: (() => void) | null = null
 let furnitureContext: ReturnType<typeof installFurnitureRender> | null = null
 let environmentTransition: ReturnType<typeof createEnvironmentTransition> | null = null
 let gpuFrameTimer: ReturnType<typeof createGpuFrameTimer> | null = null
 onUnmounted(() => {
+  isEditorDisposed = true
   disposeCapture()
   gpuFrameTimer?.dispose()
   gpuFrameTimer = null
@@ -639,7 +641,10 @@ function handleTresReady(context: any) {
       getLayer: () => furnitureRender.value,
       isReady: () => isCaptureReady('scene'),
       waitUntilReady: (signal) => waitUntilCaptureReady('scene', signal),
-      beforeRender: () => furniture.beforeRender(),
+      beforeRender: () => {
+        furniture.beforeRender()
+        environment.beforeRender()
+      },
       invalidate: () => context.renderer.invalidate(),
       getRevision: () => captureRevision.value,
       getViewportCamera: () => activeCameraRef.value,
@@ -668,6 +673,7 @@ function handleTresReady(context: any) {
         environment.update(settingsStore.settings.lightingMode, settingsStore.settings.todMinute)
       },
       prepare(stale, progress) {
+        furniture.beforeRender()
         environment.beforeRender()
         return furniture.prepareScene(stale, progress)
       },
@@ -811,6 +817,7 @@ function handlePostRender(context: any) {
   // 2. 叠加 outline overlay 到主帧缓冲
   if (hasMask) {
     queueMicrotask(() => {
+      if (isEditorDisposed) return
       renderSelectionOutlineOverlay(renderer)
     })
   }

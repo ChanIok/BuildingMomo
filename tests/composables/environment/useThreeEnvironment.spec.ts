@@ -17,7 +17,8 @@ import {
   type WebGLRenderer,
 } from 'three'
 import { createSceneEnvironment } from '@/composables/environment/useThreeEnvironment'
-import { setEnvironmentReflection } from '@nuan5-pro/render'
+import { sampleHomeTod } from '@/lib/environment/homeTod'
+import { setEnvironmentDiffuseWeight, setEnvironmentReflection } from '@nuan5-pro/render'
 
 vi.mock('three', async (importOriginal) => {
   const three = await importOriginal<typeof import('three')>()
@@ -134,7 +135,11 @@ it('uses SH-derived sky/ground endpoints only in economy and preserves TOD and s
     cheap.update('studio', 720)
     const fill = cheapScene.getObjectByName('editor-environment-fill') as HemisphereLight
     expect(fill.intensity).toBe(2)
-    expect(fill.position.toArray()).toEqual([0, 1, 0])
+    expect(fill.position.toArray()).toEqual([0, 0, 1])
+    expect(cheapScene.environmentRotation.x).toBeCloseTo(Math.PI / 2, 6)
+    expect(cheapScene.environmentRotation.y).toBeCloseTo(0, 6)
+    expect(cheapScene.environmentRotation.z).toBeCloseTo(0, 6)
+    expect(setEnvironmentDiffuseWeight).toHaveBeenLastCalledWith(renderer, 0)
     cheap.update('home', 720)
     expect(fill.position.toArray()).toEqual([0, 0, 1])
   } finally {
@@ -142,17 +147,55 @@ it('uses SH-derived sky/ground endpoints only in economy and preserves TOD and s
   }
 })
 
-it('updates terrain specular radiance with TOD and clears it in studio', async () => {
+it('updates terrain specular radiance, untinted upper SH, lower-hemisphere bounce and SLW tint with TOD', async () => {
   await environment.prepare('home', 720)
   environment.update('home', 720)
-  const noon = vi.mocked(setEnvironmentReflection).mock.lastCall?.[4]
+  const noonCall = vi.mocked(setEnvironmentReflection).mock.lastCall
+  expect(noonCall?.[1]).toEqual([1, 1, 1])
+  const noon = noonCall?.[4]
   expect(noon).toHaveLength(3)
   expect(noon!.every((channel) => channel > 0)).toBe(true)
 
+  const probe = scene.getObjectByName('editor-home-source-irradiance') as LightProbe
+  const upIrrad = probe.sh
+    .getIrradianceAt(new Vector3(0, 0, 1), new Vector3())
+    .multiplyScalar(probe.intensity)
+  const downIrrad = probe.sh
+    .getIrradianceAt(new Vector3(0, 0, -1), new Vector3())
+    .multiplyScalar(probe.intensity)
+  // Upper-hemisphere sky gets warm daylight balance (~0.88 R/B) while -Z undersides are softly illuminated.
+  expect(upIrrad.x / upIrrad.z).toBeGreaterThan(0.75)
+  expect(downIrrad.x).toBeGreaterThan(0.6)
+  expect(downIrrad.y).toBeGreaterThan(0.6)
+  expect(downIrrad.z).toBeGreaterThan(0.5)
+  expect(downIrrad.length()).toBeLessThan(upIrrad.length())
+
+  // Verify SLW water reflection receives generalReflectionTint * waterReflectionTint.
+  environment.update('home', 3.5 * 60)
+  const sunrise = sampleHomeTod(3.5 * 60)
+  const sunriseCall = vi.mocked(setEnvironmentReflection).mock.lastCall
+  expect(sunriseCall?.[2]).toEqual([
+    sunrise.generalReflectionTint[0] * sunrise.waterReflectionTint[0],
+    sunrise.generalReflectionTint[1] * sunrise.waterReflectionTint[1],
+    sunrise.generalReflectionTint[2] * sunrise.waterReflectionTint[2],
+  ])
+
   environment.update('home', 0)
-  const night = vi.mocked(setEnvironmentReflection).mock.lastCall?.[4]
+  const nightCall = vi.mocked(setEnvironmentReflection).mock.lastCall
+  expect(nightCall?.[1]).toEqual([1, 1, 1])
+  const night = nightCall?.[4]
   expect(night).toHaveLength(3)
   expect(night!.every((channel, i) => channel < noon![i]!)).toBe(true)
+  // Night lower-hemisphere bounce must stay darker than the night sky on all channels.
+  const nightUp = probe.sh
+    .getIrradianceAt(new Vector3(0, 0, 1), new Vector3())
+    .multiplyScalar(probe.intensity)
+  const nightDown = probe.sh
+    .getIrradianceAt(new Vector3(0, 0, -1), new Vector3())
+    .multiplyScalar(probe.intensity)
+  expect(nightDown.x).toBeLessThan(nightUp.x)
+  expect(nightDown.y).toBeLessThan(nightUp.y)
+  expect(nightDown.z).toBeLessThan(nightUp.z)
 
   environment.update('studio', 0)
   expect(setEnvironmentReflection).toHaveBeenLastCalledWith(renderer, [1, 1, 1], [1, 1, 1])
@@ -203,6 +246,7 @@ it('covers the whole island and world-transformed furniture instances, not a loc
   expectShadowCoverage(new Box3().setFromObject(furniture))
   expect(sun.shadow.mapSize.toArray()).toEqual([4096, 4096])
   expect(renderer.shadowMap.needsUpdate).toBe(true)
+  expect(invalidate).not.toHaveBeenCalled()
 })
 
 it('keeps the shadow volume fixed when navigating and excludes distant non-shadow geometry', () => {

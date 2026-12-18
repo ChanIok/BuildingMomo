@@ -5,6 +5,7 @@ interface Props {
   modelValue: { x: number; y: number; z: number }
   mode: 'absolute' | 'relative'
   defaultValue?: number // 相对模式的默认值（位置=0，缩放=1）
+  min?: number // 可选输入下限；缩放输入（defaultValue > 0）默认强制 0.01
   axes?: ('x' | 'y' | 'z')[] // 可选显示哪些轴
   disabled?: Partial<Record<'x' | 'y' | 'z', boolean>>
   cols?: 2 | 3 // 列数布局
@@ -58,6 +59,12 @@ const gridClass = computed(() => {
   return props.cols === 3 ? 'grid-cols-3' : 'grid-cols-2'
 })
 
+// 有效下限：显式传入优先，缩放输入默认 0.01，避免 0 或负缩放
+const effectiveMin = computed(() => {
+  if (props.min !== undefined) return props.min
+  return props.defaultValue > 0 ? 0.01 : undefined
+})
+
 // 获取占位符
 function getPlaceholder(): string {
   return props.mode === 'relative' ? String(props.defaultValue) : ''
@@ -66,7 +73,15 @@ function getPlaceholder(): string {
 // 更新值
 function updateValue(axis: 'x' | 'y' | 'z', event: Event) {
   const input = event.target as HTMLInputElement
-  const value = Number(input.value)
+  const raw = input.value.trim()
+  let value = Number(raw)
+  if (!raw || !Number.isFinite(value)) {
+    inputValues.value[axis] = computeDisplayValue(axis)
+    return
+  }
+  if (effectiveMin.value !== undefined && value < effectiveMin.value) {
+    value = effectiveMin.value
+  }
   if (axis === 'x') {
     emit('update:x', value)
   } else if (axis === 'y') {
@@ -103,6 +118,7 @@ const axisColors = {
         <input
           type="number"
           step="any"
+          :min="effectiveMin"
           v-model="inputValues[axis]"
           @change="(e) => updateValue(axis, e)"
           :placeholder="getPlaceholder()"

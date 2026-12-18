@@ -131,7 +131,12 @@ function readFields(spec: Record<string, unknown>): EditFields {
   const fields: EditFields = {}
   if (spec.position !== undefined) fields.position = readVector(spec.position)
   if (spec.rotation !== undefined) fields.rotation = readVector(spec.rotation)
-  if (spec.scale !== undefined) fields.scale = readVector(spec.scale)
+  if (spec.scale !== undefined) {
+    const scale = readVector(spec.scale)
+    if ([scale.x, scale.y, scale.z].some((value) => value <= 0))
+      invalidInput('scale must be positive')
+    fields.scale = scale
+  }
   if (spec.gameId !== undefined) {
     if (!Number.isSafeInteger(spec.gameId) || (spec.gameId as number) <= 0)
       invalidInput('gameId must be a positive integer')

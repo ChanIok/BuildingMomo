@@ -36,11 +36,6 @@ interface EnvironmentEntry {
 
 const WHITE = [1, 1, 1] as const
 const FILL_INTENSITY = 2
-// Noon capture, direct-light PS: linear RGB (5.5595193, 4.0975056, 3.1879838).
-// The shader applies View.PreExposure separately after lighting. Match its
-// luminance while retaining the authored TOD hue and relative intensity curve.
-// This is an editor calibration, not a native intensity unit conversion.
-const HOME_NOON_SUN_INTENSITY = 5.198315765618913
 
 /** One canvas owns its lights and two static PMREM targets. Source HDRI is
  * filtered once; manual TOD updates colours/SH, never a scene capture or clock. */
@@ -224,24 +219,61 @@ export function createSceneEnvironment(
       // not chosen by where the panorama's brightest pixel happens to sit.
       scene.environmentRotation.set(Math.PI / 2, 0, Math.PI / 2, 'XYZ')
       scene.environmentIntensity = sample.skyIntensity
-      sun.color.setRGB(...sample.sunColor)
-      sun.intensity = (HOME_NOON_SUN_INTENSITY * sample.sunIntensity) / 7
-      // Grade the distant diffuse probe with the authored home hemisphere tint.
-      // This approximates the game's art-directed indirect light without scene
-      // GI; the raw HDRI/SkyLight combination alone is strongly blue. Keep this
-      // correction out of direct light, environment specular and visible sky.
+      sun.color.setRGB(...sample.directSunColor)
+      sun.intensity = sample.sunIntensity
+      // Grade the distant diffuse probe with the authored home hemisphere tint
+      // (approximating warm multi-bounce island GI without a GI pass, since the
+      // raw SkyLight SH alone has ~3:1 blue/red), while capping tint luminance
+      // at 1.0 so Night's 3.2x FakeGI lower-hemisphere boost never inflates +Z.
       hemisphere.intensity = 0
       probe.intensity = sample.skyIntensity
       const skyColor = sample.skyColor
       const diffuseTint = sample.hemisphereDiffuseTint
+      const tintLum = 0.2126 * diffuseTint[0] + 0.7152 * diffuseTint[1] + 0.0722 * diffuseTint[2]
+      const tintScale = 1 / Math.max(1, tintLum)
+      const shTintR = diffuseTint[0] * tintScale
+      const shTintG = diffuseTint[1] * tintScale
+      const shTintB = diffuseTint[2] * tintScale
       homeEnvironmentSH.forEach((coefficient, index) => {
         const sign = homeEnvironmentSHSigns[index]!
         probe.sh.coefficients[index]!.set(
-          coefficient[0] * sign * skyColor[0] * diffuseTint[0],
-          coefficient[1] * sign * skyColor[1] * diffuseTint[1],
-          coefficient[2] * sign * skyColor[2] * diffuseTint[2]
+          coefficient[0] * sign * skyColor[0] * shTintR,
+          coefficient[1] * sign * skyColor[1] * shTintG,
+          coefficient[2] * sign * skyColor[2] * shTintB
         )
       })
+      // The source cube has no lower-hemisphere radiance. Reconstruct the island's
+      // multi-bounce ground reflection plus skylight leaking, then fold that
+      // lower-hemisphere radiance analytically into probe.sh (zero change at +Z).
+      probe.sh.getIrradianceAt(upward, fillIrradiance).multiplyScalar(sample.skyIntensity)
+      const skyUpR = Math.max(0, fillIrradiance.x)
+      const skyUpG = Math.max(0, fillIrradiance.y)
+      const skyUpB = Math.max(0, fillIrradiance.z)
+      const sunCos = Math.max(0, sample.sunDirectionWorld[2])
+      const directR = sun.color.r * sun.intensity * sunCos
+      const directG = sun.color.g * sun.intensity * sunCos
+      const directB = sun.color.b * sun.intensity * sunCos
+      const groundBounceScale = 2.2 / Math.PI
+      const skyLeakScale = 0.24 / Math.PI
+      groundReflection.set(
+        (skyUpR + directR) * homeTerrainReflectionAlbedo[0] * groundBounceScale +
+          skyUpR * skyLeakScale,
+        (skyUpG + directG) * homeTerrainReflectionAlbedo[1] * groundBounceScale +
+          skyUpG * skyLeakScale,
+        (skyUpB + directB) * homeTerrainReflectionAlbedo[2] * groundBounceScale +
+          skyUpB * skyLeakScale
+      )
+      if (sample.skyIntensity > 0) {
+        const invSky = 1 / sample.skyIntensity
+        const sh0 = 1.7724538509055159 * invSky
+        const sh2 = 1.5349900619195826 * invSky
+        probe.sh.coefficients[0]!.x += groundReflection.x * sh0
+        probe.sh.coefficients[0]!.y += groundReflection.y * sh0
+        probe.sh.coefficients[0]!.z += groundReflection.z * sh0
+        probe.sh.coefficients[2]!.x -= groundReflection.x * sh2
+        probe.sh.coefficients[2]!.y -= groundReflection.y * sh2
+        probe.sh.coefficients[2]!.z -= groundReflection.z * sh2
+      }
       if (shadingQuality === 'economy') {
         hemisphere.position.set(0, 0, 1)
         probe.sh
@@ -257,27 +289,20 @@ export function createSceneEnvironment(
         hemisphere.intensity = 1
       }
       setEnvironmentDiffuseWeight(renderer, 0)
-      // The source cube has no lower-hemisphere radiance. Use the island's
-      // Lambertian ground bounce in place of a local Lumen reflection probe.
-      probe.sh.getIrradianceAt(upward, groundReflection).multiplyScalar(sample.skyIntensity)
-      const sunIrradiance = sun.intensity * Math.max(0, sample.sunDirectionWorld[2])
-      groundReflection.addScaledVector(
-        fillIrradiance.set(sun.color.r, sun.color.g, sun.color.b),
-        sunIrradiance
-      )
-      groundReflection
-        .clampScalar(0, Infinity)
-        .multiply(fillIrradiance.fromArray(homeTerrainReflectionAlbedo))
-        .multiplyScalar(1 / Math.PI)
       setEnvironmentReflection(
         renderer,
         sample.generalReflectionTint,
-        sample.waterReflectionTint,
+        [
+          sample.generalReflectionTint[0] * sample.waterReflectionTint[0],
+          sample.generalReflectionTint[1] * sample.waterReflectionTint[1],
+          sample.generalReflectionTint[2] * sample.waterReflectionTint[2],
+        ],
         sample.skyColor,
         [groundReflection.x, groundReflection.y, groundReflection.z]
       )
     } else {
-      scene.environmentRotation.copy(previous.environmentRotation)
+      // Align Y-up RoomEnvironment to the Z-up editor world and let HemisphereLight supply diffuse fill.
+      scene.environmentRotation.set(Math.PI / 2, 0, 0, 'XYZ')
       scene.backgroundRotation.copy(previous.backgroundRotation)
       scene.environmentIntensity = 0.3
       sun.color.set(0xfff4e6)
@@ -286,8 +311,8 @@ export function createSceneEnvironment(
       hemisphere.groundColor.set(0x888888)
       hemisphere.intensity = FILL_INTENSITY
       probe.intensity = 0
-      hemisphere.position.set(0, 1, 0)
-      setEnvironmentDiffuseWeight(renderer, 1)
+      hemisphere.position.set(0, 0, 1)
+      setEnvironmentDiffuseWeight(renderer, 0)
       setEnvironmentReflection(renderer, WHITE, WHITE)
     }
     positionLight()
@@ -359,7 +384,6 @@ export function createSceneEnvironment(
       if (sceneBounds.equals(shadowBounds)) return
       shadowBounds.copy(sceneBounds)
       positionLight()
-      invalidate()
     },
     dispose() {
       disposed = true

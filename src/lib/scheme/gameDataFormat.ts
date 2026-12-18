@@ -35,10 +35,20 @@ function hasOwn(value: JsonObject, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key)
 }
 
+const MIN_IMPORTED_SCALE = 1e-3
+
 /** 将任意 JSON 值转换为有限数字，转换失败时使用 fallback。 */
 function toFiniteNumber(value: unknown, fallback: number): number {
   const number = Number(value)
   return Number.isFinite(number) ? number : fallback
+}
+
+/** 规范化导入的缩放轴值：严格保证 > 0，0 回退为 1，负值取绝对值并设下限。 */
+function toPositiveScale(value: unknown): number {
+  const number = toFiniteNumber(value, 1)
+  if (number > 0) return number
+  if (number === 0) return 1
+  return Math.max(MIN_IMPORTED_SCALE, Math.abs(number))
 }
 
 /** 复制并规范化游戏中的颜色映射，兼容对象和数组两种形式。 */
@@ -127,9 +137,9 @@ function createGameItem(fields: {
       Roll: toFiniteNumber(fields.rotation.Roll, 0),
     },
     Scale: {
-      X: toFiniteNumber(fields.scale.X, 1),
-      Y: toFiniteNumber(fields.scale.Y, 1),
-      Z: toFiniteNumber(fields.scale.Z, 1),
+      X: toPositiveScale(fields.scale.X),
+      Y: toPositiveScale(fields.scale.Y),
+      Z: toPositiveScale(fields.scale.Z),
     },
     GroupID: toFiniteNumber(fields.groupId, 0),
     AttachID: toFiniteNumber(fields.attachId, 0),

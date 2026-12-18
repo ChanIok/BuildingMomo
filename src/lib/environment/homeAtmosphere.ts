@@ -111,6 +111,40 @@ const TOP = 6420
 const EYE = RADIUS + 0.01
 const VIEW_STEPS = 24
 const SUN_STEPS = 12
+const TRANSMITTANCE_STEPS = 40
+
+/** Optical transmittance from the near-ground viewpoint toward a directional light.
+ * Clamps elevation above minElevationDegrees to keep near-horizon light finite. */
+export function sampleAtmosphereTransmittance(
+  atmosphere: HomeAtmosphere,
+  sunZ: number,
+  minElevationDegrees = 5
+): HomeTodColor {
+  const minSunZ = Math.sin((minElevationDegrees * Math.PI) / 180)
+  const clampedSunZ = Math.max(minSunZ, Math.min(1, sunZ))
+  const dot = EYE * clampedSunZ
+  const distance = -dot + Math.sqrt(Math.max(0, dot * dot - EYE * EYE + TOP * TOP))
+  const opticalDepth: HomeTodColor = [0, 0, 0]
+
+  for (let i = 0; i < TRANSMITTANCE_STEPS; i++) {
+    const start = distance * (i / TRANSMITTANCE_STEPS) ** 2
+    const end = distance * ((i + 1) / TRANSMITTANCE_STEPS) ** 2
+    const s = (start + end) * 0.5
+    const ds = end - start
+    const height = Math.max(0, Math.sqrt(EYE * EYE + s * s + 2 * dot * s) - RADIUS)
+    opticalDepth[0] += Math.exp(-height / atmosphere.rayleighHeight) * ds
+    opticalDepth[1] += Math.exp(-height / atmosphere.mieHeight) * ds
+    opticalDepth[2] += Math.max(0, 1 - Math.abs(height - 25) / 15) * ds
+  }
+
+  return [0, 1, 2].map((c) => {
+    const tau =
+      atmosphere.rayleigh[c]! * opticalDepth[0] +
+      (atmosphere.mie[c]! + atmosphere.mieAbsorption[c]!) * opticalDepth[1] +
+      atmosphere.ozone[c]! * opticalDepth[2]
+    return Math.exp(-tau)
+  }) as HomeTodColor
+}
 
 /** Bounded single-scattering approximation, not the native multi-scattering LUT.
  * No captured pixels or display colours enter this linear-radiance calculation.
@@ -151,11 +185,11 @@ export function sampleAtmosphere(
     const shadow = dot < 0 && ground >= 0
     const sunDepth: HomeTodColor = [0, 0, 0]
     if (!shadow) {
-      const sunDistance = -dot + Math.sqrt(dot * dot - radius * radius + TOP * TOP)
+      const sunDistance = -dot + Math.sqrt(Math.max(0, dot * dot - radius * radius + TOP * TOP))
       const ds = sunDistance / SUN_STEPS
       for (let j = 0; j < SUN_STEPS; j++) {
         const s = (j + 0.5) * ds
-        const height = Math.sqrt(radius * radius + s * s + 2 * dot * s) - RADIUS
+        const height = Math.max(0, Math.sqrt(radius * radius + s * s + 2 * dot * s) - RADIUS)
         sunDepth[0] += Math.exp(-height / atmosphere.rayleighHeight) * ds
         sunDepth[1] += Math.exp(-height / atmosphere.mieHeight) * ds
         sunDepth[2] += Math.max(0, 1 - Math.abs(height - 25) / 15) * ds

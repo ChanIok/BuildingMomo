@@ -123,6 +123,7 @@ export function useSlidePathRenderer() {
     const targetPool = nextInstancedPoolCapacity(requiredInstances, current)
     if (segmentMesh.value && current >= targetPool) return
 
+    segmentMesh.value?.dispose()
     const mesh = new InstancedMesh(segmentGeometry, segmentMaterial, targetPool)
     mesh.frustumCulled = false
     mesh.renderOrder = 999
@@ -139,6 +140,7 @@ export function useSlidePathRenderer() {
     const targetPool = nextInstancedPoolCapacity(requiredInstances, current)
     if (pointMesh.value && current >= targetPool) return
 
+    pointMesh.value?.dispose()
     const mesh = new InstancedMesh(pointGeometry, pointMaterial, targetPool)
     mesh.frustumCulled = false
     mesh.renderOrder = 1001
@@ -480,6 +482,8 @@ export function useSlidePathRenderer() {
 
   onUnmounted(() => {
     isDisposed = true
+    segmentMesh.value?.dispose()
+    pointMesh.value?.dispose()
     segmentMesh.value = null
     pointMesh.value = null
     segmentGeometry.dispose()

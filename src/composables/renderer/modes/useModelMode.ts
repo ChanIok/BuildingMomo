@@ -19,6 +19,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { readyFurnitureRender } from '@/composables/renderer/useFurnitureRender'
 import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import { decodeColorMapToGroupMap } from '@/lib/scheme/colorMap'
+import { resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
 import {
   applyScaleRenderCompensationToPositionInPlace,
   resolveDisplayGeometryInfo,
@@ -85,7 +86,11 @@ export function useModelMode() {
         })
       : { sizeX: size[0], sizeY: size[1] }
     applyScaleRenderCompensationToPositionInPlace(position, item, quaternion, display)
-    scale.set(item.extra.Scale.Y || 1, item.extra.Scale.X || 1, item.extra.Scale.Z || 1)
+    scale.set(
+      resolvePositiveScaleAxis(item.extra.Scale.Y),
+      resolvePositiveScaleAxis(item.extra.Scale.X),
+      resolvePositiveScaleAxis(item.extra.Scale.Z)
+    )
     if (!model) scale.multiply(new Vector3(...size))
     return new Matrix4().compose(position, quaternion, scale)
   }
@@ -431,32 +436,52 @@ export function useModelMode() {
           reportProgress()
         },
       }
-      // The old scheme is hidden. Remove its instances without discarding
-      // same-tier assets/programs, so preloading and replacement share one store.
-      if (replace) {
+      const collectLayerInstanceIds = () => {
         const ids: string[] = []
         for (const assetId of layer.batches.keys()) {
           const batch = layer.getBatchInstances(assetId)
           // Remove from the tail to avoid copying slots in a discarded batch.
           for (let i = batch.length - 1; i >= 0; i--) ids.push(batch[i]!)
         }
+        return ids
+      }
+
+      // The old scheme is hidden. Remove its instances without discarding
+      // same-tier assets/programs, so preloading and replacement share one store.
+      if (replace) {
+        const ids = collectLayerInstanceIds()
         if (ids.length) layer.remove(ids)
       }
       if (stale()) return false
+      let tierFallback = false
       if (key !== profile) {
-        await layer.setTiers(selection, task)
+        try {
+          await layer.setTiers(selection, task)
+        } catch (error) {
+          if (stale()) return false
+          // A single missing asset in the target tier fails setTiers() atomically.
+          // Clear live instances, switch the empty layer tier, and retry per-asset with fallback.
+          console.warn('[ModelMode] Tier switch failed; retrying per-asset with fallback', error)
+          const ids = collectLayerInstanceIds()
+          if (ids.length) layer.remove(ids)
+          await layer.setTiers(selection, { signal })
+          if (stale()) return false
+          tierFallback = true
+        }
       }
-      if (replace) {
+      const fullReplace = replace || tierFallback
+      if (fullReplace) {
         failedAssets.clear()
       }
-      if (assetIds.length) {
-        progressTotal = assetIds.length
+      const loadAssetIds = tierFallback ? [...new Set(models.map((item) => item.gameId))] : assetIds
+      if (loadAssetIds.length) {
+        progressTotal = loadAssetIds.length
         loadedAssets = 0
         preparedAssets = 0
         loadingStore.setPhase('network', progressTotal * 2, session)
       }
       await Promise.all(
-        assetIds.map(async (id) => {
+        loadAssetIds.map(async (id) => {
           let loaded = false
           let prepared = false
           try {
@@ -486,13 +511,13 @@ export function useModelMode() {
         })
       )
       if (stale()) return false
-      if (assetIds.length && session !== undefined) {
+      if (loadAssetIds.length && session !== undefined) {
         preloaded = true
       }
       fallback.push(...models.filter((item) => failedAssets.has(item.gameId)))
       models = models.filter((item) => !failedAssets.has(item.gameId))
       const renderItems = (
-        replace ? models : changed.filter((item) => !failedAssets.has(item.gameId))
+        fullReplace ? models : changed.filter((item) => !failedAssets.has(item.gameId))
       ).map((item): FurnitureInstance => ({
         id: item.internalId,
         assetId: item.gameId,
@@ -502,7 +527,7 @@ export function useModelMode() {
           decodeColorMapToGroupMap(item.extra.ColorMap)
         ),
       }))
-      if (replace) {
+      if (fullReplace) {
         await layer.replaceAll(renderItems, task)
       } else {
         const ids = new Set(models.map((item) => item.internalId))
@@ -519,7 +544,7 @@ export function useModelMode() {
           await layer.upsert(renderItems, task)
         }
       }
-      if (tierChange)
+      if (tierChange && !tierFallback)
         layer.updateMatrices(
           models.map((item) => ({ id: item.internalId, matrix: matrixFor(item, true) }))
         )

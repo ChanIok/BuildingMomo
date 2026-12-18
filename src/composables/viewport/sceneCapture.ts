@@ -332,13 +332,13 @@ export function readAnalysisPixels(
     scene.fog = null
     scene.overrideMaterial = null
     renderer.xr.enabled = false
-    renderer.shadowMap.enabled = false
     renderer.autoClear = true
     renderer.setRenderTarget(hdr)
-    renderer.setViewport(0, 0, width, height)
     renderer.setScissorTest(false)
     renderer.setClearColor('#edf0f4', 1)
     beforeRender()
+    // Disable shadows after beforeRender() so shadowUpdates keeps its real enabled state.
+    renderer.shadowMap.enabled = false
     renderer.render(scene, camera)
     // Let Three finish its render-stack cleanup before rejecting a failed draw.
     if (shaderError) throw shaderError
@@ -572,9 +572,11 @@ export function createSceneCapture(options: {
       alpha: options.renderer.getClearAlpha(),
       autoClear: options.renderer.autoClear,
     }
+    const pixelRatio = options.renderer.getPixelRatio?.() || 1
     try {
       options.renderer.setRenderTarget(null)
-      options.renderer.setViewport(0, 0, sourceWidth, sourceHeight)
+      // Three.js scales setViewport() by pixelRatio; pass logical CSS dimensions.
+      options.renderer.setViewport(0, 0, sourceWidth / pixelRatio, sourceHeight / pixelRatio)
       options.renderer.setScissorTest(false)
       options.withCamera(camera, () => {
         options.beforeRender()

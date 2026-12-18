@@ -21,6 +21,12 @@ import {
  */
 const MODEL_GROUP_TINT_MIN_LUMINANCE = 0.4
 
+function markFullColorUpdate(mesh: InstancedMesh) {
+  if (!mesh.instanceColor) return
+  mesh.instanceColor.clearUpdateRanges()
+  mesh.instanceColor.needsUpdate = true
+}
+
 /**
  * 实例颜色管理
  *
@@ -129,23 +135,24 @@ export function useInstanceColor() {
         if (!item) continue
         meshTarget.setColorAt(index, resolveItemColor(item, mode, false))
       }
-      if (meshTarget.instanceColor) meshTarget.instanceColor.needsUpdate = true
+      markFullColorUpdate(meshTarget)
     } else if (mode === 'icon' && iconMeshTarget) {
       for (const [index, id] of indexToIdMap.entries()) {
         const item = itemById.get(id)
         if (!item) continue
         iconMeshTarget.setColorAt(index, resolveItemColor(item, mode, false))
       }
-      if (iconMeshTarget.instanceColor) iconMeshTarget.instanceColor.needsUpdate = true
+      markFullColorUpdate(iconMeshTarget)
     } else if (mode === 'simple-box' && simpleBoxMeshTarget) {
       for (const [index, id] of indexToIdMap.entries()) {
         const item = itemById.get(id)
         if (!item) continue
         simpleBoxMeshTarget.setColorAt(index, resolveItemColor(item, mode, false))
       }
-      if (simpleBoxMeshTarget.instanceColor) simpleBoxMeshTarget.instanceColor.needsUpdate = true
+      markFullColorUpdate(simpleBoxMeshTarget)
     } else if (mode === 'model' && modelMeshMap && modelInternalIdToMeshInfo) {
       // Model 模式：遍历所有物品，更新对应的 mesh 实例颜色
+      const touched = new Set<InstancedMesh>()
       for (const [, id] of indexToIdMap.entries()) {
         const item = itemById.get(id)
         if (!item) continue
@@ -158,8 +165,9 @@ export function useInstanceColor() {
 
         const isFallbackBox = meshInfo.meshKey === MODEL_FALLBACK_MESH_KEY
         mesh.setColorAt(meshInfo.localIndex, resolveItemColor(item, mode, isFallbackBox))
-        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+        touched.add(mesh)
       }
+      for (const mesh of touched) markFullColorUpdate(mesh)
     }
   }
 
@@ -205,17 +213,17 @@ export function useInstanceColor() {
       const index = idToIndexMap.get(id)
       if (index === undefined) return
       meshTarget.setColorAt(index, resolveItemColor(item, mode, false))
-      if (meshTarget.instanceColor) meshTarget.instanceColor.needsUpdate = true
+      markFullColorUpdate(meshTarget)
     } else if (mode === 'icon' && iconMeshTarget) {
       const index = idToIndexMap.get(id)
       if (index === undefined) return
       iconMeshTarget.setColorAt(index, resolveItemColor(item, mode, false))
-      if (iconMeshTarget.instanceColor) iconMeshTarget.instanceColor.needsUpdate = true
+      markFullColorUpdate(iconMeshTarget)
     } else if (mode === 'simple-box' && simpleBoxMeshTarget) {
       const index = idToIndexMap.get(id)
       if (index === undefined) return
       simpleBoxMeshTarget.setColorAt(index, resolveItemColor(item, mode, false))
-      if (simpleBoxMeshTarget.instanceColor) simpleBoxMeshTarget.instanceColor.needsUpdate = true
+      markFullColorUpdate(simpleBoxMeshTarget)
     } else if (mode === 'model' && modelMeshMap && modelInternalIdToMeshInfo) {
       // Model 模式：通过 internalId 找到对应的 mesh 和 localIndex
       const meshInfo = modelInternalIdToMeshInfo.get(id)
@@ -226,7 +234,7 @@ export function useInstanceColor() {
       if (!mesh) return
 
       mesh.setColorAt(meshInfo.localIndex, resolveItemColor(item, mode, isFallbackBox))
-      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+      markFullColorUpdate(mesh)
     }
   }
 

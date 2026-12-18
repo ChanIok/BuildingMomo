@@ -18,6 +18,8 @@ export type ScaleRangeResolver = (
   dataAxis: 'X' | 'Y' | 'Z'
 ) => [number, number] | null
 
+export const MIN_POSITIVE_SCALE = 1e-3
+
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max)
 }
@@ -65,32 +67,36 @@ function getFactorRange(
   dataAxis: 'X' | 'Y' | 'Z',
   resolveScaleRange: ScaleRangeResolver
 ): [number, number] {
-  // 第一步：共享数学不内置 Gizmo 或 Input 政策，范围完全由调用方提供。
-  let minFactor = -Infinity
+  // 即使关闭限制检测，仍须保证缩放倍率严格为正且不会产生 <= 0 的绝对缩放。
+  let minFactor = Number.MIN_VALUE
   let maxFactor = Infinity
 
   for (const item of items) {
-    // 第二步：没有范围表示该物品在当前调用场景下不参与倍率约束。
     const range = resolveScaleRange(item, dataAxis)
-    if (!range) continue
-
-    // 第三步：把家具的绝对缩放上下限换算为相对当前值的倍率上下限。
     const currentScale = item.extra.Scale?.[dataAxis] ?? 1
     if (currentScale <= 0) continue
 
+    const minScale = range && range[0] > 0 ? range[0] : MIN_POSITIVE_SCALE
+    const maxScale = range ? range[1] : Infinity
+
     // 除法再乘回当前 Scale 可能跨过边界，修正到最终乘积仍合法的倍率。
-    let itemMinFactor = range[0] / currentScale
-    let itemMaxFactor = range[1] / currentScale
-    if (currentScale * itemMinFactor < range[0]) {
+    let itemMinFactor = minScale / currentScale
+    if (currentScale * itemMinFactor < minScale) {
       itemMinFactor = nextFloat64(itemMinFactor, 1)
     }
-    if (currentScale * itemMaxFactor > range[1]) {
-      itemMaxFactor = nextFloat64(itemMaxFactor, -1)
-    }
-
-    // 第四步：对所有选中物品取交集，任一物品到达限制后整体停止。
     minFactor = Math.max(minFactor, itemMinFactor)
-    maxFactor = Math.min(maxFactor, itemMaxFactor)
+
+    if (Number.isFinite(maxScale)) {
+      let itemMaxFactor = maxScale / currentScale
+      if (currentScale * itemMaxFactor > maxScale) {
+        itemMaxFactor = nextFloat64(itemMaxFactor, -1)
+      }
+      maxFactor = Math.min(maxFactor, itemMaxFactor)
+    }
+  }
+
+  if (minFactor === Number.MIN_VALUE) {
+    minFactor = MIN_POSITIVE_SCALE
   }
 
   // 已经超限的旧数据不能在触发缩放时被自动改写；始终允许倍率 1，
@@ -109,7 +115,7 @@ export function constrainSelectionScaleFactors(
 
   if (axis === 'XYZ') {
     // 等比缩放必须在三个数据轴和全部选中物品之间寻找同一个合法倍率。
-    let minFactor = -Infinity
+    let minFactor = Number.MIN_VALUE
     let maxFactor = Infinity
 
     // 分别取得 X/Y/Z 的共同范围，再取三者交集。
@@ -120,7 +126,8 @@ export function constrainSelectionScaleFactors(
     }
 
     // Shift 等比缩放会传入三个相同值；取平均可消除极小的浮点差异。
-    const requestedUniform = (requested.x + requested.y + requested.z) / 3
+    const rawUniform = (requested.x + requested.y + requested.z) / 3
+    const requestedUniform = Number.isFinite(rawUniform) ? rawUniform : 1
     // 将请求倍率裁剪到由最终绝对 Scale 反推得到的共同范围。
     const uniform = clamp(requestedUniform, minFactor, Math.max(minFactor, maxFactor))
     return { x: uniform, y: uniform, z: uniform }
@@ -129,13 +136,13 @@ export function constrainSelectionScaleFactors(
   // 视觉局部 X/Y 与游戏存档 Scale.Y/X 交叉对应，这里按正式轴映射查询约束。
   if (axis === 'X') {
     const [min, max] = getFactorRange(items, 'Y', resolveScaleRange)
-    next.x = clamp(requested.x, min, max)
+    next.x = clamp(Number.isFinite(requested.x) ? requested.x : 1, min, max)
   } else if (axis === 'Y') {
     const [min, max] = getFactorRange(items, 'X', resolveScaleRange)
-    next.y = clamp(requested.y, min, max)
+    next.y = clamp(Number.isFinite(requested.y) ? requested.y : 1, min, max)
   } else {
     const [min, max] = getFactorRange(items, 'Z', resolveScaleRange)
-    next.z = clamp(requested.z, min, max)
+    next.z = clamp(Number.isFinite(requested.z) ? requested.z : 1, min, max)
   }
 
   return next
@@ -198,10 +205,14 @@ export function setItemsAbsoluteScale(
   const dataAxis = visualScaleAxisToDataAxis(axis)
 
   return items.map((item) => {
-    // 第二步：仅约束本次明确设置的轴，不顺带修正其他轴上的既有数据。
+    // 第二步：仅约束本次明确设置的轴，不顺带修正其他轴上的既有数据；无限制时仍要求严格 > 0。
     const range = resolveScaleRange(item, dataAxis)
-    const nextValue = range ? clamp(requestedValue, range[0], range[1]) : requestedValue
     const currentScale = item.extra.Scale ?? { X: 1, Y: 1, Z: 1 }
+    const minScale = range && range[0] > 0 ? range[0] : MIN_POSITIVE_SCALE
+    const maxScale = range ? range[1] : Infinity
+    const nextValue = Number.isFinite(requestedValue)
+      ? clamp(requestedValue, minScale, maxScale)
+      : Math.max(MIN_POSITIVE_SCALE, currentScale[dataAxis] ?? 1)
 
     // 第三步：生成新的 item、extra 和 Scale 引用，供历史事务按引用捕获差异。
     return {

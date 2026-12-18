@@ -3,6 +3,11 @@ import type { AppItem } from '@/types/editor'
 
 const DEFAULT_FURNITURE_SIZE: [number, number, number] = [100, 100, 150]
 
+/** 与渲染管线一致的正缩放轴解析：缺省、0、负数或非有限值均回退为 1，避免奇异矩阵。 */
+export function resolvePositiveScaleAxis(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 1
+}
+
 /**
  * 矩阵变换工具类
  *
@@ -53,18 +58,21 @@ export const matrixTransform = {
     // 注意：游戏坐标系中 X/Y 与 Three.js 交换（游戏X=南北→Three.js Y，游戏Y=东西→Three.js X）
     // 因此：Scale.X 应用到 World Y (即 Local Y)，Scale.Y 应用到 World X (即 Local X)
     const scaleData = item.extra?.Scale
+    const scaleX = resolvePositiveScaleAxis(scaleData?.Y)
+    const scaleY = resolvePositiveScaleAxis(scaleData?.X)
+    const scaleZ = resolvePositiveScaleAxis(scaleData?.Z)
 
     let scale: Vector3
     if (hasModelConfig) {
       // Model 模式：只使用用户的 Scale 参数（模型已包含实际尺寸）
-      scale = new Vector3(scaleData?.Y ?? 1, scaleData?.X ?? 1, scaleData?.Z ?? 1)
+      scale = new Vector3(scaleX, scaleY, scaleZ)
     } else {
       // Box 模式：Scale * furnitureSize
       const [sizeX, sizeY, sizeZ] = furnitureSize ?? DEFAULT_FURNITURE_SIZE
       scale = new Vector3(
-        (scaleData?.Y ?? 1) * sizeX, // Local X 使用 Scale.Y
-        (scaleData?.X ?? 1) * sizeY, // Local Y 使用 Scale.X
-        (scaleData?.Z ?? 1) * sizeZ
+        scaleX * sizeX, // Local X 使用 Scale.Y
+        scaleY * sizeY, // Local Y 使用 Scale.X
+        scaleZ * sizeZ
       )
     }
 

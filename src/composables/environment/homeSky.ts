@@ -294,7 +294,7 @@ export function createHomeSky(renderer: WebGLRenderer) {
             sample.atmosphere,
             elevation,
             (x / (width - 1)) * Math.PI,
-            sample.sunDirectionWorld[2]
+            sample.atmosphereSunDirectionWorld[2]
           )
           const offset = (y * width + x) * 4
           for (let c = 0; c < 3; c++) {
@@ -324,7 +324,7 @@ export function createHomeSky(renderer: WebGLRenderer) {
     load,
     async update(sample: HomeTodSample) {
       todCurve.editorCloudTODTime.value = sample.minute / 1440
-      sky.uniforms.sunDirection!.value.fromArray(sample.sunDirectionWorld)
+      sky.uniforms.sunDirection!.value.fromArray(sample.atmosphereSunDirectionWorld)
       sky.uniforms.sunColor!.value.fromArray(sample.sunColor)
       sky.uniforms.sunVisible!.value = sample.sunVisible
       cloudUniforms.cloudShade.value.fromArray(sample.cloudShade)

@@ -62,9 +62,22 @@ export function useIconMode() {
 
   function detachIconMesh() {
     if (!iconMesh) return
+    iconMesh.dispose()
     iconMesh.geometry = null as any
     iconMesh.material = null as any
     iconMesh = null
+  }
+
+  function syncAtlasUniforms() {
+    if (!iconMaterial?.uniforms) return
+    const arrayTexture = iconManager.getTextureArray()
+    if (!arrayTexture) return
+    if (iconMaterial.uniforms.textureArray) {
+      iconMaterial.uniforms.textureArray.value = arrayTexture
+    }
+    if (iconMaterial.uniforms.textureDepth) {
+      iconMaterial.uniforms.textureDepth.value = iconManager.getCurrentCapacity()
+    }
   }
 
   /**
@@ -105,13 +118,7 @@ export function useIconMode() {
     if (!iconMaterial) {
       iconMaterial = createIconMaterial(arrayTexture, iconManager.getCurrentCapacity())
     } else {
-      // 如果材质已存在（可能是之前 dispose 后又重建），更新 uniforms
-      if (iconMaterial.uniforms.textureArray) {
-        iconMaterial.uniforms.textureArray.value = arrayTexture
-      }
-      if (iconMaterial.uniforms.textureDepth) {
-        iconMaterial.uniforms.textureDepth.value = iconManager.getCurrentCapacity()
-      }
+      syncAtlasUniforms()
     }
 
     if (!planeGeometry || !iconMaterial) return
@@ -172,24 +179,16 @@ export function useIconMode() {
           loadingStore.cancelLoading()
         })
     }
+    // preloadIcons may expand and dispose the previous Data3DTexture; always rebind
+    // the live material even when a newer rebuild superseded this call.
+    syncAtlasUniforms()
     if (isStale()) return false
     // Do not replace the live instance pool or its attributes while textures are loading.
     ensureIconResources(instanceCount)
     const currentIconMeshTarget = iconInstancedMesh.value
     if (!currentIconMeshTarget) return false
 
-    // 如果全部已缓存，无需显示加载提示
-
-    // 更新 uniform
-    const material = currentIconMeshTarget.material as ShaderMaterial
-    if (material.uniforms) {
-      if (material.uniforms.textureArray) {
-        material.uniforms.textureArray.value = iconManager.getTextureArray()
-      }
-      if (material.uniforms.textureDepth) {
-        material.uniforms.textureDepth.value = iconManager.getCurrentCapacity()
-      }
-    }
+    syncAtlasUniforms()
 
     const symbolScale = settingsStore.settings.threeSymbolScale
 
@@ -326,12 +325,10 @@ export function useIconMode() {
       planeGeometry.disposeBoundsTree()
     }
     planeGeometry?.dispose()
+    planeGeometry = null
     iconMaterial?.dispose()
-    if (iconMesh) {
-      iconMesh.geometry = null as any
-      iconMesh.material = null as any
-      iconMesh = null
-    }
+    iconMaterial = null
+    detachIconMesh()
     if (iconInstancedMesh.value) {
       iconInstancedMesh.value = null
     }

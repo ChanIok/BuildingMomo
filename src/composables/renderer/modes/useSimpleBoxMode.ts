@@ -20,6 +20,7 @@ import {
 } from '@/composables/renderer/shared/scratchObjects'
 
 function detachInstancedMesh(mesh: InstancedMesh) {
+  mesh.dispose()
   mesh.geometry = null as any
   mesh.material = null as any
 }

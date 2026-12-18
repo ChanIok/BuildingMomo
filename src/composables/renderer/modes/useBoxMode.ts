@@ -11,6 +11,7 @@ import {
 } from '@/lib/viewport/renderInstanceBudget'
 import { resolveFurnitureSize } from '@/lib/geometry/slidePath'
 import { createBoxMaterial } from '@nuan5-pro/render'
+import { resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
 import {
   scratchMatrix,
   scratchPosition,
@@ -24,6 +25,7 @@ import {
 const DEFAULT_FURNITURE_SIZE: [number, number, number] = [100, 100, 150]
 
 function detachInstancedMesh(mesh: InstancedMesh) {
+  mesh.dispose()
   mesh.geometry = null as any
   mesh.material = null as any
 }
@@ -121,7 +123,11 @@ export function useBoxMode() {
       // 缩放：使用家具实际尺寸
       // Z-up: sizeX=Length, sizeY=Width, sizeZ=Height
       // 注意：游戏坐标系中 X/Y 与 Three.js 交换（游戏X=南北→Three.js Y，游戏Y=东西→Three.js X）
-      scratchScale.set((Scale.Y || 1) * sizeX, (Scale.X || 1) * sizeY, (Scale.Z || 1) * sizeZ)
+      scratchScale.set(
+        resolvePositiveScaleAxis(Scale.Y) * sizeX,
+        resolvePositiveScaleAxis(Scale.X) * sizeY,
+        resolvePositiveScaleAxis(Scale.Z) * sizeZ
+      )
 
       scratchMatrix.compose(scratchPosition, scratchQuaternion, scratchScale)
       mesh.setMatrixAt(index, scratchMatrix)

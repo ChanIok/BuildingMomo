@@ -296,10 +296,10 @@ function rendererMock() {
     setRenderTarget: vi.fn((target: unknown) => {
       state.target = target
     }),
-    setViewport: (v: Vector4 | number, y?: number, w?: number, h?: number) => {
+    setViewport: vi.fn((v: Vector4 | number, y?: number, w?: number, h?: number) => {
       if (v instanceof Vector4) state.viewport.copy(v)
       else state.viewport.set(v, y!, w!, h!)
-    },
+    }),
     setScissor: (v: Vector4) => state.scissor.copy(v),
     setScissorTest: (v: boolean) => {
       state.test = v
@@ -468,6 +468,12 @@ it('uses ES 1.00 numeric mix selectors in the shared home curve and binds home u
       )
       expect(material.uniforms.editorHomeGamma).toBe(
         homeOutputUniforms(renderer as never).editorHomeGamma
+      )
+      expect(material.uniforms.editorHomeGrading).toBe(
+        homeOutputUniforms(renderer as never).editorHomeGrading
+      )
+      expect(material.uniforms.editorHomeColorToAP1).toBe(
+        homeOutputUniforms(renderer as never).editorHomeColorToAP1
       )
       expect(material.uniforms.toneMappingExposure?.value).toBe(renderer.toneMappingExposure)
     })
@@ -712,4 +718,79 @@ it('exposes waitUntilReady and re-checks task validity after async wait before d
   geometry.dispose()
   material.dispose()
   mesh.dispose()
+})
+
+it('uses logical viewport dimensions on HiDPI displays and preserves shadowUpdates state during analysis', async () => {
+  const { renderer, state } = rendererMock()
+  let shadowEnabledInBeforeRender: boolean | undefined
+  let shadowEnabledInRender: boolean | undefined
+  renderer.render.mockImplementation((arg: unknown) => {
+    if (arg instanceof Scene) {
+      shadowEnabledInRender = renderer.shadowMap.enabled
+    }
+  })
+
+  const scene = new Scene()
+  const camera = frameAnalysisCamera(
+    boxCorners(new Box3(new Vector3(-1, -1, -1), new Vector3(1, 1, 1))),
+    {}
+  )
+  readAnalysisPixels(
+    renderer as never,
+    scene,
+    camera,
+    new Group(),
+    () => {
+      shadowEnabledInBeforeRender = renderer.shadowMap.enabled
+    },
+    { width: 512, height: 512 }
+  )
+  expect(shadowEnabledInBeforeRender).toBe(true)
+  expect(shadowEnabledInRender).toBe(false)
+  // setViewport is only called in finally to restore the saved viewport, never overwriting hdr target viewport.
+  expect(renderer.setViewport).toHaveBeenCalledTimes(1)
+  expect(renderer.setViewport).toHaveBeenCalledWith(state.viewport)
+
+  const context = {
+    drawImage: vi.fn(),
+  }
+  vi.stubGlobal('document', {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => context,
+      toBlob(callback: (blob: Blob) => void) {
+        callback(new Blob(['webp'], { type: 'image/webp' }))
+      },
+    }),
+  })
+  const dprRenderer = {
+    ...renderer,
+    domElement: { width: 1600, height: 1200 },
+    getPixelRatio: () => 2,
+    getContext: () => ({ isContextLost: () => false }),
+  }
+  dprRenderer.setViewport.mockClear()
+  const provider = createSceneCapture({
+    renderer: dprRenderer as never,
+    scene,
+    getLayer: () => null,
+    isReady: () => true,
+    isViewportReady: () => true,
+    getViewportCamera: () => camera,
+    beforeRender() {},
+    invalidate() {},
+    getRevision: () => 0,
+    withCamera(_cam, draw) {
+      return draw()
+    },
+  })
+  const captured = await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(dprRenderer.setViewport).toHaveBeenNthCalledWith(1, 0, 0, 800, 600)
+  expect(captured.width).toBe(1024)
+  expect(captured.height).toBe(768)
+  provider.dispose()
 })
