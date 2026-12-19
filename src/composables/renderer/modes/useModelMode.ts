@@ -113,9 +113,11 @@ export function useModelMode() {
       )
       mesh.instanceMatrix.setUsage(DynamicDrawUsage)
       mesh.matrixAutoUpdate = false
+      mesh.visible = false
       fallbackMesh.value = markRaw(mesh)
     }
     fallbackMesh.value.count = fallback.length
+    fallbackMesh.value.visible = fallback.length > 0
     fallback.forEach((item, index) => {
       fallbackMesh.value!.setMatrixAt(index, matrixFor(item, false))
       fallbackMesh.value!.setColorAt(index, new Color(1, 1, 1))
@@ -238,6 +240,7 @@ export function useModelMode() {
           (id) => previous.get(id)!
         )
       : []
+    if (fallbackMesh.value) fallbackMesh.value.visible = fallbackMesh.value.count > 0
     const retained = items.filter(
       (item) => layer.getInstance(item.internalId) || desiredFallback.has(item.internalId)
     )
@@ -594,7 +597,10 @@ export function useModelMode() {
   function hideInstances() {
     cancelPending()
     setVisible(false)
-    if (fallbackMesh.value) fallbackMesh.value.count = 0
+    if (fallbackMesh.value) {
+      fallbackMesh.value.count = 0
+      fallbackMesh.value.visible = false
+    }
     meshMap.value = new Map()
     indexToIdMap.value = new Map()
     idToIndexMap.value = new Map()

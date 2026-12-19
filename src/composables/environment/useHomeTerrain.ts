@@ -22,6 +22,7 @@ import {
   type ShadingQuality,
 } from '@nuan5-pro/render'
 import { invalidateScene } from '@/composables/viewport/useSceneInvalidate'
+import { prepareSceneObject } from '@/composables/renderer/useFurnitureRender'
 import {
   HOME_DOCK_ZONES,
   useSettingsStore,
@@ -32,9 +33,10 @@ import {
 import { installHomeTerrainWater } from './homeTerrainWater'
 
 // Protected static assets under stable paths; Cloudflare Functions gates them.
-export const BASE_TERRAIN_URL = import.meta.env.BASE_URL + 'assets/terrain/home-terrain.glb?v=3'
-export const DOCK_DEFAULT_URL = import.meta.env.BASE_URL + 'assets/terrain/home-dock-default.glb'
-export const DOCK_GLOWUP_URL = import.meta.env.BASE_URL + 'assets/terrain/home-dock-glowup.glb'
+export const BASE_TERRAIN_URL = import.meta.env.BASE_URL + 'assets/terrain/home-terrain.glb?v=6'
+export const DOCK_DEFAULT_URL =
+  import.meta.env.BASE_URL + 'assets/terrain/home-dock-default.glb?v=6'
+export const DOCK_GLOWUP_URL = import.meta.env.BASE_URL + 'assets/terrain/home-dock-glowup.glb?v=6'
 
 type DockRootName = 'dock-1' | 'dock-2' | 'dock-3'
 
@@ -128,12 +130,11 @@ function prepareTerrainScene(
   const loadedMaterials = new Set<Material>()
   scene.traverse((node) => {
     if (!(node instanceof Mesh)) return
+    const materials = Array.isArray(node.material) ? node.material : [node.material]
     node.receiveShadow = true
-    // Island geometry receives the world-space furniture shadow map, but
-    // does not itself become an additional terrain caster.
-    node.castShadow = false
+    node.castShadow = materials.some((material) => !material.transparent)
 
-    for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+    for (const material of materials) {
       const transmission = material.userData.render?.foliageTransmission
       if (transmission?.model === 'face-mask' && transmission.vertex) {
         const red = node.geometry.getAttribute('_foliage_red')
@@ -146,6 +147,17 @@ function prepareTerrainScene(
         }
         if (node.geometry.getAttribute('foliageRed') !== red) {
           node.geometry.setAttribute('foliageRed', red)
+        }
+      }
+
+      if (Array.isArray(material.userData.render?.foliageAO)) {
+        const ao = node.geometry.getAttribute('_foliage_ao')
+        if (ao && ao.itemSize === 1 && ao.count === node.geometry.getAttribute('position').count) {
+          if (node.geometry.getAttribute('foliageAO') !== ao) {
+            node.geometry.setAttribute('foliageAO', ao)
+          }
+        } else {
+          delete material.userData.render.foliageAO
         }
       }
 
@@ -330,6 +342,13 @@ export function useHomeTerrain(
           }
 
           prepareTerrainScene(gltf.scene, config.name, shadingQuality, config.waterLighting)
+          const stale = () => disposed || request !== generation || signal.aborted
+          await prepareSceneObject(gltf.scene, stale, { shadows: true })
+          if (stale()) {
+            disposeTerrain(gltf.scene)
+            pendingScene = null
+            return
+          }
           const rawScene = markRaw(gltf.scene)
           object.value = rawScene
           pendingScene = null

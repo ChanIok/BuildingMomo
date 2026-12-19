@@ -1,8 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { Vector3 } from 'three'
+import { Vector3, type WebGLRenderer } from 'three'
+import { homeNightLightLift } from '@/lib/environment/homeEnvironmentData'
 import { colorFromTemperature, sampleHomeTod } from '@/lib/environment/homeTod'
 import { homeTodPhases, type HomeTodColor } from '@/lib/environment/homeTodData'
-import { computeHomeColorToAP1, computeHomeExposure } from '@/composables/environment/homeOutput'
+import { sampleAtmosphere } from '@/lib/environment/homeAtmosphere'
+import {
+  computeHomeColorToAP1,
+  computeHomeExposure,
+  homeOutputUniforms,
+  resetHomeDistanceTint,
+  updateHomeOutput,
+} from '@/composables/environment/homeOutput'
 
 function expectColorCloseTo(actual: HomeTodColor, expected: HomeTodColor, digits = 6) {
   expect(actual[0]).toBeCloseTo(expected[0], digits)
@@ -17,13 +25,13 @@ describe('sampleHomeTod generalReflectionTint', () => {
     expect(byName.get('Night')?.generalReflectionTint).toBeNull()
   })
 
-  it('resolves PC EnvironmentReflectionTint at every phase hold without mobile-only multipliers', () => {
+  it('resolves PC EnvironmentReflectionTint with EnvironmentReflectionTintMobileMultiply at every phase hold', () => {
     const cases: Array<[string, number, HomeTodColor, boolean]> = [
-      ['Sunrise', 3.5 * 60, [0.75, 0.75, 0.75], true],
-      ['Morning', 5 * 60, [0.6, 0.533626, 0.471306], true],
-      ['Midday', 12 * 60, [1, 1, 1], false],
-      ['Dusk', 20.5 * 60, [0.958333, 0.894695, 0.703776], true],
-      ['Night', 0, [1, 1, 1], false],
+      ['Sunrise', 3.5 * 60, [0.75 * 0.7, 0.75 * 0.5425, 0.75 * 0.49], true],
+      ['Morning', 5 * 60, [0.6 * 0.7, 0.533626 * 0.609088, 0.471306 * 0.56], true],
+      ['Midday', 12 * 60, [0.3, 0.21, 0.18], false],
+      ['Dusk', 20.5 * 60, [0.958333 * 0.3, 0.894695 * 0.255, 0.703776 * 0.24], true],
+      ['Night', 0, [1, 0.51, 0.3], false],
     ]
 
     for (const [phase, minute, expected, known] of cases) {
@@ -38,9 +46,9 @@ describe('sampleHomeTod generalReflectionTint', () => {
     const morningToMidday = sampleHomeTod(6.25 * 60)
     expect(morningToMidday.generalReflectionKnown).toBe(false)
     expectColorCloseTo(morningToMidday.generalReflectionTint, [
-      (0.6 + 1) * 0.5,
-      (0.533626 + 1) * 0.5,
-      (0.471306 + 1) * 0.5,
+      (0.6 * 0.7 + 0.3) * 0.5,
+      (0.533626 * 0.609088 + 0.21) * 0.5,
+      (0.471306 * 0.56 + 0.18) * 0.5,
     ])
   })
 })
@@ -91,35 +99,143 @@ describe('sampleHomeTod sun temperature, transmittance, free track and PP gradin
   })
 
   it('exposes per-phase authored post-process grading parameters and ExposureCurve_NikkiHome adaptation', () => {
+    const inheritedShadowOffset: HomeTodColor = [0.008613, 0.009553, 0.0115]
+
     const sunrise = sampleHomeTod(3.5 * 60)
+    expect(sunrise.sunIntensityMultiply).toBeCloseTo(5, 6)
+    expect(sunrise.lumenSkylightLeaking).toBeCloseTo(0.8, 6)
     expect(sunrise.filmShoulder).toBeCloseTo(0.4, 6)
     expect(sunrise.filmBlackClip).toBeCloseTo(0.001, 6)
     expect(sunrise.whiteTemp).toBeCloseTo(5763.22, 2)
     expectColorCloseTo(sunrise.sceneColorTint, [1.05, 0.927988, 0.825781], 5)
-    expect(computeHomeExposure(sunrise)).toBeCloseTo(1.03, 1)
+    expectColorCloseTo(sunrise.colorOffsetShadows, [0, 0, 0], 6)
+    expect(sunrise.colorSaturationMidtones).toBeCloseTo(1, 6)
+    expect(computeHomeExposure(sunrise)).toBeCloseTo(1.87, 1)
 
     const morning = sampleHomeTod(5 * 60)
+    expect(morning.sunIntensityMultiply).toBeCloseTo(5.5, 6)
+    expect(morning.lumenSkylightLeaking).toBeCloseTo(0.4, 6)
     expect(morning.filmShoulder).toBeCloseTo(0.26, 6)
     expect(morning.filmBlackClip).toBeCloseTo(0.001, 6)
-    expect(computeHomeExposure(morning)).toBeCloseTo(1.33, 1)
+    expectColorCloseTo(morning.colorOffsetShadows, [0, 0, 0], 6)
+    expect(morning.colorSaturationMidtones).toBeCloseTo(1, 6)
+    expect(computeHomeExposure(morning)).toBeCloseTo(1.5, 1)
 
     const midday = sampleHomeTod(12 * 60)
+    expect(midday.sunIntensityMultiply).toBeCloseTo(4.2, 6)
+    expect(midday.lumenSkylightLeaking).toBeCloseTo(0.6, 6)
     expect(midday.filmShoulder).toBeCloseTo(0.58, 6)
     expect(midday.filmBlackClip).toBeCloseTo(0.005, 6)
-    expect(computeHomeExposure(midday)).toBeCloseTo(1.013, 2)
+    expectColorCloseTo(midday.colorOffsetShadows, inheritedShadowOffset, 6)
+    expect(midday.colorSaturationMidtones).toBeCloseTo(0.9785, 6)
+    expect(computeHomeExposure(midday)).toBeCloseTo(1.34, 2)
+    expect(homeNightLightLift(midday)).toBe(1)
 
     const dusk = sampleHomeTod(20.5 * 60)
+    expect(dusk.sunIntensityMultiply).toBeCloseTo(7.1, 6)
+    expect(dusk.lumenSkylightLeaking).toBeCloseTo(0.7, 6)
     expect(dusk.filmShoulder).toBeCloseTo(0.26, 6)
     expect(dusk.colorContrast).toBeCloseTo(1.05, 6)
-    expect(computeHomeExposure(dusk)).toBeCloseTo(1.17, 1)
+    expectColorCloseTo(dusk.colorOffsetShadows, inheritedShadowOffset, 6)
+    expect(dusk.colorSaturationMidtones).toBeCloseTo(0.9785, 6)
+    expect(computeHomeExposure(dusk)).toBeCloseTo(1.29, 1)
 
+    const night2130 = sampleHomeTod(21.5 * 60)
     const night = sampleHomeTod(0)
+    expect(night.sunIntensityMultiply).toBeCloseTo(3.1, 6)
+    expect(night.lumenSkylightLeaking).toBeCloseTo(0.5, 6)
     expect(night.filmShoulder).toBeCloseTo(0.4, 6)
     expect(night.filmBlackClip).toBeCloseTo(0.008, 6)
     expect(night.whiteTemp).toBeCloseTo(4800, 6)
     expect(night.colorContrast).toBeCloseTo(1.05, 6)
     expect(night.colorSaturation).toBeCloseTo(1.05, 6)
-    expect(computeHomeExposure(night)).toBeCloseTo(1.86, 1)
+    expectColorCloseTo(night.colorOffsetShadows, inheritedShadowOffset, 6)
+    expect(night.colorSaturationMidtones).toBeCloseTo(0.9785, 6)
+    expect(computeHomeExposure(night2130)).toBeCloseTo(2.81, 1)
+    expect(computeHomeExposure(night)).toBeCloseTo(3.36, 1)
+    // Pure ExposureCurve_NikkiHome keeps 21:30 sky dark dusk-indigo while preserving a crisp 00:00/21:30 sky ramp.
+    expect(computeHomeExposure(night)).toBeGreaterThan(computeHomeExposure(night2130) * 1.15)
+    // Early-night transition lifts the 21:30 ev100 trough while 00:00 runs pure 1.00x UE5 exposure.
+    expect(homeNightLightLift(night2130)).toBeCloseTo(1.24, 2)
+    expect(homeNightLightLift(night)).toBeCloseTo(1, 6)
+
+    // Verify ColorCorrectAll and DistanceTint uniforms update cleanly across phases and reset cleanly.
+    const fakeRenderer = { toneMapping: 0, toneMappingExposure: 1 } as unknown as WebGLRenderer
+    updateHomeOutput(fakeRenderer, night)
+    const uniforms = homeOutputUniforms(fakeRenderer)
+    expectColorCloseTo(
+      uniforms.editorHomeShadowOffset.value.toArray() as HomeTodColor,
+      inheritedShadowOffset,
+      6
+    )
+    expect(uniforms.editorHomeMidtoneSaturation.value).toBeCloseTo(0.9785, 6)
+    expect(uniforms.editorDistanceMidColor.value.toArray()).toEqual([1, 1, 1, 1])
+    expect(uniforms.editorDistanceMidParams.value.toArray()).toEqual([10000, 20000])
+    expect(uniforms.editorDistanceFarColor.value.toArray()).toEqual([
+      0.640625, 0.640625, 0.640625, 1,
+    ])
+    expect(uniforms.editorDistanceFarParams.value.toArray()).toEqual([0, 8000])
+
+    updateHomeOutput(fakeRenderer, midday)
+    expectColorCloseTo(
+      uniforms.editorHomeShadowOffset.value.toArray() as HomeTodColor,
+      inheritedShadowOffset,
+      6
+    )
+    expect(uniforms.editorHomeMidtoneSaturation.value).toBeCloseTo(0.9785, 6)
+    expect(uniforms.editorDistanceMidColor.value.toArray()).toEqual([1.5, 1.5, 1.5, 1])
+    expect(uniforms.editorDistanceMidParams.value.toArray()).toEqual([2000, 20000])
+    expect(uniforms.editorDistanceFarColor.value.toArray()).toEqual([0.8, 0.8, 0.8, 1])
+    expect(uniforms.editorDistanceFarParams.value.toArray()).toEqual([7000, 7000])
+
+    updateHomeOutput(fakeRenderer, dusk)
+    expect(uniforms.editorDistanceMidColor.value.toArray()).toEqual([1, 0.933333, 0.9, 1])
+    expect(uniforms.editorDistanceMidParams.value.toArray()).toEqual([1100, 2000])
+    expect(uniforms.editorDistanceFarColor.value.toArray()).toEqual([
+      0.640625, 0.640625, 0.640625, 1,
+    ])
+    expect(uniforms.editorDistanceFarParams.value.x).toBe(0)
+    expect(uniforms.editorDistanceFarParams.value.y).toBeCloseTo(163210.61, 2)
+
+    updateHomeOutput(fakeRenderer, sunrise)
+    expectColorCloseTo(
+      uniforms.editorHomeShadowOffset.value.toArray() as HomeTodColor,
+      [0, 0, 0],
+      6
+    )
+    expect(uniforms.editorHomeMidtoneSaturation.value).toBeCloseTo(1, 6)
+    expect(uniforms.editorDistanceFarColor.value.toArray()).toEqual([2, 0.96697, 0.847369, 1])
+    expect(uniforms.editorDistanceFarParams.value.toArray()).toEqual([0, 8000])
+
+    resetHomeDistanceTint(fakeRenderer)
+    expect(uniforms.editorDistanceMidColor.value.toArray()).toEqual([1, 1, 1, 1])
+    expect(uniforms.editorDistanceMidParams.value.toArray()).toEqual([0, 8000])
+    expect(uniforms.editorDistanceFarColor.value.toArray()).toEqual([1, 1, 1, 1])
+    expect(uniforms.editorDistanceFarParams.value.toArray()).toEqual([0, 8000])
+
+    // Transition midpoint linearly interpolates CLFS, Lumen and DistanceTint parameters.
+    const morningToMidday = sampleHomeTod(6.25 * 60)
+    expect(morningToMidday.sunIntensityMultiply).toBeCloseTo((5.5 + 4.2) * 0.5, 6)
+    expect(morningToMidday.lumenSkylightLeaking).toBeCloseTo((0.4 + 0.6) * 0.5, 6)
+    expect(morningToMidday.distanceMidColor).toEqual([1.25, 1.25, 1.25, 1])
+    expect(morningToMidday.distanceMidOffset).toBeCloseTo(6000, 6)
+    expect(morningToMidday.distanceFarOffset).toBeCloseTo(3500, 6)
+    expect(morningToMidday.distanceFarHardness).toBeCloseTo(7500, 6)
+
+    // Multi-scattering lifts midnight atmosphere smoothly above 21:30.
+    const sky2130 = sampleAtmosphere(
+      night2130.atmosphere,
+      0.15,
+      Math.PI * 0.75,
+      night2130.atmosphereSunDirectionWorld[2]
+    )
+    const sky0000 = sampleAtmosphere(
+      night.atmosphere,
+      0.15,
+      Math.PI * 0.75,
+      night.atmosphereSunDirectionWorld[2]
+    )
+    expect(sky0000[2]).toBeGreaterThan(sky2130[2] * 1.5)
 
     // Night 4800K Bradford WhiteBalance cools neutral white (raises blue, lowers red).
     const middayWhite = new Vector3(1, 1, 1).applyMatrix3(

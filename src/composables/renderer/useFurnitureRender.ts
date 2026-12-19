@@ -1,21 +1,42 @@
 import { markRaw } from 'vue'
+import type { Object3D } from 'three'
 import {
   createRenderContext,
   createFurnitureLayer,
+  type RenderContext,
   type RenderContextOptions,
   type FurnitureLayer,
   type FurnitureLayerOptions,
 } from '@nuan5-pro/render'
 import { furnitureRender } from './furnitureRenderState'
 
+export interface PrepareSceneObjectOptions {
+  includeHidden?: boolean
+  shadows?: boolean
+  onProgress?: (completed: number, total: number) => void
+}
+
+export interface InstallFurnitureRenderOptions extends RenderContextOptions {
+  isEnvironmentReady?: () => boolean
+}
+
+type PreparableRenderContext = RenderContext & {
+  prepareObject?: (
+    root: Object3D,
+    stale?: () => boolean,
+    options?: PrepareSceneObjectOptions
+  ) => Promise<boolean>
+}
+
 let initialize: (() => Promise<FurnitureLayer>) | null = null
+let activeContext: PreparableRenderContext | null = null
 const waiters = new Set<() => void>()
 
 export function installFurnitureRender(
-  options: RenderContextOptions,
+  options: InstallFurnitureRenderOptions,
   display?: Pick<FurnitureLayerOptions, 'shadingQuality'>
 ) {
-  const context = createRenderContext(options)
+  const context: PreparableRenderContext = createRenderContext(options)
   const layerOptions: FurnitureLayerOptions = {
     decoderPath: import.meta.env.BASE_URL + 'draco/',
     shadingQuality: display?.shadingQuality,
@@ -41,6 +62,7 @@ export function installFurnitureRender(
   }
 
   initialize = setup
+  activeContext = context
   // The renderer rebuild reports setup failures through the normal loading UI.
   void setup().catch(() => {})
   for (const wake of waiters) wake()
@@ -49,14 +71,39 @@ export function installFurnitureRender(
     beforeRender: context.beforeRender,
     setMaterialAnimation: context.setMaterialAnimation,
     prepareScene: context.prepareScene,
+    prepareObject(
+      root: Object3D,
+      stale: () => boolean = () => false,
+      prepareOptions?: PrepareSceneObjectOptions
+    ): Promise<boolean> {
+      if (stale()) return Promise.resolve(false)
+      if (disposed || !context.prepareObject) return Promise.resolve(true)
+      return context.prepareObject(root, stale, prepareOptions)
+    },
     dispose() {
       disposed = true
       layer.dispose()
       context.dispose()
       if (furnitureRender.value === layer) furnitureRender.value = null
       if (initialize === setup) initialize = null
+      if (activeContext === context) activeContext = null
     },
   }
+}
+
+export function hasActiveRenderContext(): boolean {
+  return activeContext !== null && !activeContext.disposed
+}
+
+export function prepareSceneObject(
+  root: Object3D,
+  stale: () => boolean = () => false,
+  options?: PrepareSceneObjectOptions
+): Promise<boolean> {
+  if (stale()) return Promise.resolve(false)
+  const context = activeContext
+  if (!context || context.disposed || !context.prepareObject) return Promise.resolve(true)
+  return context.prepareObject(root, stale, options)
 }
 
 export async function readyFurnitureRender(): Promise<FurnitureLayer> {

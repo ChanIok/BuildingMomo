@@ -805,3 +805,26 @@ it('fills newly visible slots when a previously capped scene shrinks back under 
   expect(state.layer.getInstance('c')).toBeDefined()
   mode.dispose()
 })
+
+it('hides fallbackMesh whenever count is zero so empty instanced meshes do not compile shaders', async () => {
+  state.editor.activeScheme.items.value = [item('model-item', 1)]
+  const mode = useModelMode()
+  await mode.rebuild()
+  expect(mode.fallbackMesh.value?.count).toBe(0)
+  expect(mode.fallbackMesh.value?.visible).toBe(false)
+
+  // Adding a fallback item reveals fallbackMesh.
+  state.layer.getConfig = (id: number) =>
+    id === 99 ? undefined : { componentCount: 1, customData: [0], colorings: {} }
+  state.editor.activeScheme.items.value = [item('model-item', 1), item('missing-item', 99)]
+  state.editor.sceneVersion++
+  await mode.rebuild()
+  expect(mode.fallbackMesh.value?.count).toBe(1)
+  expect(mode.fallbackMesh.value?.visible).toBe(true)
+
+  // Hiding instances hides fallbackMesh cleanly.
+  mode.hideInstances()
+  expect(mode.fallbackMesh.value?.count).toBe(0)
+  expect(mode.fallbackMesh.value?.visible).toBe(false)
+  mode.dispose()
+})

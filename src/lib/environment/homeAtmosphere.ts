@@ -146,9 +146,10 @@ export function sampleAtmosphereTransmittance(
   }) as HomeTodColor
 }
 
-/** Bounded single-scattering approximation, not the native multi-scattering LUT.
- * No captured pixels or display colours enter this linear-radiance calculation.
- * View and sun vectors use a local Z-up planet tangent frame. */
+/** Single-scattering plus isotropic multi-scattering approximation (Hillaire 2020)
+ * so high-optical-depth Night atmospheres retain smooth moonlit scattering instead
+ * of collapsing under single-scattering extinction. View and sun vectors use a local
+ * Z-up planet tangent frame. */
 export function sampleAtmosphere(
   atmosphere: HomeAtmosphere,
   elevation: number,
@@ -195,11 +196,12 @@ export function sampleAtmosphere(
         sunDepth[2] += Math.max(0, 1 - Math.abs(height - 25) / 15) * ds
       }
     }
+    const msSunFactor = Math.max(0, Math.min(1, (dot / Math.max(radius, 1e-6)) * 0.5 + 0.5))
     for (let c = 0; c < 3; c++) {
+      const sigmaS = atmosphere.rayleigh[c]! * density[0] + atmosphere.mie[c]! * density[1]
       const extinction =
-        atmosphere.rayleigh[c]! * density[0] +
-        (atmosphere.mie[c]! + atmosphere.mieAbsorption[c]!) * density[1] +
-        atmosphere.ozone[c]! * density[2]
+        sigmaS + atmosphere.mieAbsorption[c]! * density[1] + atmosphere.ozone[c]! * density[2]
+      const viewTrans = Math.exp(-depth[c]! - extinction * step * 0.5)
       if (!shadow) {
         const solarDepth =
           atmosphere.rayleigh[c]! * sunDepth[0] +
@@ -207,8 +209,14 @@ export function sampleAtmosphere(
           atmosphere.ozone[c]! * sunDepth[2]
         const scattering =
           atmosphere.rayleigh[c]! * density[0] * phaseR + atmosphere.mie[c]! * density[1] * phaseM
-        result[c]! +=
-          Math.exp(-depth[c]! - extinction * step * 0.5 - solarDepth) * scattering * step
+        const albedo = sigmaS / Math.max(extinction, 1e-8)
+        const multiScatter =
+          (sigmaS / (4 * Math.PI)) *
+          albedo *
+          (1 - Math.exp(-solarDepth)) *
+          (0.28 / (1 + 0.25 * solarDepth)) *
+          msSunFactor
+        result[c]! += viewTrans * (Math.exp(-solarDepth) * scattering + multiScatter) * step
       }
       depth[c]! += extinction * step
     }

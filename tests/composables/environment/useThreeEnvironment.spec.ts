@@ -17,6 +17,8 @@ import {
   type WebGLRenderer,
 } from 'three'
 import { createSceneEnvironment } from '@/composables/environment/useThreeEnvironment'
+import { resetHomeDistanceTint } from '@/composables/environment/homeOutput'
+import { HOME_LIGHT_UNIT_SCALE, homeNightLightLift } from '@/lib/environment/homeEnvironmentData'
 import { sampleHomeTod } from '@/lib/environment/homeTod'
 import { setEnvironmentDiffuseWeight, setEnvironmentReflection } from '@nuan5-pro/render'
 
@@ -39,22 +41,32 @@ vi.mock('@nuan5-pro/render', () => ({
   setEnvironmentDiffuseWeight: vi.fn(),
   setEnvironmentReflection: vi.fn(),
 }))
+const skyState = vi.hoisted(() => ({
+  reveal: vi.fn(),
+  load: vi.fn(async () => {}),
+  update: vi.fn(async () => {}),
+  hdrLoad: vi.fn(async () => new Texture()),
+}))
 vi.mock('@/composables/environment/homeSky', () => ({
   createHomeSky: () => ({
     root: new Group(),
     dispose: vi.fn(),
-    update: vi.fn(),
-    load: async () => {},
+    update: skyState.update,
+    load: skyState.load,
+    reveal: skyState.reveal,
   }),
 }))
 vi.mock('three/addons/loaders/HDRLoader.js', () => ({
   HDRLoader: class {
     async loadAsync() {
-      return new Texture()
+      return skyState.hdrLoad()
     }
   },
 }))
-vi.mock('@/composables/environment/homeOutput', () => ({ updateHomeOutput: vi.fn() }))
+vi.mock('@/composables/environment/homeOutput', () => ({
+  updateHomeOutput: vi.fn(),
+  resetHomeDistanceTint: vi.fn(),
+}))
 vi.mock('@/composables/environment/preparePmrem', () => ({
   preparePmrem: async (
     _renderer: unknown,
@@ -103,7 +115,7 @@ function addIsland() {
   return terrain
 }
 
-it('uses SH-derived sky/ground endpoints only in economy and preserves TOD and studio transitions', async () => {
+it('enables LightProbe SH in economy and preserves TOD and studio transitions', async () => {
   const cheapScene = new Scene()
   const cheap = createSceneEnvironment(renderer, cheapScene, invalidate, 'economy')
   try {
@@ -112,77 +124,101 @@ it('uses SH-derived sky/ground endpoints only in economy and preserves TOD and s
       environment.update('home', minute)
       cheap.update('home', minute)
       const fullProbe = scene.getObjectByName('editor-home-source-irradiance') as LightProbe
+      const cheapProbe = cheapScene.getObjectByName('editor-home-source-irradiance') as LightProbe
       const fill = cheapScene.getObjectByName('editor-environment-fill') as HemisphereLight
-      expect(cheapScene.children.some((light) => light instanceof LightProbe)).toBe(false)
-      expect(fill.position.toArray()).toEqual([0, 0, 1])
-      expect(fill.intensity).toBe(1)
-      for (const [direction, color] of [
-        [new Vector3(0, 0, 1), fill.color],
-        [new Vector3(0, 0, -1), fill.groundColor],
-      ] as const) {
-        const expected = fullProbe.sh
-          .getIrradianceAt(direction, new Vector3())
-          .multiplyScalar(fullProbe.intensity)
-          .clampScalar(0, Infinity)
-        color
-          .toArray()
-          .forEach((value, i) => expect(value).toBeCloseTo(expected.getComponent(i), 8))
-      }
+      expect(cheapProbe).toBeInstanceOf(LightProbe)
+      expect(cheapProbe.intensity).toBe(fullProbe.intensity)
+      expect(fill.intensity).toBe(0)
+      fullProbe.sh.coefficients.forEach((coeff, i) => {
+        expect(cheapProbe.sh.coefficients[i]!.distanceTo(coeff)).toBeLessThan(1e-8)
+      })
       const cheapSun = cheapScene.getObjectByName('editor-environment-sun') as DirectionalLight
       expect(cheapSun.color.toArray()).toEqual(sun.color.toArray())
       expect(cheapSun.intensity).toBe(sun.intensity)
     }
     cheap.update('studio', 720)
     const fill = cheapScene.getObjectByName('editor-environment-fill') as HemisphereLight
+    const cheapProbe = cheapScene.getObjectByName('editor-home-source-irradiance') as LightProbe
     expect(fill.intensity).toBe(2)
+    expect(cheapProbe.intensity).toBe(0)
+    expect(cheapScene.userData.homeDayWeight).toBe(1)
     expect(fill.position.toArray()).toEqual([0, 0, 1])
     expect(cheapScene.environmentRotation.x).toBeCloseTo(Math.PI / 2, 6)
     expect(cheapScene.environmentRotation.y).toBeCloseTo(0, 6)
     expect(cheapScene.environmentRotation.z).toBeCloseTo(0, 6)
     expect(setEnvironmentDiffuseWeight).toHaveBeenLastCalledWith(renderer, 0)
     cheap.update('home', 720)
-    expect(fill.position.toArray()).toEqual([0, 0, 1])
+    expect(fill.intensity).toBe(0)
+    expect(cheapScene.userData.homeDayWeight).toBe(1)
   } finally {
     cheap.dispose()
+    expect(cheapScene.userData.homeDayWeight).toBe(1)
   }
 })
 
-it('updates terrain specular radiance, untinted upper SH, lower-hemisphere bounce and SLW tint with TOD', async () => {
+it('updates terrain specular radiance, untinted upper SH, lower-hemisphere bounce, homeDayWeight and SLW tint with TOD', async () => {
   await environment.prepare('home', 720)
   environment.update('home', 720)
+  expect(scene.userData.homeDayWeight).toBe(1)
   const noonCall = vi.mocked(setEnvironmentReflection).mock.lastCall
-  expect(noonCall?.[1]).toEqual([1, 1, 1])
+  expect(noonCall?.[1]).toEqual([0.3, 0.21, 0.18])
   const noon = noonCall?.[4]
   expect(noon).toHaveLength(3)
   expect(noon!.every((channel) => channel > 0)).toBe(true)
 
   const probe = scene.getObjectByName('editor-home-source-irradiance') as LightProbe
+  expect(HOME_LIGHT_UNIT_SCALE).toBe(2.4)
+  expect(sun.intensity).toBeCloseTo((7 * 4.2) / HOME_LIGHT_UNIT_SCALE, 6)
+  expect(probe.intensity).toBeCloseTo((3 * 1.72 * 1.0) / HOME_LIGHT_UNIT_SCALE, 6)
+  expect(scene.environmentIntensity).toBeCloseTo(3 * 0.9, 6)
   const upIrrad = probe.sh
     .getIrradianceAt(new Vector3(0, 0, 1), new Vector3())
     .multiplyScalar(probe.intensity)
   const downIrrad = probe.sh
     .getIrradianceAt(new Vector3(0, 0, -1), new Vector3())
     .multiplyScalar(probe.intensity)
-  // Upper-hemisphere sky gets warm daylight balance (~0.88 R/B) while -Z undersides are softly illuminated.
-  expect(upIrrad.x / upIrrad.z).toBeGreaterThan(0.75)
-  expect(downIrrad.x).toBeGreaterThan(0.6)
+  // Upper hemisphere trims warm daytime surroundBounce to keep crisp cool sky-blue shadows (B/R > 2.4),
+  // while CLFS_BaseLightMuti keeps sunlit horizontal stone balanced neutral-warm.
+  const noonSample = sampleHomeTod(720)
+  const noonDirectR = sun.color.r * sun.intensity * noonSample.sunDirectionWorld[2]
+  const noonDirectB = sun.color.b * sun.intensity * noonSample.sunDirectionWorld[2]
+  expect((noonDirectR + upIrrad.x) / (noonDirectB + upIrrad.z)).toBeGreaterThan(0.95)
+  expect(upIrrad.z / upIrrad.x).toBeGreaterThan(2.4)
+  expect(downIrrad.x).toBeGreaterThan(0.5)
   expect(downIrrad.y).toBeGreaterThan(0.6)
-  expect(downIrrad.z).toBeGreaterThan(0.5)
-  expect(downIrrad.length()).toBeLessThan(upIrrad.length())
+  expect(downIrrad.z).toBeGreaterThan(0.3)
+  expect(downIrrad.x).toBeLessThan(upIrrad.x * 0.65)
+  expect(downIrrad.y).toBeLessThan(upIrrad.y * 0.65)
+  expect(downIrrad.z).toBeLessThan(upIrrad.z * 0.25)
 
-  // Verify SLW water reflection receives generalReflectionTint * waterReflectionTint.
+  // Verify SLW water reflection receives waterReflectionTint directly (independent of generalReflectionTint).
   environment.update('home', 3.5 * 60)
   const sunrise = sampleHomeTod(3.5 * 60)
   const sunriseCall = vi.mocked(setEnvironmentReflection).mock.lastCall
-  expect(sunriseCall?.[2]).toEqual([
-    sunrise.generalReflectionTint[0] * sunrise.waterReflectionTint[0],
-    sunrise.generalReflectionTint[1] * sunrise.waterReflectionTint[1],
-    sunrise.generalReflectionTint[2] * sunrise.waterReflectionTint[2],
-  ])
+  expect(sunriseCall?.[1]).toEqual(sunrise.generalReflectionTint)
+  expect(sunriseCall?.[2]).toEqual(sunrise.waterReflectionTint)
+
+  environment.update('home', 21.5 * 60)
+  expect(scene.userData.homeDayWeight).toBe(0)
+  const night2130Lift = homeNightLightLift(sampleHomeTod(21.5 * 60))
+  expect(sun.intensity).toBeCloseTo(((3.5 * 3.1) / HOME_LIGHT_UNIT_SCALE) * night2130Lift, 6)
+  expect(probe.intensity).toBeCloseTo(
+    ((4.5 * 1.4 * 0.94) / HOME_LIGHT_UNIT_SCALE) * night2130Lift,
+    6
+  )
+  expect(scene.environmentIntensity).toBeCloseTo(4.5 * 0.98 * night2130Lift, 6)
 
   environment.update('home', 0)
+  expect(scene.userData.homeDayWeight).toBe(0)
+  const night0000Lift = homeNightLightLift(sampleHomeTod(0))
+  expect(sun.intensity).toBeCloseTo(((3.5 * 3.1) / HOME_LIGHT_UNIT_SCALE) * night0000Lift, 6)
+  expect(probe.intensity).toBeCloseTo(
+    ((4.5 * 1.4 * 0.94) / HOME_LIGHT_UNIT_SCALE) * night0000Lift,
+    6
+  )
+  expect(scene.environmentIntensity).toBeCloseTo(4.5 * 0.98 * night0000Lift, 6)
   const nightCall = vi.mocked(setEnvironmentReflection).mock.lastCall
-  expect(nightCall?.[1]).toEqual([1, 1, 1])
+  expect(nightCall?.[1]).toEqual([1, 0.51, 0.3])
   const night = nightCall?.[4]
   expect(night).toHaveLength(3)
   expect(night!.every((channel, i) => channel < noon![i]!)).toBe(true)
@@ -193,11 +229,15 @@ it('updates terrain specular radiance, untinted upper SH, lower-hemisphere bounc
   const nightDown = probe.sh
     .getIrradianceAt(new Vector3(0, 0, -1), new Vector3())
     .multiplyScalar(probe.intensity)
+  expect(nightUp.z / nightUp.x).toBeGreaterThan(2.3)
   expect(nightDown.x).toBeLessThan(nightUp.x)
   expect(nightDown.y).toBeLessThan(nightUp.y)
   expect(nightDown.z).toBeLessThan(nightUp.z)
 
+  vi.mocked(resetHomeDistanceTint).mockClear()
   environment.update('studio', 0)
+  expect(scene.userData.homeDayWeight).toBe(1)
+  expect(resetHomeDistanceTint).toHaveBeenCalledWith(renderer)
   expect(setEnvironmentReflection).toHaveBeenLastCalledWith(renderer, [1, 1, 1], [1, 1, 1])
 })
 
@@ -353,4 +393,103 @@ it('toggles shadow rendering independently and refits changes made while disable
   expectShadowCoverage(new Box3().setFromObject(terrain))
   expect(sun.color.equals(lightColor)).toBe(true)
   expect(sun.intensity).toBe(intensity)
+})
+
+it('clamps deep submerged terrain skirts and scales shadow normalBias with texel size', async () => {
+  await environment.prepare('home', 720)
+  environment.update('home', 720)
+
+  // Small local scene keeps tight 3 cm normalBias.
+  const prop = new Mesh(new BoxGeometry(400, 400, 200), new MeshBasicMaterial())
+  prop.position.set(0, 0, 100)
+  prop.castShadow = true
+  prop.receiveShadow = true
+  scene.add(prop)
+  renderer.shadowMap.needsUpdate = true
+  environment.beforeRender()
+  expect(sun.shadow.normalBias).toBe(3)
+
+  // Adding a full island terrain with a deep -18,691 cm submerged skirt clamps min.z to -4000
+  // and scales normalBias proportionally to shadow texel size so smooth mounds do not stripe.
+  const terrain = new Mesh(new BoxGeometry(38166, 39570, 19212), new MeshBasicMaterial())
+  terrain.position.set(2600, -4430, -9085) // z in [-18691, +521]
+  terrain.castShadow = true
+  terrain.receiveShadow = true
+  scene.add(terrain)
+  renderer.shadowMap.needsUpdate = true
+  environment.beforeRender()
+
+  const frustumHeight = sun.shadow.camera.top - sun.shadow.camera.bottom
+  expect(frustumHeight).toBeLessThan(40000)
+  expect(sun.shadow.normalBias).toBeGreaterThan(8)
+  expect(sun.shadow.normalBias).toBeLessThanOrEqual(14)
+})
+
+it('reports environment readiness across async home PMREM, sky preparation, and studio fallback', async () => {
+  skyState.reveal.mockClear()
+  skyState.hdrLoad.mockReset()
+  let resolveHdr!: (tex: Texture) => void
+  skyState.hdrLoad.mockImplementationOnce(
+    () =>
+      new Promise<Texture>((resolve) => {
+        resolveHdr = resolve
+      })
+  )
+  let resolveSkyPrep!: (ready: boolean) => void
+  const prepareObject = vi.fn(
+    () =>
+      new Promise<boolean>((resolve) => {
+        resolveSkyPrep = resolve
+      })
+  )
+  const onEnvironmentReady = vi.fn()
+  const testScene = new Scene()
+  const env = createSceneEnvironment(renderer, testScene, invalidate, 'original', {
+    prepareObject,
+    onEnvironmentReady,
+  })
+  try {
+    // Studio mode is synchronously ready.
+    env.update('studio', 720)
+    expect(env.isEnvironmentReady()).toBe(true)
+
+    // Switching directly to uncached home mode defers readiness until PMREM settles.
+    env.update('home', 720)
+    expect(env.isEnvironmentReady()).toBe(false)
+    expect(testScene.environment).toBeNull()
+    expect(onEnvironmentReady).not.toHaveBeenCalled()
+
+    resolveHdr(new Texture())
+    await vi.waitFor(() => expect(onEnvironmentReady).toHaveBeenCalledTimes(1))
+    expect(env.isEnvironmentReady()).toBe(true)
+    expect(testScene.environment).toBeInstanceOf(Texture)
+
+    // Sky stays hidden until prepareObject finishes, then reveals.
+    await vi.waitFor(() => expect(prepareObject).toHaveBeenCalledTimes(1))
+    expect(skyState.reveal).not.toHaveBeenCalled()
+    resolveSkyPrep(true)
+    await vi.waitFor(() => expect(skyState.reveal).toHaveBeenCalledTimes(1))
+  } finally {
+    env.dispose()
+  }
+
+  // Home HDR failure falls back to studio and marks environment ready so callers never hang.
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  skyState.hdrLoad.mockRejectedValueOnce(new Error('403 forbidden'))
+  const fallbackReady = vi.fn()
+  const fallbackScene = new Scene()
+  const fallbackEnv = createSceneEnvironment(renderer, fallbackScene, invalidate, 'original', {
+    onEnvironmentReady: fallbackReady,
+  })
+  try {
+    fallbackEnv.update('home', 720)
+    expect(fallbackEnv.isEnvironmentReady()).toBe(false)
+    await vi.waitFor(() => expect(fallbackReady).toHaveBeenCalledTimes(1))
+    expect(fallbackEnv.isEnvironmentReady()).toBe(true)
+    expect(fallbackScene.environment).toBeInstanceOf(Texture)
+  } finally {
+    fallbackEnv.dispose()
+    warnSpy.mockRestore()
+    skyState.hdrLoad.mockImplementation(async () => new Texture())
+  }
 })

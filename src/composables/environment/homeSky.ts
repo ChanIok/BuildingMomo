@@ -78,6 +78,7 @@ const cloudFragment = /* glsl */ `
 ${homeTodCurveShader}
 uniform sampler2D cloudAtlas;
 uniform vec3 cloudShade;
+uniform vec3 cloudMid;
 uniform vec3 cloudLight;
 uniform float maskThreshold;
 varying vec2 cloudUv;
@@ -85,9 +86,9 @@ void main() {
   vec4 packed = texture2D(cloudAtlas, cloudUv);
   if (packed.a < maskThreshold) discard;
   // M_StaticClouds / MI_StaticClouds_01: the SRGB view decodes RGB, never alpha.
-  // The source shader blends shade -> white with R, then -> bloom with G;
+  // The source shader blends shade -> mid/white with R, then -> bloom with G;
   // A is opacity. B is not a blue albedo channel.
-  vec3 color = mix(cloudShade, vec3(1.), packed.r);
+  vec3 color = mix(cloudShade, cloudMid, packed.r);
   color = mix(color, cloudLight, packed.g);
   color *= homeCloudTODColor();
   gl_FragColor = vec4(color, packed.a);
@@ -112,7 +113,7 @@ function disposePackedAssets(root: Group, curve: Texture | null) {
 
 /** Source cloud meshes and masks, without volumetric raymarch/OIT or animation.
  * Background directions are camera-relative; editor objects keep real coordinates. */
-export function createHomeSky(renderer: WebGLRenderer) {
+export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
   const root = new Group()
   root.name = 'home-sky'
   const mountains = createHomeMountains()
@@ -160,6 +161,7 @@ export function createHomeSky(renderer: WebGLRenderer) {
     ...todCurve,
     cloudAtlas: { value: null as Texture | null },
     cloudShade: { value: new Vector3(1, 1, 1) },
+    cloudMid: { value: new Vector3(1, 1, 1) },
     cloudLight: { value: new Vector3(1, 1, 1) },
   }
   const materials = [0.001, 0.3333].map(
@@ -175,11 +177,20 @@ export function createHomeSky(renderer: WebGLRenderer) {
       })
   )
   let disposed = false
+  let revealed = !deferReveal
+  let assetsLoaded = false
   let pending: Promise<void> | null = null
   let packedScene: Group | null = null
   let packedCurve: Texture | null = null
   const cloudGeometries: BufferGeometry[] = []
   const cloudMeshes: Mesh[] = []
+
+  function syncVisibility() {
+    const show = revealed && atmosphereMinute >= 0
+    dome.visible = show
+    mountains.root.visible = show && assetsLoaded
+    cloudMeshes.forEach((mesh) => (mesh.visible = show))
+  }
 
   function load() {
     if (pending) return pending
@@ -254,11 +265,13 @@ export function createHomeSky(renderer: WebGLRenderer) {
         mesh.frustumCulled = false
         mesh.renderOrder = -9999 + index
         mesh.raycast = () => {}
-        mesh.visible = atmosphereMinute >= 0
+        mesh.visible = false
         cloudMeshes.push(mesh)
         root.add(mesh)
       })
       mountains.setAssets(sources)
+      assetsLoaded = true
+      syncVisibility()
     })()
     return pending
   }
@@ -275,6 +288,10 @@ export function createHomeSky(renderer: WebGLRenderer) {
     const version = ++atmosphereRevision
     const promise = (async () => {
       const next = new Float32Array(radiance.length)
+      const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
+      const nightWeight = 1 - dayWeight
+      const skyScale = 1 - 0.3 * dayWeight
+      const horizonScale = 1 - 0.48 * dayWeight
       let start = performance.now()
       for (let y = 0; y < height; y++) {
         if (disposed || version !== atmosphereRevision) return
@@ -289,6 +306,7 @@ export function createHomeSky(renderer: WebGLRenderer) {
           )
         )
         const horizon = t ** sample.skyGradientPower
+        const nightAirglow = nightWeight * (0.42 + 0.45 * (1 - y / (height - 1)) ** 1.6)
         for (let x = 0; x < width; x++) {
           const color = sampleAtmosphere(
             sample.atmosphere,
@@ -298,8 +316,13 @@ export function createHomeSky(renderer: WebGLRenderer) {
           )
           const offset = (y * width + x) * 4
           for (let c = 0; c < 3; c++) {
-            const value = color[c]! * sample.skyZenith[c]! * (1 + horizon * sample.skyHorizon[c]!)
-            next[offset + c] = value
+            const scattered =
+              color[c]! *
+              skyScale *
+              sample.skyZenith[c]! *
+              (1 + horizon * horizonScale * sample.skyHorizon[c]!)
+            const airglow = nightAirglow * sample.atmosphere.fogColor[c]!
+            next[offset + c] = scattered + airglow
           }
           next[offset + 3] = 1
         }
@@ -322,20 +345,42 @@ export function createHomeSky(renderer: WebGLRenderer) {
   return {
     root,
     load,
+    reveal() {
+      if (disposed || revealed) return
+      revealed = true
+      syncVisibility()
+    },
     async update(sample: HomeTodSample) {
       todCurve.editorCloudTODTime.value = sample.minute / 1440
       sky.uniforms.sunDirection!.value.fromArray(sample.atmosphereSunDirectionWorld)
       sky.uniforms.sunColor!.value.fromArray(sample.sunColor)
       sky.uniforms.sunVisible!.value = sample.sunVisible
-      cloudUniforms.cloudShade.value.fromArray(sample.cloudShade)
-      cloudUniforms.cloudLight.value.fromArray(sample.cloudLight)
+      const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
+      const nightWeight = 1 - dayWeight
+      const dayCloudScale = 0.76
+      // Daytime keeps crisp shaded cumulus bellies + bright tops without fog washout;
+      // nighttime narrows the 50:1 shade-to-bloom spread to ~2.5:1 while homeCloudTODColor() owns overall night luminance.
+      cloudUniforms.cloudShade.value.set(
+        sample.cloudShade[0] * dayCloudScale * dayWeight + 0.42 * nightWeight,
+        sample.cloudShade[1] * dayCloudScale * dayWeight + 0.52 * nightWeight,
+        sample.cloudShade[2] * dayCloudScale * dayWeight + 0.78 * nightWeight
+      )
+      cloudUniforms.cloudMid.value.set(
+        dayCloudScale * dayWeight + 0.68 * nightWeight,
+        dayCloudScale * dayWeight + 0.76 * nightWeight,
+        dayCloudScale * dayWeight + 0.96 * nightWeight
+      )
+      const nightLightScale = 0.32
+      cloudUniforms.cloudLight.value.set(
+        sample.cloudLight[0] * (dayCloudScale * dayWeight + nightLightScale * nightWeight),
+        sample.cloudLight[1] * (dayCloudScale * dayWeight + nightLightScale * nightWeight),
+        sample.cloudLight[2] * (dayCloudScale * dayWeight + nightLightScale * nightWeight)
+      )
       mountains.update(sample)
 
       await prepareAtmosphere(sample)
       if (disposed || atmosphereMinute !== sample.minute) return
-      dome.visible = true
-      mountains.root.visible = true
-      cloudMeshes.forEach((mesh) => (mesh.visible = true))
+      syncVisibility()
     },
     dispose() {
       disposed = true

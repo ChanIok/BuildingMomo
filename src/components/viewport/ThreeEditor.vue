@@ -43,6 +43,7 @@ import {
   type InteractionAdapter,
   type RaycastHit,
 } from '@/composables/renderer'
+import { selectRenderItems } from '@/composables/renderer/shared/renderItems'
 import { useSlidePathRenderer } from '@/composables/renderer/useSlidePathRenderer'
 import { useThreeTooltip } from '@/composables/viewport/useThreeTooltip'
 import { useThreeCamera } from '@/composables/viewport/useThreeCamera'
@@ -50,6 +51,7 @@ import type { ViewPreset } from '@/types/editor'
 import { useThreeGrid } from '@/composables/viewport/useThreeGrid'
 import { useThreeBackground } from '@/composables/environment/useThreeBackground'
 import { useHomeTerrain } from '@/composables/environment/useHomeTerrain'
+import { useHomeGrass } from '@/composables/environment/useHomeGrass'
 import { useI18n } from '@/composables/app/useI18n'
 import { useEditorItemAdd } from '@/composables/editor/useEditorItemAdd'
 import { useCameraInputConfig } from '@/composables/viewport/useCameraInputConfig'
@@ -255,6 +257,25 @@ const {
   decorRevision: terrainDecorRevision,
   combinedBounds: terrainCombinedBounds,
 } = useHomeTerrain(terrainEnabled, dockSelection, renderQuality.shadingQuality)
+
+const grassEnabled = computed(
+  () =>
+    settingsStore.canUseExperimentalFeatures &&
+    settingsStore.settings.threeDisplayMode === 'model' &&
+    renderQuality.shadingQuality !== 'economy'
+)
+const grassShadingQuality = computed(() => renderQuality.shadingQuality)
+const grassAntialias = computed(() => renderQuality.antialias)
+const visibleSchemeItems = computed(() =>
+  selectRenderItems(editorStore.activeScheme?.items.value ?? [], editorStore.renderItemIds ?? null)
+)
+const { grassObject } = useHomeGrass({
+  enabled: grassEnabled,
+  shadingQuality: grassShadingQuality,
+  antialias: grassAntialias,
+  items: visibleSchemeItems,
+  invalidate: invalidateScene,
+})
 
 const activeCameraComponentRef = computed(() => {
   return currentViewPreset.value !== 'perspective' ? orthoCameraRef.value : cameraRef.value
@@ -536,6 +557,7 @@ const {
 function isCaptureReady(mode: 'scene' | 'viewport') {
   return (
     !environmentTransition?.pending &&
+    (sceneEnvironment?.isEnvironmentReady() ?? true) &&
     (mode === 'scene' ? isModelCaptureReady() : isViewportCaptureReady())
   )
 }
@@ -553,7 +575,7 @@ async function waitUntilCaptureReady(mode: 'scene' | 'viewport', signal: AbortSi
           ? 'Model viewport did not finish preparing before capture timed out'
           : 'The model viewport did not become ready before capture timed out'
       )
-    if (!environmentTransition?.pending)
+    if (!environmentTransition?.pending && (sceneEnvironment?.isEnvironmentReady() ?? true))
       await waitUntilRendererCaptureReady(
         mode === 'scene' ? 'model' : 'viewport',
         signal,
@@ -744,11 +766,37 @@ function handleTresReady(context: any) {
     // 按光源/投影物变化更新阴影；仅视角变化时复用静态阴影贴图
     renderer.shadowMap.autoUpdate = false
     renderer.shadowMap.needsUpdate = true
+    const warmCurrentScene = () => {
+      if (
+        isEditorDisposed ||
+        environmentTransition?.pending ||
+        !furnitureContext ||
+        !sceneEnvironment
+      )
+        return
+      const activeFurniture = furnitureContext
+      activeFurniture.beforeRender()
+      sceneEnvironment.beforeRender()
+      void activeFurniture
+        .prepareScene(
+          () =>
+            isEditorDisposed ||
+            furnitureContext !== activeFurniture ||
+            Boolean(environmentTransition?.pending)
+        )
+        .catch(() => {})
+    }
+
     sceneEnvironment = createSceneEnvironment(
       renderer,
       scene,
       () => context.renderer.invalidate(),
-      renderQuality.shadingQuality
+      renderQuality.shadingQuality,
+      {
+        prepareObject: (root, stale) =>
+          furnitureContext?.prepareObject(root, stale, { shadows: false }) ?? Promise.resolve(true),
+        onEnvironmentReady: warmCurrentScene,
+      }
     )
     sceneEnvironment.update(settingsStore.settings.lightingMode, settingsStore.settings.todMinute)
     furnitureContext = installFurnitureRender(
@@ -758,6 +806,7 @@ function handleTresReady(context: any) {
         getCamera: () => captureCamera ?? toRaw(context.camera.activeCamera.value),
         invalidate: () => context.renderer.invalidate(),
         materialAnimation: !settingsStore.settings.onDemandRendering,
+        isEnvironmentReady: () => sceneEnvironment?.isEnvironmentReady() ?? true,
         onContextRestored: () => {
           captureRevision.value++
           sceneEnvironment?.reset()
@@ -838,6 +887,12 @@ function handleTresReady(context: any) {
       },
       invalidate: () => context.renderer.invalidate(),
     })
+
+    // Prewarm static scene helpers (AxesHelper, origin marker, grid) when studio mode
+    // is already ready synchronously; home mode warms them via onEnvironmentReady.
+    if (environment.isEnvironmentReady()) {
+      requestAnimationFrame(warmCurrentScene)
+    }
 
     // Reuse Tres' direct render loop and the independently dirty shadow pass.
     restoreRenderFunction?.()
@@ -964,6 +1019,7 @@ watch(
   () => invalidateScene({ shadows: true }),
   { flush: 'post' }
 )
+watch(grassObject, () => invalidateScene(), { flush: 'post' })
 watch(
   () => settingsStore.settings.onDemandRendering,
   (onDemand) => furnitureContext?.setMaterialAnimation(!onDemand),
@@ -1449,6 +1505,7 @@ onDeactivated(() => {
           :object="terrainObject"
           :dispose="false"
         />
+        <primitive v-if="grassObject" :object="grassObject" :dispose="false" />
         <template v-if="terrainEnabled && !terrainError">
           <primitive
             v-for="decor in terrainDecorObjects"

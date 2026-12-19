@@ -231,6 +231,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       modelMode.setVisible(false)
       if (modelMode.fallbackMesh.value) {
         modelMode.fallbackMesh.value.count = 0
+        modelMode.fallbackMesh.value.visible = false
       }
       selectionOutline.reconcileMaskMeshes(new Map<string, InstancedMesh>(), null)
     }

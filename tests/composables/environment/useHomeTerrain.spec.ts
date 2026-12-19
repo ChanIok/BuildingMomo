@@ -29,6 +29,9 @@ const mocks = vi.hoisted(() => ({
   dracoDispose: vi.fn(),
   parseAsync: vi.fn<(bytes: ArrayBuffer, path: string) => Promise<{ scene: Object3D }>>(),
   invalidateScene: vi.fn(),
+  prepareSceneObject: vi.fn<
+    (root: Object3D, stale?: () => boolean, options?: unknown) => Promise<boolean>
+  >(async () => true),
   applyFoliageNormals: vi.fn(),
   applyFoliageTransmission: vi.fn(),
   applyEnvironmentLighting: vi.fn((material: unknown) => material),
@@ -83,6 +86,10 @@ vi.mock('@nuan5-pro/render', () => ({
 
 vi.mock('@/composables/viewport/useSceneInvalidate', () => ({
   invalidateScene: mocks.invalidateScene,
+}))
+
+vi.mock('@/composables/renderer/useFurnitureRender', () => ({
+  prepareSceneObject: mocks.prepareSceneObject,
 }))
 
 function createDeferred<T>() {
@@ -188,6 +195,7 @@ beforeEach(() => {
   mocks.dracoDispose.mockClear()
   mocks.parseAsync.mockReset()
   mocks.invalidateScene.mockClear()
+  mocks.prepareSceneObject.mockReset().mockResolvedValue(true)
   mocks.applyFoliageNormals.mockClear()
   mocks.applyFoliageTransmission.mockClear()
   mocks.applyEnvironmentLighting.mockClear()
@@ -201,6 +209,12 @@ afterEach(() => {
 })
 
 describe('useHomeTerrain', () => {
+  it('uses v6 cache-busted terrain and dock URLs', () => {
+    expect(BASE_TERRAIN_URL).toContain('home-terrain.glb?v=6')
+    expect(DOCK_DEFAULT_URL).toContain('home-dock-default.glb?v=6')
+    expect(DOCK_GLOWUP_URL).toContain('home-dock-glowup.glb?v=6')
+  })
+
   it('loads base, dock-default, and dock-glowup lazily on demand and caches across toggles', async () => {
     const fetchMock = vi.fn(async (url: string) => ({
       ok: true,
@@ -235,6 +249,9 @@ describe('useHomeTerrain', () => {
     expect(fetchMock).toHaveBeenCalledWith(BASE_TERRAIN_URL, expect.any(Object))
     expect(fetchMock).toHaveBeenCalledWith(DOCK_DEFAULT_URL, expect.any(Object))
     expect(state.baseObject.value).toBe(scenes[BASE_TERRAIN_URL])
+    const baseMesh = scenes[BASE_TERRAIN_URL]!.children[0] as Mesh
+    expect(baseMesh.receiveShadow).toBe(true)
+    expect(baseMesh.castShadow).toBe(true)
     expect(state.baseBounds.value?.min.x).toBe(-10)
     expect(state.baseBounds.value?.max.x).toBe(10)
     expect(state.decorObjects.value).toEqual([scenes[DOCK_DEFAULT_URL]])
@@ -582,6 +599,55 @@ describe('useHomeTerrain', () => {
     expect(mocks.applyFoliageTransmission).toHaveBeenCalledWith(st9Mat, maskA)
     expect(mocks.applyFoliageTransmission).toHaveBeenCalledWith(srgbMat, maskB)
     expect(mocks.applyShadingQuality).toHaveBeenCalledWith(st9Mat, 'performance', 'standard')
+
+    scope.stop()
+  })
+
+  it('awaits GPU preparation before mounting terrain and disposes if cancelled mid-prepare', async () => {
+    const fetchMock = vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => encodeUrlTag(url),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const baseScene = makeBaseScene()
+    const baseMesh = baseScene.children[0] as Mesh
+    const geoDispose = vi.spyOn(baseMesh.geometry, 'dispose')
+    const defaultScene = makeDockDefaultScene()
+    mocks.parseAsync.mockImplementation(async (bytes) => ({
+      scene: decodeUrlTag(bytes) === BASE_TERRAIN_URL ? baseScene : defaultScene,
+    }))
+
+    const prepGate = createDeferred<boolean>()
+    let capturedStale: (() => boolean) | undefined
+    mocks.prepareSceneObject.mockImplementation((root, stale) => {
+      if (root === baseScene) {
+        capturedStale = stale
+        return prepGate.promise
+      }
+      return Promise.resolve(true)
+    })
+
+    const baseEnabled = ref(true)
+    const selection = ref<HomeDockSelection>(defaultSelection())
+    const scope = effectScope()
+    const state = scope.run(() => useHomeTerrain(baseEnabled, selection))!
+    await flushAsync()
+
+    // Base terrain must stay unmounted until GPU preparation resolves.
+    expect(state.baseObject.value).toBeNull()
+    expect(capturedStale?.()).toBe(false)
+
+    // Cancelling mid-prepare flips stale and disposes the parsed scene once settled.
+    baseEnabled.value = false
+    await nextTick()
+    expect(capturedStale?.()).toBe(true)
+    prepGate.resolve(false)
+    await flushAsync()
+
+    expect(state.baseObject.value).toBeNull()
+    expect(geoDispose).toHaveBeenCalledTimes(1)
 
     scope.stop()
   })

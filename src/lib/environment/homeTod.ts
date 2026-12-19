@@ -5,6 +5,7 @@ import {
   homeTodSwapCurve,
   type CurveKey,
   type HomeTodColor,
+  type HomeTodColor4,
 } from './homeTodData'
 import {
   homeAtmospheres,
@@ -22,6 +23,8 @@ export interface HomeTodSample {
   sunColor: HomeTodColor
   /** Source Intensity only; no temperature, multiplier or editor calibration. */
   sunIntensity: number
+  /** PC CLFS_BaseLightMuti (SunLightSettings.LightIntensityMultiply) applied by MID_CLFS. */
+  sunIntensityMultiply: number
   /** Source directional light color temperature in Kelvin. */
   sunTemperature: number
   /** Atmospheric optical transmittance along sunDirectionWorld (clamped >= 5°). */
@@ -48,6 +51,8 @@ export interface HomeTodSample {
   swapLightFactor: number
   /** Authored PP tint used for lower-hemisphere skylight leaking, not upper sky SH. */
   hemisphereDiffuseTint: HomeTodColor
+  /** Serialized PPSetting.LumenSkylightLeaking. */
+  lumenSkylightLeaking: number
   /** Static-cloud shader inputs: PaintFogColorB and CloudBloomTint, not ambient light. */
   cloudShade: HomeTodColor
   cloudLight: HomeTodColor
@@ -60,10 +65,18 @@ export interface HomeTodSample {
   colorContrast: number
   colorSaturation: number
   colorGamma: HomeTodColor
+  colorOffsetShadows: HomeTodColor
+  colorSaturationMidtones: number
   /** Source PP compensation in stops, combined with ExposureCurve_NikkiHome. */
   exposureBias: number
   exposureMin: number
   exposureMax: number
+  distanceMidColor: HomeTodColor4
+  distanceMidOffset: number
+  distanceMidHardness: number
+  distanceFarColor: HomeTodColor4
+  distanceFarOffset: number
+  distanceFarHardness: number
   atmosphere: HomeAtmosphere
 }
 
@@ -73,6 +86,19 @@ function lerp(a: number, b: number, weight: number): number {
 
 function mixColor(a: HomeTodColor, b: HomeTodColor, weight: number): HomeTodColor {
   return [lerp(a[0], b[0], weight), lerp(a[1], b[1], weight), lerp(a[2], b[2], weight)]
+}
+
+function mixColor4(a: HomeTodColor4, b: HomeTodColor4, weight: number): HomeTodColor4 {
+  return [
+    lerp(a[0], b[0], weight),
+    lerp(a[1], b[1], weight),
+    lerp(a[2], b[2], weight),
+    lerp(a[3], b[3], weight),
+  ]
+}
+
+function mulColor(a: HomeTodColor, b: HomeTodColor): HomeTodColor {
+  return [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
 }
 
 export function sampleCurve(keys: readonly CurveKey[], time: number): number {
@@ -208,6 +234,7 @@ export function sampleHomeTod(minute: number): HomeTodSample {
     atmosphereSunDirectionWorld,
     sunColor,
     sunIntensity: lerp(current.sunIntensity, next.sunIntensity, weight),
+    sunIntensityMultiply: lerp(current.sunIntensityMultiply, next.sunIntensityMultiply, weight),
     sunTemperature,
     sunTransmittance,
     directSunColor,
@@ -221,8 +248,8 @@ export function sampleHomeTod(minute: number): HomeTodSample {
     groundColor: [0.5, 0.5, 0.5],
     waterReflectionTint: mixColor(current.waterReflectionTint, next.waterReflectionTint, weight),
     generalReflectionTint: mixColor(
-      current.generalReflectionTint ?? identity,
-      next.generalReflectionTint ?? identity,
+      mulColor(current.generalReflectionTint ?? identity, current.generalReflectionMobileMultiply),
+      mulColor(next.generalReflectionTint ?? identity, next.generalReflectionMobileMultiply),
       weight
     ),
     generalReflectionKnown:
@@ -236,6 +263,7 @@ export function sampleHomeTod(minute: number): HomeTodSample {
       next.hemisphereDiffuseTint,
       weight
     ),
+    lumenSkylightLeaking: lerp(current.lumenSkylightLeaking, next.lumenSkylightLeaking, weight),
     cloudShade: mixColor(current.cloudShade, next.cloudShade, weight),
     cloudLight: mixColor(current.cloudLight, next.cloudLight, weight),
     filmSlope: lerp(current.filmSlope, next.filmSlope, weight),
@@ -247,9 +275,21 @@ export function sampleHomeTod(minute: number): HomeTodSample {
     colorContrast: lerp(current.colorContrast, next.colorContrast, weight),
     colorSaturation: lerp(current.colorSaturation, next.colorSaturation, weight),
     colorGamma: mixColor(current.colorGamma, next.colorGamma, weight),
+    colorOffsetShadows: mixColor(current.colorOffsetShadows, next.colorOffsetShadows, weight),
+    colorSaturationMidtones: lerp(
+      current.colorSaturationMidtones,
+      next.colorSaturationMidtones,
+      weight
+    ),
     exposureBias: lerp(current.exposureBias, next.exposureBias, weight),
     exposureMin: lerp(current.exposureMin, next.exposureMin, weight),
     exposureMax: lerp(current.exposureMax, next.exposureMax, weight),
+    distanceMidColor: mixColor4(current.distanceMidColor, next.distanceMidColor, weight),
+    distanceMidOffset: lerp(current.distanceMidOffset, next.distanceMidOffset, weight),
+    distanceMidHardness: lerp(current.distanceMidHardness, next.distanceMidHardness, weight),
+    distanceFarColor: mixColor4(current.distanceFarColor, next.distanceFarColor, weight),
+    distanceFarOffset: lerp(current.distanceFarOffset, next.distanceFarOffset, weight),
+    distanceFarHardness: lerp(current.distanceFarHardness, next.distanceFarHardness, weight),
     atmosphere,
   }
 }
