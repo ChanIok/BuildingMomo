@@ -42,7 +42,24 @@ export function useExternalAi(options: {
   const supported = computed(
     () => desktop.isDesktop && desktop.status.aiProtocol === desktopAiProtocol
   )
-  const epoch = crypto.randomUUID()
+  let epoch: string
+  let awaitingHello = false
+  const canConfigure = computed(
+    () => supported.value && options.enabled.value && !configuring.value
+  )
+  function configure(value: boolean) {
+    if (!canConfigure.value) return
+    const nextPort = Number(port.value)
+    if (value && (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535)) {
+      nativeError.value = 'invalid_port'
+      return
+    }
+    settings.ai.externalEnabled = value
+    configuring.value = true
+    nativeError.value = ''
+    if (!value) void stop()
+    send({ type: 'mcpConfigure', enabled: value, port: nextPort })
+  }
   const requests = new Map<string, AbortController>()
   const executions = new Set<string>()
   let navigation = 0,
@@ -78,6 +95,11 @@ export function useExternalAi(options: {
       configuring.value = false
       nativeError.value = String(data.error ?? '')
       if (!enabled.value) void stop()
+      // 只在握手回执后恢复一次，启动失败时等待用户重试。
+      if (awaitingHello) {
+        awaitingHello = false
+        if (settings.ai.externalEnabled && !enabled.value && !nativeError.value) configure(true)
+      }
     } else if (data.type === 'mcpCancel') requests.get(data.requestId)?.abort()
     else if (
       data.type === 'mcpRequest' &&
@@ -101,9 +123,10 @@ export function useExternalAi(options: {
           { ...request, protocolVersion: request.protocolVersion || undefined },
           controller.signal
         )
-        if (!disposed) send({ type: 'mcpResponse', requestId: data.requestId, response })
+        if (!disposed && data.epoch === epoch)
+          send({ type: 'mcpResponse', requestId: data.requestId, response })
       } catch {
-        if (!disposed)
+        if (!disposed && data.epoch === epoch)
           send({
             type: 'mcpResponse',
             requestId: data.requestId,
@@ -134,7 +157,9 @@ export function useExternalAi(options: {
     [supported, () => options.enabled.value],
     () => {
       enabled.value = false
-      configuring.value = false
+      epoch = crypto.randomUUID()
+      awaitingHello = supported.value && options.enabled.value
+      configuring.value = awaitingHello
       void stop()
       if (supported.value) send({ type: 'mcpHello', allowed: options.enabled.value })
     },
@@ -174,6 +199,8 @@ export function useExternalAi(options: {
   return {
     supported,
     enabled,
+    requested: computed(() => settings.ai.externalEnabled),
+    canConfigure,
     configuring,
     running,
     port,
@@ -191,19 +218,7 @@ export function useExternalAi(options: {
         json: JSON.stringify({ mcpServers: { buildingmomo: { type: 'http', url } } }, null, 2),
       }
     }),
-    configure(value: boolean) {
-      if (!supported.value || !options.enabled.value) return
-      const nextPort = Number(port.value)
-      if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
-        nativeError.value = 'invalid_port'
-        return
-      }
-      port.value = nextPort
-      configuring.value = true
-      nativeError.value = ''
-      if (!value) void stop()
-      send({ type: 'mcpConfigure', enabled: value, port: port.value })
-    },
+    configure,
     stop,
     resetHistory() {
       navigation++

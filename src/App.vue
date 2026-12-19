@@ -42,11 +42,12 @@ const editorStore = useEditorStore()
 const gameDataStore = useGameDataStore()
 const settingsStore = useSettingsStore()
 const captureBridge = createAnalysisCaptureBridge()
+const externalAiReady = ref(false)
 provide(analysisCaptureBridgeKey, captureBridge)
 provide(
   externalAiKey,
   useExternalAi({
-    enabled: computed(() => settingsStore.canUseExperimentalFeatures),
+    enabled: computed(() => externalAiReady.value && settingsStore.canUseExperimentalFeatures),
     getCaptureProvider: () => captureBridge.provider.value,
   })
 )
@@ -200,9 +201,8 @@ onMounted(async () => {
   handleFullscreenChange()
   const startupSchemeCode = consumeStartupSchemeCode()
 
-  if (import.meta.env.VITE_ENABLE_SECURE_MODE === 'true') {
-    settingsStore.initializeAuth()
-  }
+  const auth =
+    import.meta.env.VITE_ENABLE_SECURE_MODE === 'true' ? settingsStore.initializeAuth() : undefined
 
   // 初始化游戏数据（异步加载）
   void gameDataStore.initialize()
@@ -225,6 +225,10 @@ onMounted(async () => {
   }
 
   await importStartupSchemeCode(startupSchemeCode)
+  // 外部工具须等启动鉴权和方案恢复完成，不阻塞首屏。
+  void auth?.then(() => {
+    externalAiReady.value = true
+  })
 
   if (shouldRestore) {
     isAppReady.value = true

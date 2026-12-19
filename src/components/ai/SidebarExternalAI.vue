@@ -270,11 +270,19 @@ function confirmAcknowledge() {
             <Settings2 class="mr-1.5 size-3.5" />
             {{ t('ai.external.openSettings') }}
           </Button>
-          <Button size="sm" class="text-xs" @click="service.configure(true)">
+          <Button
+            size="sm"
+            class="text-xs"
+            :disabled="!service.canConfigure.value"
+            @click="service.configure(true)"
+          >
             {{ t('ai.external.startService') }}
           </Button>
         </div>
 
+        <p v-if="service.nativeError.value" role="alert" class="text-xs text-destructive">
+          {{ t(`ai.external.errors.${service.nativeError.value}`) }}
+        </p>
         <div class="space-y-2 rounded-md bg-muted/30 p-3 pt-2.5">
           <p class="text-xs font-medium text-foreground/90">{{ t('ai.external.stepsTitle') }}</p>
           <ol class="list-decimal space-y-1.5 pl-4 text-xs leading-relaxed text-muted-foreground">

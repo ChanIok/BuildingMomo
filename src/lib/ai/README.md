@@ -24,7 +24,7 @@ Worker 不接收 API Key、Pinia Store 或渲染器对象，不降级到主线�
 - [externalWorkbench.ts](externalWorkbench.ts) 通过 `Conversation.external` 标识外部执行上下文，复用原 IndexedDB 和正式事务。内部聊天列表不显示这些上下文。工具调用不伪造助手消息，也不产生模型请求记录；只有用户核对不确定编辑时保留确认消息。
 - `execute_js({code,contextId?})` 首次省略编号时创建独立上下文；后续显式携带。默认方案在创建时固定，显式方案参数仍沿用现有宿主能力。未知、已删除或内置聊天的编号不回退到其他上下文。
 - [execution.ts](execution.ts) 共用变量、图片及执行结果的保存边界。[executionGate.ts](executionGate.ts) 让内置 runner 和外部调用共用一个执行槽，不同时借用渲染器或交错执行脚本；用户手动编辑不受锁定。
-- [useExternalAi.ts](../../composables/ai/useExternalAi.ts) 在应用级持有服务，关闭侧栏不终止任务。页面代际、鉴权、停止和取消通过 WebView2 专用消息与 C++ 两端联动；页面刷新或导航会停用原生服务，旧回执不进入新页面。
+- [useExternalAi.ts](../../composables/ai/useExternalAi.ts) 在应用级持有服务，关闭侧栏不终止任务。页面刷新或导航会停用原生服务，旧回执不进入新页面。开启偏好和端口保存在本机；启动鉴权、方案恢复和 WebView2 握手完成后按偏好启动，运行状态以原生回执为准。
 - [SidebarExternalAI.vue](../../components/ai/SidebarExternalAI.vue) 展示连接、上下文、脚本回执和图片，提供停止、删除及人工核对入口。客户端只需本地 MCP 地址，不使用连接令牌；端口保存在网站设置中。
 
 相关定向测试为 `tests/lib/ai/externalWorkbench.spec.ts`、`tests/lib/ai/mcp.spec.ts` 和 `tests/composables/ai/externalAi.spec.ts`。原生服务的监听、退出和真实客户端连接仍需用桌面产物验证。

@@ -67,8 +67,8 @@ async function copy(value: string, key: string) {
           </Label>
           <Switch
             id="dialog-external-ai-enabled"
-            :model-value="service.enabled.value"
-            :disabled="!service.supported.value || service.configuring.value"
+            :model-value="service.requested.value"
+            :disabled="!service.canConfigure.value"
             @update:model-value="service.configure"
           />
         </div>

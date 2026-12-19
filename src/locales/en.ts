@@ -17,7 +17,7 @@ export const enLocale = {
       step3: 'Ask your desktop AI to analyze schemes or execute edits',
       enable: 'Allow external AI connections',
       intro:
-        'Analyze and edit schemes from your desktop AI without a model API key. Enabling this grants access to the existing script tools.',
+        'Analyze and edit schemes from your desktop AI without a model API key. Once enabled, the server restarts automatically after a refresh or relaunch.',
       upgrade: 'Update BuildingMomo Desktop to use external AI connections.',
       starting: 'Updating connection…',
       waiting: 'Server enabled, waiting for calls',

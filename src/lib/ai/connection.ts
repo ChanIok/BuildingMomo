@@ -53,6 +53,7 @@ export interface AiSettings extends AiPreferences {
   apiKey: string
   modelSettings: Record<string, ModelSettings>
   externalPort: number
+  externalEnabled: boolean
   panelMode: 'builtin' | 'external'
 }
 export const DEFAULT_AI_PREFERENCES: AiPreferences = {
@@ -72,6 +73,7 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   imageBudgetMiB: DEFAULT_AI_PREFERENCES.imageBudgetMiB,
   modelSettings: {},
   externalPort: 50725,
+  externalEnabled: false,
   panelMode: 'builtin',
 }
 

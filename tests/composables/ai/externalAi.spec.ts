@@ -57,7 +57,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function setup(protocol = 1) {
+async function setup(protocol = 1, initiallyAllowed = true) {
   const sent: any[] = []
   const listeners = new Set<(event: MessageEvent) => void>()
   vi.stubGlobal('window', {
@@ -79,18 +79,19 @@ async function setup(protocol = 1) {
   editor.activeScheme!.items.value = [makeAppItem({ internalId: 'a' })]
   editor.activeScheme!.selectedItemIds.value = new Set(['a'])
   editor.triggerSceneUpdate()
-  const allowed = ref(true)
+  const allowed = ref(initiallyAllowed)
   const scope = effectScope()
   scopes.push(scope)
   const service = scope.run(() =>
     useExternalAi({ enabled: allowed, getCaptureProvider: () => null })
   )!
   await nextTick()
-  const epoch = sent.find((message) => message.type === 'mcpHello')?.epoch
   const emit = (data: Record<string, unknown>) =>
-    listeners.forEach((callback) =>
+    listeners.forEach((callback) => {
+      const epoch = sent.at(-1)?.epoch
       callback({ data: { epoch, protocol: 1, ...data } } as MessageEvent)
-    )
+    })
+  if (sent.length) emit({ type: 'mcpStatus', enabled: false })
   const call = async (requestId: string, code: string, contextId?: string) => {
     emit({
       type: 'mcpRequest',
@@ -146,6 +147,38 @@ it('handshakes without model configuration and configures a URL-only connection'
   })
   for (const config of Object.values(f.service.connectionConfigs.value))
     expect(config).not.toMatch(/Authorization|Bearer|headers/)
+})
+
+it('restores only after authorization and handshake, until explicitly switched off', async () => {
+  const first = await setup()
+  expect(first.sent).toHaveLength(1)
+  first.service.port.value = 52000
+  first.service.configure(true)
+  first.emit({ type: 'mcpStatus', enabled: true })
+  first.scope.stop()
+  await nextTick()
+
+  setActivePinia(createPinia())
+  const next = await setup(1, false)
+  expect(next.sent).toHaveLength(1)
+  next.allowed.value = true
+  expect(next.sent.at(-1)).toMatchObject({ type: 'mcpHello', allowed: true })
+  next.emit({ type: 'mcpStatus', enabled: false, epoch: next.sent[0].epoch })
+  expect(next.sent).toHaveLength(2)
+  next.emit({ type: 'mcpStatus', enabled: false })
+  expect(next.sent.at(-1)).toMatchObject({ type: 'mcpConfigure', enabled: true, port: 52000 })
+  next.emit({ type: 'mcpStatus', enabled: false, error: 'bind_failed' })
+  expect(next.sent).toHaveLength(3)
+  expect(next.service.enabled.value).toBe(false)
+  expect(next.service.requested.value).toBe(true)
+  next.service.configure(false)
+  next.scope.stop()
+  await nextTick()
+
+  setActivePinia(createPinia())
+  const last = await setup()
+  expect(last.sent).toHaveLength(1)
+  expect(last.service.requested.value).toBe(false)
 })
 
 it('ignores stale page messages and disables the service when authorization is lost', async () => {

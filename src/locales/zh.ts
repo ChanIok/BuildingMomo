@@ -16,7 +16,7 @@ export const zhLocale = {
       step2: '开启本地服务连接',
       step3: '在桌面 AI 中对话，即可直接查看分析与执行记录',
       enable: '允许外部 AI 连接',
-      intro: '在自己的桌面 AI 中分析和编辑方案，无需填写模型 Key。开启后允许调用现有脚本工具。',
+      intro: '用桌面 AI 分析和编辑方案，无需模型 Key。开启后，刷新或重启会自动恢复服务。',
       upgrade: '请更新 BuildingMomo 桌面版以使用外部 AI 连接。',
       starting: '正在更新连接…',
       waiting: '服务已开启，等待调用',
