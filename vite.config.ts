@@ -6,6 +6,7 @@ import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { templateCompilerOptions } from '@tresjs/core'
 import { VitePWA } from 'vite-plugin-pwa'
+import { incrementalPublicAssets } from './scripts/incrementalPublicAssets'
 import { pruneFurnitureCache } from './scripts/pruneFurnitureCache'
 
 // https://vite.dev/config/
@@ -33,6 +34,7 @@ export default defineConfig(({ mode }) => {
       __BUILD_INFO__: JSON.stringify(buildInfo),
     },
     plugins: [
+      incrementalPublicAssets(),
       vue({
         // TresJS 模板编译器配置，让 Vue 识别 Tres 组件
         ...templateCompilerOptions,
