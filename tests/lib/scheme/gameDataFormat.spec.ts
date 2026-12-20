@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import {
   parseGameDataContent,
   serializeBuildData,
@@ -122,5 +123,104 @@ describe('序列化往返', () => {
       custom: 'keep-me',
       nested: { a: 1 },
     })
+  })
+
+  it('飞花道导入与导出时自动取整 TempInfo.points，同时保留家具小数位置与其他 TempInfo 字段', () => {
+    const rawJson = JSON.stringify({
+      NeedRestore: true,
+      Snapshots: [
+        {
+          bIsAdd: false,
+          instanceID: 101,
+          furnitureInfo: {
+            group_id: 0,
+            trans: {
+              position: { x: 12.34, y: -56.78, z: 9.5 },
+              rotation: { x: 0, y: 45.25, z: 0 },
+              scale: { x: 1, y: 1, z: 1 },
+            },
+            colors: [0],
+            cfg_item_id: SLIDE_PATH_GAME_ID,
+            attach_id: 0,
+          },
+          extra: {
+            TempInfo: {
+              keepFlag: true,
+              points: [
+                [-0.2, 0.4, 0],
+                [100.6, -200.4, 35.5],
+              ],
+            },
+          },
+        },
+        {
+          bIsAdd: false,
+          instanceID: 102,
+          furnitureInfo: {
+            group_id: 0,
+            trans: {
+              position: { x: 1.5, y: 2.5, z: 3.5 },
+              rotation: { x: 0, y: 0, z: 0 },
+              scale: { x: 1, y: 1, z: 1 },
+            },
+            colors: [0],
+            cfg_item_id: 1170000010,
+            attach_id: 0,
+          },
+          extra: {
+            TempInfo: { points: [[1.25, 2.75, 3.5]] },
+          },
+        },
+      ],
+    })
+
+    const parsed = parseGameDataContent(rawJson)
+    const [slidePath, normalItem] = parsed.items
+
+    expect(slidePath!.Location).toEqual({ X: 12.34, Y: -56.78, Z: 9.5 })
+    expect(slidePath!.TempInfo).toEqual({
+      keepFlag: true,
+      points: [
+        [0, 0, 0],
+        [101, -200, 36],
+      ],
+    })
+    // 非飞花道家具的 TempInfo 原样保留
+    expect(normalItem!.TempInfo).toEqual({ points: [[1.25, 2.75, 3.5]] })
+
+    // 即使内存里的旧快照对象仍含小数节点，导出时也会兜底整数化且不原地修改入参
+    const dirtySlidePath = {
+      ...slidePath!,
+      TempInfo: {
+        keepFlag: true,
+        points: [
+          [0, 0, 0],
+          [12.6, -34.4, 56.5],
+        ],
+      },
+    }
+    const buildData = JSON.parse(serializeBuildData([dirtySlidePath]))
+    const buildRecord = JSON.parse(serializeBuildRecord([dirtySlidePath]))
+
+    expect(buildData.Snapshots[0].furnitureInfo.trans.position).toEqual({
+      x: 12.34,
+      y: -56.78,
+      z: 9.5,
+    })
+    expect(buildData.Snapshots[0].extra.TempInfo).toEqual({
+      keepFlag: true,
+      points: [
+        [0, 0, 0],
+        [13, -34, 57],
+      ],
+    })
+    expect(buildRecord[0].extra.TempInfo).toEqual({
+      keepFlag: true,
+      points: [
+        [0, 0, 0],
+        [13, -34, 57],
+      ],
+    })
+    expect(dirtySlidePath.TempInfo.points[1]).toEqual([12.6, -34.4, 56.5])
   })
 })

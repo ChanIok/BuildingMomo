@@ -1,4 +1,5 @@
 import type { GameColorMap, GameItem } from '@/types/editor'
+import { normalizeSlidePathTempInfo, SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 
 export interface ParsedGameData {
   items: GameItem[]
@@ -79,6 +80,21 @@ function serializeGameColors(value: GameColorMap | undefined): number[] {
   return colors.length > 0 ? colors : [0]
 }
 
+/** 飞花道存档节点坐标必须为整数，在导入/导出边界统一规范化 TempInfo.points。 */
+function normalizeItemExtra(itemId: number, extra: JsonObject): JsonObject {
+  if (itemId !== SLIDE_PATH_GAME_ID || !isJsonObject(extra.TempInfo)) {
+    return extra
+  }
+
+  const normalizedTempInfo = normalizeSlidePathTempInfo(extra.TempInfo)
+  if (normalizedTempInfo === extra.TempInfo) return extra
+
+  return {
+    ...extra,
+    TempInfo: normalizedTempInfo,
+  }
+}
+
 function createGameItem(fields: {
   itemId: unknown
   instanceId: unknown
@@ -97,7 +113,7 @@ function createGameItem(fields: {
   }
 
   const item: GameItemWithUnknownFields = {
-    ...fields.extras,
+    ...normalizeItemExtra(itemId, fields.extras),
     ItemID: itemId,
     InstanceID: instanceId,
     Location: {
@@ -288,7 +304,7 @@ function toBuildSnapshot(item: GameItem): BuildSnapshot {
       cfg_item_id: ItemID,
       attach_id: AttachID,
     },
-    extra,
+    extra: normalizeItemExtra(ItemID, extra),
   }
 }
 

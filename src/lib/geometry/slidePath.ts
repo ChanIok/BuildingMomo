@@ -28,6 +28,12 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
+// 游戏要求飞花道节点坐标为整数，统一四舍五入并消除 -0
+export function roundSlidePathCoordinate(value: number): number {
+  const rounded = Math.round(value)
+  return rounded === 0 ? 0 : rounded
+}
+
 function normalizePoint(raw: unknown): SlidePathPoint | null {
   if (!Array.isArray(raw) || raw.length < 3) return null
 
@@ -38,7 +44,35 @@ function normalizePoint(raw: unknown): SlidePathPoint | null {
     return null
   }
 
-  return [x, y, z]
+  return [roundSlidePathCoordinate(x), roundSlidePathCoordinate(y), roundSlidePathCoordinate(z)]
+}
+
+// 规范化飞花道 TempInfo.points 中的节点坐标为整数，保留其他字段且不原地修改入参
+export function normalizeSlidePathTempInfo<T extends Record<string, unknown>>(tempInfo: T): T {
+  const rawPoints = tempInfo.points
+  if (!Array.isArray(rawPoints)) return tempInfo
+
+  let changed = false
+  const normalizedPoints = rawPoints.map((rawPoint) => {
+    const normalized = normalizePoint(rawPoint)
+    if (!normalized) return rawPoint
+    if (
+      rawPoint.length !== 3 ||
+      !Object.is(rawPoint[0], normalized[0]) ||
+      !Object.is(rawPoint[1], normalized[1]) ||
+      !Object.is(rawPoint[2], normalized[2])
+    ) {
+      changed = true
+    }
+    return normalized
+  })
+
+  if (!changed) return tempInfo
+
+  return {
+    ...tempInfo,
+    points: normalizedPoints,
+  }
 }
 
 // 从游戏存档的 extra.TempInfo.points 读取原始点位数组，逐个校验后返回
@@ -57,12 +91,20 @@ export function getSlidePathPoints(item: AppItem): SlidePathPoint[] {
 
 // 游戏坐标系 → 飞花道局部坐标系：X↔Y 互换并取反 X，使局部坐标以道路延伸方向为 X 轴
 export function dataPointToSlideLocal(point: SlidePathPoint): SlidePathPoint {
-  return [point[1], -point[0], point[2]]
+  return [
+    roundSlidePathCoordinate(point[1]),
+    roundSlidePathCoordinate(-point[0]),
+    roundSlidePathCoordinate(point[2]),
+  ]
 }
 
 // dataPointToSlideLocal 的逆变换
 export function slideLocalPointToData(point: SlidePathPoint): SlidePathPoint {
-  return [-point[1], point[0], point[2]]
+  return [
+    roundSlidePathCoordinate(-point[1]),
+    roundSlidePathCoordinate(point[0]),
+    roundSlidePathCoordinate(point[2]),
+  ]
 }
 
 export function getSlidePathLocalPoints(item: AppItem): SlidePathPoint[] {
@@ -196,15 +238,45 @@ export function getSlidePathWorldBox(item: AppItem): Box3 | null {
   return box
 }
 
-// 不可变更新：将游戏数据坐标系的点位写入 item.extra.TempInfo.points，返回新 item 引用
+function areRawPointsEqual(rawPoints: unknown, nextPoints: SlidePathPoint[]): boolean {
+  if (!Array.isArray(rawPoints) || rawPoints.length !== nextPoints.length) return false
+
+  for (let i = 0; i < nextPoints.length; i++) {
+    const raw = rawPoints[i]
+    const next = nextPoints[i]!
+    if (
+      !Array.isArray(raw) ||
+      raw.length !== 3 ||
+      !Object.is(raw[0], next[0]) ||
+      !Object.is(raw[1], next[1]) ||
+      !Object.is(raw[2], next[2])
+    ) {
+      return false
+    }
+  }
+
+  return true
+}
+
+// 不可变更新：将游戏数据坐标系的点位整数化后写入 item.extra.TempInfo.points，无变化时返回原引用
 export function withSlidePathPoints(item: AppItem, points: SlidePathPoint[]): AppItem {
+  const normalizedPoints: SlidePathPoint[] = points.map(([x, y, z]) => [
+    roundSlidePathCoordinate(x),
+    roundSlidePathCoordinate(y),
+    roundSlidePathCoordinate(z),
+  ])
+
+  if (areRawPointsEqual(item.extra.TempInfo?.points, normalizedPoints)) {
+    return item
+  }
+
   return {
     ...item,
     extra: {
       ...item.extra,
       TempInfo: {
         ...(item.extra.TempInfo ?? {}),
-        points: points.map((point) => [...point]),
+        points: normalizedPoints,
       },
     },
   }

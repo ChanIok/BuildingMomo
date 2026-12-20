@@ -1316,7 +1316,7 @@ export const zhLocale = {
     scale: '缩放',
     slidePath: {
       title: '滑道节点',
-      localHint: '节点坐标为相对原点的局部坐标',
+      localHint: '节点坐标为相对原点的局部整数坐标',
       pointCount: '{n} 个节点',
       pointLabel: '节点 {n}',
       originPoint: '原点',

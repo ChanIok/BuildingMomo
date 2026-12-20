@@ -1373,7 +1373,7 @@ export const enLocale = {
     scale: 'Scale',
     slidePath: {
       title: 'Slide Path Nodes',
-      localHint: 'Node coordinates are local offsets from the origin',
+      localHint: 'Node coordinates are integer local offsets from the origin',
       pointCount: '{n} nodes',
       pointLabel: 'Node {n}',
       originPoint: 'Origin',

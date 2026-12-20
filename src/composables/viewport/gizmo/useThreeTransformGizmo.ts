@@ -835,27 +835,24 @@ export function useThreeTransformGizmo(
 
         const scheme = editorStore.activeScheme
         if (scheme && editorStore.isItemEditable(cachedSlidePathPoint.itemId)) {
-          // 将最终世界坐标写回游戏数据坐标，通过 transaction 支持 undo/redo
-          recordTransaction('slide_path.point.move', () => {
-            let changed = false
-            scheme.items.value = scheme.items.value.map((item) => {
-              if (item.internalId !== cachedSlidePathPoint!.itemId) return item
+          const targetIndex = scheme.items.value.findIndex(
+            (item) => item.internalId === cachedSlidePathPoint!.itemId
+          )
+          const currentItem = targetIndex === -1 ? null : scheme.items.value[targetIndex]!
+          const nextItem = currentItem
+            ? withSlidePathWorldPoint(currentItem, cachedSlidePathPoint.pointIndex, worldPoint)
+            : null
 
-              const nextItem = withSlidePathWorldPoint(
-                item,
-                cachedSlidePathPoint!.pointIndex,
-                worldPoint
-              )
-              if (!nextItem) return item
-
-              changed = true
-              return nextItem
-            })
-
-            if (changed) {
+          // 取整后节点坐标未变化时跳过提交，避免产生空撤销事务
+          if (nextItem && nextItem !== currentItem) {
+            // 将最终世界坐标写回游戏数据坐标，通过 transaction 支持 undo/redo
+            recordTransaction('slide_path.point.move', () => {
+              const items = [...scheme.items.value]
+              items[targetIndex] = nextItem
+              scheme.items.value = items
               editorStore.triggerSceneUpdate()
-            }
-          })
+            })
+          }
         }
       }
 

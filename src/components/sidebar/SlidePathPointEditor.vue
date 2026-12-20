@@ -8,6 +8,7 @@ import { useI18n } from '@/composables/app/useI18n'
 import {
   getSlidePathLocalPoints,
   isSlidePathItem,
+  roundSlidePathCoordinate,
   withSlidePathLocalPoints,
   withSlidePathLocalPointValue,
   type SlidePathAxis,
@@ -39,7 +40,7 @@ const points = computed(() =>
 )
 
 function formatValue(value: number) {
-  return String(Math.round(value * 1000) / 1000)
+  return String(roundSlidePathCoordinate(value))
 }
 
 // 替换飞花道节点：findIndex 定位 → 不可变更新 → transaction 包装 → 触发场景重建
@@ -157,14 +158,16 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
   if (!scheme || !targetItem) return
 
   const input = event.target as HTMLInputElement
-  const value = Number(input.value)
-  if (!Number.isFinite(value)) {
+  const rawValue = Number(input.value)
+  if (!Number.isFinite(rawValue)) {
     input.value = formatValue(points.value[pointIndex]?.[axis] ?? 0)
     return
   }
 
+  const value = roundSlidePathCoordinate(rawValue)
+  input.value = formatValue(value)
+
   if (points.value[pointIndex]?.[axis] === value) {
-    input.value = formatValue(value)
     return
   }
 
@@ -175,7 +178,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
 
   const target = scheme.items.value[targetIndex]!
   const nextItem = withSlidePathLocalPointValue(target, pointIndex, axis, value)
-  if (!nextItem) return
+  if (!nextItem || nextItem === target) return
 
   recordTransaction('slide_path.point.update', () => {
     const items = [...scheme.items.value]
@@ -278,7 +281,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
             <span class="mr-1 text-[10px] font-bold text-red-500 dark:text-red-500/90">X</span>
             <input
               type="number"
-              step="any"
+              step="1"
               :value="formatValue(point[0])"
               @change="(event) => updatePointValue(pointIndex, 0, event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
@@ -288,7 +291,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
             <span class="mr-1 text-[10px] font-bold text-green-500 dark:text-green-500/90">Y</span>
             <input
               type="number"
-              step="any"
+              step="1"
               :value="formatValue(point[1])"
               @change="(event) => updatePointValue(pointIndex, 1, event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
@@ -298,7 +301,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
             <span class="mr-1 text-[10px] font-bold text-blue-500 dark:text-blue-500/90">Z</span>
             <input
               type="number"
-              step="any"
+              step="1"
               :value="formatValue(point[2])"
               @change="(event) => updatePointValue(pointIndex, 2, event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
