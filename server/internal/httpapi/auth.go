@@ -102,13 +102,43 @@ func (c Config) admin(r *http.Request) bool {
 	}
 	return len(c.AdminToken) > 0 && len(token) == len(c.AdminToken) && subtle.ConstantTimeCompare([]byte(token), []byte(c.AdminToken)) == 1
 }
-func (c Config) passwordOK(password string) bool {
+func (c Config) matchPassword(password string) (index int, fingerprint string, ok bool) {
+	a := sha256.Sum256([]byte(password))
 	valid := 0
-	for _, p := range c.Passwords {
-		a, b := sha256.Sum256([]byte(password)), sha256.Sum256([]byte(p))
-		valid |= subtle.ConstantTimeCompare(a[:], b[:])
+	matched := -1
+	for i, p := range c.Passwords {
+		b := sha256.Sum256([]byte(p))
+		eq := subtle.ConstantTimeCompare(a[:], b[:])
+		first := eq & (1 - valid)
+		matched = subtle.ConstantTimeSelect(first, i, matched)
+		valid |= eq
 	}
-	return valid == 1
+	if valid != 1 {
+		return -1, "", false
+	}
+	return matched, hex.EncodeToString(a[:4]), true
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	// Only our loopback reverse proxy may supply the client address.
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+			host = strings.TrimSpace(strings.Split(forwarded, ",")[0])
+		}
+	}
+	return host
+}
+
+func userAgent(r *http.Request) string {
+	ua := r.UserAgent()
+	if len(ua) > 256 {
+		return ua[:256]
+	}
+	return ua
 }
 
 type attempt struct {
@@ -121,13 +151,7 @@ type limiter struct {
 }
 
 func (l *limiter) allow(r *http.Request) bool {
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	// Only our loopback reverse proxy may supply the client address.
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			host = strings.TrimSpace(strings.Split(forwarded, ",")[0])
-		}
-	}
+	host := clientIP(r)
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()

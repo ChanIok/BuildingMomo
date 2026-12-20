@@ -96,11 +96,14 @@ func (s *Server) Handler() http.Handler {
 		reply(w, 200, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
+		ip, ua := clientIP(r), userAgent(r)
 		if !s.Config.originOK(r) {
+			slog.Warn("login forbidden origin", "origin", r.Header.Get("Origin"), "ip", ip, "ua", ua)
 			reply(w, 403, map[string]bool{"success": false})
 			return
 		}
 		if !s.login.allow(r) {
+			slog.Warn("login rate limited", "ip", ip, "ua", ua)
 			w.Header().Set("Retry-After", "60")
 			reply(w, 429, map[string]any{"success": false, "error": "Too many login attempts"})
 			return
@@ -113,10 +116,13 @@ func (s *Server) Handler() http.Handler {
 			reply(w, 400, map[string]any{"success": false, "error": "Password required"})
 			return
 		}
-		if !s.Config.passwordOK(body.Password) {
+		idx, fp, ok := s.Config.matchPassword(body.Password)
+		if !ok {
+			slog.Warn("login failed", "ip", ip, "ua", ua)
 			reply(w, 401, map[string]any{"success": false, "error": "Invalid password"})
 			return
 		}
+		slog.Info("login ok", "pwd_idx", idx, "pwd_fp", fp, "ip", ip, "ua", ua)
 		http.SetCookie(w, s.Config.cookie(time.Now()))
 		reply(w, 200, map[string]bool{"success": true})
 	})

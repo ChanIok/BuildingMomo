@@ -6,11 +6,14 @@ import (
 	"buildingmomo/server/internal/storage"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -331,5 +334,74 @@ func TestStorageFailureRetiresRoomBeforeReconnecting(t *testing.T) {
 	record, err = f.store.Load(context.Background(), "room")
 	if err != nil || record.Document.Revision != 2 || record.Document.Scheme.Items[0].X != 7 {
 		t.Fatal("room could not recover", err)
+	}
+}
+
+func TestLoginLogsPasswordIdentifierWithoutLeakingSecret(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	path := filepath.Join(t.TempDir(), "test.sqlite")
+	store, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	secret := "player-two-secret"
+	config := Config{
+		Origin:     "http://momo.test",
+		SessionKey: bytes.Repeat([]byte("k"), 32),
+		Passwords:  []string{"player-one-secret", secret},
+		AdminToken: strings.Repeat("a", 24),
+	}
+	api := New(config, store, room.New(store, time.Millisecond))
+	handler := api.Handler()
+
+	// Valid login using second password behind loopback proxy
+	req := httptest.NewRequest("POST", "/api/login", bytes.NewReader([]byte(`{"password":"`+secret+`"}`)))
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("Origin", config.Origin)
+	req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+	req.Header.Set("User-Agent", "MomoTest/1.0")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	// Failed login
+	badSecret := "wrong-secret-value"
+	req = httptest.NewRequest("POST", "/api/login", bytes.NewReader([]byte(`{"password":"`+badSecret+`"}`)))
+	req.RemoteAddr = "127.0.0.1:54322"
+	req.Header.Set("Origin", config.Origin)
+	req.Header.Set("X-Forwarded-For", "203.0.113.10")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+
+	sum := sha256.Sum256([]byte(secret))
+	wantFP := hex.EncodeToString(sum[:4])
+	logs := buf.String()
+	for _, want := range []string{
+		`msg="login ok"`,
+		`pwd_idx=1`,
+		`pwd_fp=` + wantFP,
+		`ip=203.0.113.9`,
+		`ua=MomoTest/1.0`,
+		`msg="login failed"`,
+		`ip=203.0.113.10`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("expected log to contain %q, got:\n%s", want, logs)
+		}
+	}
+	for _, forbidden := range []string{secret, "player-one-secret", badSecret} {
+		if strings.Contains(logs, forbidden) {
+			t.Errorf("log leaked password %q:\n%s", forbidden, logs)
+		}
 	}
 }
