@@ -9,7 +9,10 @@ import {
 } from 'three'
 import {
   HOME_LIGHT_UNIT_SCALE,
+  HOME_PAPER_CHAR_INDIRECT_SCALE,
   computeHomeMeteringAvgLum,
+  computeHomePaperCharFillScale,
+  computeHomePaperCharSunScale,
 } from '@/lib/environment/homeEnvironmentData'
 import { homeExposureBiasCurve, type HomeTodColor } from '@/lib/environment/homeTodData'
 import { sampleCurve, type HomeTodSample } from '@/lib/environment/homeTod'
@@ -155,6 +158,10 @@ export function computeHomeExposure(sample: HomeTodSample): number {
 
 function createUniforms() {
   return {
+    editorEmissiveScale: { value: 1 },
+    editorPaperCharSunScale: { value: 1 },
+    editorPaperCharIndirectScale: { value: 1 },
+    editorPaperCharFillScale: { value: 0 },
     editorHomeFilm: { value: new Vector4(0.82, 0.5, 0.58, 0.005) },
     editorHomeGamma: { value: new Vector3(1, 0.9925, 0.985) },
     editorHomeGrading: { value: new Vector2(1, 1) },
@@ -206,6 +213,17 @@ vec3 CustomToneMapping( vec3 color ) {
     -.3292921, 1.0970926, -.0986258,
     -.0636831, -.0108614, 1.2036949
   );
+  // UE5 PostProcessCombineLUTs.usf BlueCorrection = 0.6 in AP1 (lerp(I, AP0_2_AP1 * BlueCorrect * AP1_2_AP0, 0.6)).
+  const mat3 blueCorrectAP1 = mat3(
+    .9631836, 0., 0.,
+    0., .8984765, 0.,
+    .0368164, .1015235, 1.
+  );
+  const mat3 blueCorrectInvAP1 = mat3(
+    1.0392249, -.0000002, 0.,
+    .0000009, 1.1221981, 0.,
+    -.0392226, -.1222006, .9999998
+  );
   const mat3 toSRGB = mat3(
     1.705051, -.1302564, -.0240034,
     -.621792, 1.1408046, -.1289690,
@@ -234,6 +252,7 @@ vec3 CustomToneMapping( vec3 color ) {
   midCC = pow(max(midCC, vec3(1e-7)) * (1. / .18), vec3(grading.y)) * .18;
   midCC = pow(max(midCC, vec3(1e-7)), 1. / gamma);
   color = max((baseCC + shadowOffset) * wShadow + midCC * wMidtone + baseCC * wHighlight, vec3(0.));
+  color = max(blueCorrectAP1 * color, vec3(0.));
 
   color = mix(vec3(dot(color, luma)), color, .96);
   float slope = film.x, toe = film.y, shoulder = film.z, black = film.w;
@@ -254,6 +273,7 @@ vec3 CustomToneMapping( vec3 color ) {
   if (shoulderMatch < toeMatch) blend = 1. - blend;
   color = mix(low, high, blend * blend * (3. - 2. * blend));
   color = mix(vec3(dot(color, luma)), color, .93);
+  color = blueCorrectInvAP1 * color;
   return clamp(toSRGB * color, 0., 1.);
 }
 `
@@ -266,6 +286,11 @@ export function updateHomeOutput(renderer: WebGLRenderer, sample: HomeTodSample)
     )
   }
   const uniforms = homeOutputUniforms(renderer)
+  const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
+  uniforms.editorEmissiveScale.value = 1 / HOME_LIGHT_UNIT_SCALE
+  uniforms.editorPaperCharSunScale.value = computeHomePaperCharSunScale(sample.sunIntensityMultiply)
+  uniforms.editorPaperCharIndirectScale.value = HOME_PAPER_CHAR_INDIRECT_SCALE
+  uniforms.editorPaperCharFillScale.value = computeHomePaperCharFillScale(dayWeight)
   uniforms.editorHomeFilm.value.set(
     sample.filmSlope,
     sample.filmToe,
@@ -291,6 +316,10 @@ export function updateHomeOutput(renderer: WebGLRenderer, sample: HomeTodSample)
 
 export function resetHomeDistanceTint(renderer: WebGLRenderer) {
   const uniforms = homeOutputUniforms(renderer)
+  uniforms.editorEmissiveScale.value = 1
+  uniforms.editorPaperCharSunScale.value = 1
+  uniforms.editorPaperCharIndirectScale.value = 1
+  uniforms.editorPaperCharFillScale.value = 0
   uniforms.editorDistanceMidColor.value.set(1, 1, 1, 1)
   uniforms.editorDistanceMidParams.value.set(0, 8000)
   uniforms.editorDistanceFarColor.value.set(1, 1, 1, 1)

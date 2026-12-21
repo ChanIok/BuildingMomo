@@ -794,3 +794,160 @@ it('uses logical viewport dimensions on HiDPI displays and preserves shadowUpdat
   expect(captured.height).toBe(768)
   provider.dispose()
 })
+
+it('composites WebGPU canvas beneath the transparent WebGL overlay during captureViewport and falls back cleanly', async () => {
+  const { renderer, state } = rendererMock()
+  const scene = new Scene()
+  const worldRoot = new Group()
+  scene.add(worldRoot)
+  const camera = frameAnalysisCamera(
+    boxCorners(new Box3(new Vector3(-1, -1, -1), new Vector3(1, 1, 1))),
+    {}
+  )
+
+  const drawnSources: unknown[] = []
+  const context = {
+    drawImage: vi.fn((source: unknown) => drawnSources.push(source)),
+  }
+  vi.stubGlobal('document', {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => context,
+      toBlob(callback: (blob: Blob) => void) {
+        callback(new Blob(['webp'], { type: 'image/webp' }))
+      },
+    }),
+  })
+
+  const webglCanvas = { width: 1600, height: 1200, tag: 'webgl' }
+  const webgpuCanvas = { width: 1600, height: 1200, tag: 'webgpu' } as unknown as HTMLCanvasElement
+  const glRenderer = {
+    ...renderer,
+    clear: vi.fn(),
+    domElement: webglCanvas,
+    getPixelRatio: () => 2,
+    getContext: () => ({ isContextLost: () => false }),
+  }
+
+  let worldVisibleDuringOverlay: boolean | undefined
+  let shadowsEnabledDuringOverlay: boolean | undefined
+  let clearAlphaDuringOverlay: number | undefined
+  glRenderer.render.mockImplementation(() => {
+    worldVisibleDuringOverlay = worldRoot.visible
+    shadowsEnabledDuringOverlay = glRenderer.shadowMap.enabled
+    clearAlphaDuringOverlay = state.alpha
+  })
+
+  let webgpuActive = true
+  let hasOverlay = true
+  let captureResult: HTMLCanvasElement | null = webgpuCanvas
+  const renderFrame = vi.fn()
+  const captureCanvas = vi.fn(async () => captureResult)
+  const markOverlayDirty = vi.fn()
+  const invalidate = vi.fn()
+
+  const provider = createSceneCapture({
+    renderer: glRenderer as never,
+    scene,
+    getLayer: () => null,
+    isReady: () => true,
+    isViewportReady: () => true,
+    getViewportCamera: () => camera,
+    beforeRender() {},
+    invalidate,
+    getRevision: () => 0,
+    webgpu: {
+      isActive: () => webgpuActive,
+      renderFrame,
+      captureCanvas,
+      hasOverlay: () => hasOverlay,
+      markOverlayDirty,
+      withOverlayPass(draw) {
+        worldRoot.visible = false
+        try {
+          return draw()
+        } finally {
+          worldRoot.visible = true
+        }
+      },
+    },
+    withCamera(_cam, draw) {
+      return draw()
+    },
+  })
+
+  // 1. WebGPU active + overlay enabled: WebGPU canvas drawn underneath transparent WebGL overlay,
+  // and camera pose stays frozen across async captureCanvas() even if the live camera moves.
+  const initialCameraPos = camera.position.clone()
+  captureCanvas.mockImplementationOnce(async () => {
+    camera.position.set(999, 888, 777)
+    camera.updateMatrixWorld(true)
+    return webgpuCanvas
+  })
+  const composited = await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(renderFrame).toHaveBeenCalledTimes(1)
+  const capturedCam = renderFrame.mock.calls[0]![0]
+  expect(capturedCam).not.toBe(camera)
+  expect(capturedCam.position.x).toBeCloseTo(initialCameraPos.x, 6)
+  expect(glRenderer.render).toHaveBeenCalledWith(scene, capturedCam)
+  expect(composited.details.camera.position.x).toBeCloseTo(initialCameraPos.x, 6)
+  expect(captureCanvas).toHaveBeenCalledTimes(1)
+  expect(drawnSources).toEqual([webgpuCanvas, webglCanvas])
+  expect(worldVisibleDuringOverlay).toBe(false)
+  expect(shadowsEnabledDuringOverlay).toBe(false)
+  expect(clearAlphaDuringOverlay).toBe(0)
+  // Renderer state and world visibility are restored after capture.
+  expect(worldRoot.visible).toBe(true)
+  expect(glRenderer.shadowMap.enabled).toBe(true)
+  expect(state.alpha).toBe(0.4)
+  expect(composited.width).toBe(1024)
+  expect(composited.height).toBe(768)
+
+  // 2. WebGPU active + overlay hidden: skips WebGL overlay draw completely.
+  drawnSources.length = 0
+  glRenderer.render.mockClear()
+  hasOverlay = false
+  await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(drawnSources).toEqual([webgpuCanvas])
+  expect(glRenderer.render).not.toHaveBeenCalled()
+
+  // 3. WebGPU captureCanvas returns null: falls back to full WebGL draw, then clears overlay and marks dirty.
+  drawnSources.length = 0
+  glRenderer.clear.mockClear()
+  markOverlayDirty.mockClear()
+  hasOverlay = true
+  captureResult = null
+  await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(drawnSources).toEqual([webglCanvas])
+  expect(glRenderer.render).toHaveBeenCalledTimes(1)
+  expect(worldVisibleDuringOverlay).toBe(true)
+  expect(glRenderer.clear).toHaveBeenCalledTimes(1)
+  expect(markOverlayDirty).toHaveBeenCalledTimes(1)
+
+  // 4. WebGPU inactive: bypasses WebGPU hooks and uses WebGL2 path.
+  drawnSources.length = 0
+  renderFrame.mockClear()
+  captureCanvas.mockClear()
+  glRenderer.render.mockClear()
+  webgpuActive = false
+  await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(renderFrame).not.toHaveBeenCalled()
+  expect(captureCanvas).not.toHaveBeenCalled()
+  expect(drawnSources).toEqual([webglCanvas])
+  expect(glRenderer.render).toHaveBeenCalledTimes(1)
+
+  provider.dispose()
+})

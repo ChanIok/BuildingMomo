@@ -17,11 +17,12 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js'
 import {
   HOME_LIGHT_UNIT_SCALE,
+  HOME_PAPER_CHAR_INDIRECT_SCALE,
+  buildAlignedHomeSkySH,
+  computeHomePaperCharFillScale,
+  computeHomePaperCharSunScale,
   homeEnvironmentAsset,
-  homeEnvironmentSH,
-  homeEnvironmentSHSigns,
   homeLumenSkyBoost,
-  homeNightLightLift,
   homeSkyVisibility,
   homeTerrainReflectionAlbedo,
 } from '@/lib/environment/homeEnvironmentData'
@@ -32,7 +33,7 @@ import {
   type ShadingQuality,
 } from '@nuan5-pro/render'
 import { createHomeSky } from './homeSky'
-import { resetHomeDistanceTint, updateHomeOutput } from './homeOutput'
+import { homeOutputUniforms, resetHomeDistanceTint, updateHomeOutput } from './homeOutput'
 import { preparePmrem } from './preparePmrem'
 
 interface EnvironmentEntry {
@@ -51,10 +52,20 @@ const LUMEN_TERRAIN_BOUNCE_ALBEDO = homeTerrainReflectionAlbedo.map(
 const LUMEN_SURROUND_ALBEDO = LUMEN_TERRAIN_BOUNCE_ALBEDO.map(
   (channel) => 0.5 * channel + 0.5 * 0.18
 ) as [number, number, number]
+// Exact Three.js SH9 irradiance-projection constants (see SphericalHarmonics3.getIrradianceAt):
+// blending lower-hemisphere (1 - z)/2 with cosine-squared ground lobe (1 - z)^2/4 keeps +Z
+// strictly invariant (0) and -Z exact (1) while matching UE5 Lumen's horizontal-to-downward profile.
+const SH0_HEMI = Math.PI / (2 * 0.886227)
+const SH2_HEMI = Math.PI / (2 * 1.023328)
+const SH0_COS2 = Math.PI / (3 * 0.886227)
+const SH6_COS2 = Math.PI / (6 * 0.495417)
+const GROUND_LOBE_COS2_WEIGHT = 0.4
 
 export interface SceneEnvironmentOptions {
   onEnvironmentReady?: () => void
   prepareObject?: (root: Object3D, stale: () => boolean) => Promise<boolean>
+  /** When true, WebGPU owns shadow frustum fitting so Three's WebGL2 shadow-bounds traversal is skipped. */
+  isWebGpuActive?: () => boolean
 }
 
 /** One canvas owns its lights and two static PMREM targets. Source HDRI is
@@ -138,8 +149,13 @@ export function createSceneEnvironment(
               () => disposed || version !== generation
             )
             if (target) {
-              if (disposed || version !== generation) target.dispose()
-              else cache.set('home', { target })
+              if (disposed || version !== generation) {
+                target.dispose()
+              } else {
+                texture.generateMipmaps = true
+                target.texture.userData.equirectSource = texture
+                cache.set('home', { target })
+              }
             }
           } finally {
             texture.dispose()
@@ -293,78 +309,85 @@ export function createSceneEnvironment(
       const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
       const skyVisibility = homeSkyVisibility(dayWeight)
       const lumenSkyBoost = homeLumenSkyBoost(dayWeight)
-      const nightLightLift = homeNightLightLift(sample)
+      const paperCharSunScale = computeHomePaperCharSunScale(sample.sunIntensityMultiply)
+      const outputUniforms = homeOutputUniforms(renderer)
+      outputUniforms.editorPaperCharSunScale.value = paperCharSunScale
+      outputUniforms.editorPaperCharIndirectScale.value = HOME_PAPER_CHAR_INDIRECT_SCALE
+      outputUniforms.editorPaperCharFillScale.value = computeHomePaperCharFillScale(dayWeight)
       scene.environmentRotation.set(Math.PI / 2, 0, Math.PI / 2, 'XYZ')
-      // Keep scene.environmentIntensity un-divided so PBR metallic IBL and glass sampleEnvironmentTint stay at 1.0x.
       scene.environmentIntensity =
-        sample.skyIntensity * (0.9 + 0.08 * (1 - dayWeight)) * nightLightLift
+        (sample.skyIntensity * (0.9 + 0.08 * (1 - dayWeight))) / HOME_LIGHT_UNIT_SCALE
       scene.userData.homeDayWeight = dayWeight
       sun.color.setRGB(...sample.directSunColor)
+      // Environment pixels (GBufferB.a bit7 == 0) receive unclamped CLFS_BaseLightMuti inline;
+      // PaperCharacter pixels (bit7 == 1) scale down via editorPaperCharSunScale.
       sun.intensity =
-        ((sample.sunIntensity * sample.sunIntensityMultiply) / HOME_LIGHT_UNIT_SCALE) *
-        nightLightLift
+        (sample.sunIntensity * Math.max(sample.sunIntensityMultiply, 0)) / HOME_LIGHT_UNIT_SCALE
 
       // PC SM5 TOD_SkyLight is never tinted by HemisphereSkyLightDiffuseTint;
-      // keep upper-hemisphere SH pure skyColor boosted by Lumen SkyAtmosphere diffuse GI.
+      // align horizontal sky SH azimuth to sunDirectionWorld.xy while keeping +Z invariant.
       hemisphere.intensity = 0
       probe.intensity =
-        ((sample.skyIntensity * lumenSkyBoost * skyVisibility) / HOME_LIGHT_UNIT_SCALE) *
-        nightLightLift
-      const skyColor = sample.skyColor
-      homeEnvironmentSH.forEach((coefficient, index) => {
-        const sign = homeEnvironmentSHSigns[index]!
-        probe.sh.coefficients[index]!.set(
-          coefficient[0] * sign * skyColor[0],
-          coefficient[1] * sign * skyColor[1],
-          coefficient[2] * sign * skyColor[2]
-        )
+        (sample.skyIntensity * lumenSkyBoost * skyVisibility) / HOME_LIGHT_UNIT_SCALE
+      const alignedSkySH = buildAlignedHomeSkySH(sample.skyColor, sample.sunDirectionWorld)
+      alignedSkySH.forEach((coefficient, index) => {
+        probe.sh.coefficients[index]!.set(coefficient[0], coefficient[1], coefficient[2])
       })
 
-      // The source cube has no lower-hemisphere radiance. Reconstruct Lumen
-      // sunlit multi-bounce (LumenDiffuseColorBoost=1.5, IndirectLightingIntensity=1.5)
-      // plus LumenSkylightLeaking analytically across -Z (groundReflection) and
-      // +Z (surroundBounce) without double-counting either hemisphere.
+      // Reconstruct lower-hemisphere Lumen bounce from sunlit environment terrain (bit7 == 0
+      // unclamped sun) plus UE5 LumenSkylightLeaking proportional to upper sky irradiance,
+      // while keeping +Z surroundBounce locked to pre-CLFS sun so upward sky/lawn irradiance holds.
       probe.sh.getIrradianceAt(upward, fillIrradiance).multiplyScalar(probe.intensity)
       const skyUpR = Math.max(0, fillIrradiance.x)
       const skyUpG = Math.max(0, fillIrradiance.y)
       const skyUpB = Math.max(0, fillIrradiance.z)
       const sunCos = Math.max(0, sample.sunDirectionWorld[2])
-      const directR = sun.color.r * sun.intensity * sunCos
-      const directG = sun.color.g * sun.intensity * sunCos
-      const directB = sun.color.b * sun.intensity * sunCos
-      const groundScale = 0.55 / Math.PI
-      const groundLeak = (0.08 * sample.lumenSkylightLeaking) / Math.PI
+      const directEnvR = sun.color.r * sun.intensity * sunCos
+      const directEnvG = sun.color.g * sun.intensity * sunCos
+      const directEnvB = sun.color.b * sun.intensity * sunCos
+      const surfaceCacheSunIntensity = sun.intensity * paperCharSunScale
+      const directSurroundR = sun.color.r * surfaceCacheSunIntensity * sunCos
+      const directSurroundG = sun.color.g * surfaceCacheSunIntensity * sunCos
+      const directSurroundB = sun.color.b * surfaceCacheSunIntensity * sunCos
+      const groundBounceScale = 0.28 / Math.PI
+      const groundLeakScale = (1.54 * sample.lumenSkylightLeaking) / Math.PI
       groundReflection.set(
-        (skyUpR + directR * LUMEN_SUN_INDIRECT_INTENSITY) *
+        (skyUpR + directEnvR * LUMEN_SUN_INDIRECT_INTENSITY) *
           LUMEN_TERRAIN_BOUNCE_ALBEDO[0] *
-          groundScale +
-          skyUpR * groundLeak,
-        (skyUpG + directG * LUMEN_SUN_INDIRECT_INTENSITY) *
+          groundBounceScale +
+          skyUpR * groundLeakScale,
+        (skyUpG + directEnvG * LUMEN_SUN_INDIRECT_INTENSITY) *
           LUMEN_TERRAIN_BOUNCE_ALBEDO[1] *
-          groundScale +
-          skyUpG * groundLeak,
-        (skyUpB + directB * LUMEN_SUN_INDIRECT_INTENSITY) *
+          groundBounceScale +
+          skyUpG * groundLeakScale,
+        (skyUpB + directEnvB * LUMEN_SUN_INDIRECT_INTENSITY) *
           LUMEN_TERRAIN_BOUNCE_ALBEDO[2] *
-          groundScale +
-          skyUpB * groundLeak
+          groundBounceScale +
+          skyUpB * groundLeakScale
       )
-      // Trim daytime +Z surroundBounce by 0.45 so warm meadow bounce does not warm cool sky-blue cast shadows.
+      // Trim daytime +Z surroundBounce by 0.45 so warm meadow bounce preserves cool sky-blue cast shadows.
       const surroundScale = (0.42 * (0.45 * dayWeight + (1 - dayWeight))) / Math.PI
       surroundBounce.set(
-        directR * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[0] * surroundScale,
-        directG * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[1] * surroundScale,
-        directB * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[2] * surroundScale
+        directSurroundR * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[0] * surroundScale,
+        directSurroundG * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[1] * surroundScale,
+        directSurroundB * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[2] * surroundScale
       )
       if (probe.intensity > 0) {
         const invSky = 1 / probe.intensity
-        const sh0 = 1.7724538509055159 * invSky
-        const sh2 = 1.5349900619195826 * invSky
-        probe.sh.coefficients[0]!.x += (groundReflection.x + surroundBounce.x) * sh0
-        probe.sh.coefficients[0]!.y += (groundReflection.y + surroundBounce.y) * sh0
-        probe.sh.coefficients[0]!.z += (groundReflection.z + surroundBounce.z) * sh0
-        probe.sh.coefficients[2]!.x += (surroundBounce.x - groundReflection.x) * sh2
-        probe.sh.coefficients[2]!.y += (surroundBounce.y - groundReflection.y) * sh2
-        probe.sh.coefficients[2]!.z += (surroundBounce.z - groundReflection.z) * sh2
+        const sh0Hemi = SH0_HEMI * invSky
+        const sh2Hemi = SH2_HEMI * invSky
+        const sh0Ground =
+          ((1 - GROUND_LOBE_COS2_WEIGHT) * SH0_HEMI + GROUND_LOBE_COS2_WEIGHT * SH0_COS2) * invSky
+        const sh6Ground = GROUND_LOBE_COS2_WEIGHT * SH6_COS2 * invSky
+        probe.sh.coefficients[0]!.x += groundReflection.x * sh0Ground + surroundBounce.x * sh0Hemi
+        probe.sh.coefficients[0]!.y += groundReflection.y * sh0Ground + surroundBounce.y * sh0Hemi
+        probe.sh.coefficients[0]!.z += groundReflection.z * sh0Ground + surroundBounce.z * sh0Hemi
+        probe.sh.coefficients[2]!.x += (surroundBounce.x - groundReflection.x) * sh2Hemi
+        probe.sh.coefficients[2]!.y += (surroundBounce.y - groundReflection.y) * sh2Hemi
+        probe.sh.coefficients[2]!.z += (surroundBounce.z - groundReflection.z) * sh2Hemi
+        probe.sh.coefficients[6]!.x += groundReflection.x * sh6Ground
+        probe.sh.coefficients[6]!.y += groundReflection.y * sh6Ground
+        probe.sh.coefficients[6]!.z += groundReflection.z * sh6Ground
       }
       setEnvironmentDiffuseWeight(renderer, 0)
       setEnvironmentReflection(
@@ -376,6 +399,10 @@ export function createSceneEnvironment(
       )
     } else {
       // Align Y-up RoomEnvironment to the Z-up editor world and let HemisphereLight supply diffuse fill.
+      const outputUniforms = homeOutputUniforms(renderer)
+      outputUniforms.editorPaperCharSunScale.value = 1
+      outputUniforms.editorPaperCharIndirectScale.value = 1
+      outputUniforms.editorPaperCharFillScale.value = 0
       scene.environmentRotation.set(Math.PI / 2, 0, 0, 'XYZ')
       scene.backgroundRotation.copy(previous.backgroundRotation)
       scene.environmentIntensity = 0.3
@@ -443,6 +470,7 @@ export function createSceneEnvironment(
       }
     },
     beforeRender() {
+      if (options?.isWebGpuActive?.()) return
       if (!renderer.shadowMap.enabled || !renderer.shadowMap.needsUpdate) return
       scene.updateMatrixWorld()
       sceneBounds.makeEmpty()
@@ -483,6 +511,10 @@ export function createSceneEnvironment(
       scene.userData.homeDayWeight = 1
       renderer.toneMapping = previous.toneMapping
       renderer.toneMappingExposure = previous.exposure
+      const outputUniforms = homeOutputUniforms(renderer)
+      outputUniforms.editorPaperCharSunScale.value = 1
+      outputUniforms.editorPaperCharIndirectScale.value = 1
+      outputUniforms.editorPaperCharFillScale.value = 0
       resetHomeDistanceTint(renderer)
       setEnvironmentReflection(renderer, WHITE, WHITE)
       setEnvironmentDiffuseWeight(renderer, 1)

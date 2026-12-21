@@ -1,8 +1,11 @@
+import { deflateRawSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
 import {
   BufferAttribute,
   BufferGeometry,
+  ClampToEdgeWrapping,
+  DataArrayTexture,
   Euler,
   Group,
   InstancedMesh,
@@ -10,9 +13,13 @@ import {
   Mesh,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
+  NearestFilter,
+  NoColorSpace,
   PerspectiveCamera,
   Quaternion,
+  RepeatWrapping,
   Scene,
+  SRGBColorSpace,
   Texture,
   Vector2,
   Vector3,
@@ -20,16 +27,30 @@ import {
   type WebGLRenderer,
 } from 'three'
 import {
+  HOME_GRASS_DISTANCE_CONFIGS,
   HOME_GRASS_URL,
+  buildDataArrayTextureFromSlices,
+  buildGrassItemWorldMatrix,
   buildMoundInstanceMatrix,
+  buildMoundInstanceMatrix3x4,
+  createGrassItemInfoCache,
   decodeMoundPatchBuffer,
   generateCoveragePreservingMipChain,
+  inflateDeflateRaw,
+  rasterizeTerrainFlattenMask,
   useHomeGrass,
+  type GrassFlattenItemInfo,
   type HomeGrassExtras,
 } from '@/composables/environment/useHomeGrass'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
+import {
+  SCALE_RENDER_COMPENSATION_X_GAME_IDS,
+  applyScaleRenderCompensationToPositionInPlace,
+} from '@/lib/transform/scaleRenderCompensation'
+import type { HomeGrassDistancePreference } from '@/stores/settingsStore'
 import type { AppItem } from '@/types/editor'
 import type { ShadingQuality } from '@nuan5-pro/render'
+import { makeAppItem } from '../../fixtures/item'
 
 const mocks = vi.hoisted(() => ({
   parseAsync: vi.fn(),
@@ -229,8 +250,8 @@ afterEach(() => {
 })
 
 describe('home grass flower-mound pure helpers (v2)', () => {
-  it('uses the v6 cache-busted flower-only asset URL', () => {
-    expect(HOME_GRASS_URL).toContain('home-grass.glb?v=6')
+  it('uses the v9 cache-busted native grass asset URL', () => {
+    expect(HOME_GRASS_URL).toContain('home-grass.glb?v=9')
   })
 
   it('builds alpha-weighted linear RGB + coverage-preserving mipmaps without background bleed', () => {
@@ -508,6 +529,184 @@ describe('home grass flower-mound pure helpers (v2)', () => {
     for (let i = 0; i < 16; i++) {
       expect(M_inst.elements[i]).toBeCloseTo(Math.fround(reference.elements[i]!), 4)
     }
+
+    // Row-major 3x4 packer matches exact transpose of top 3 rows of buildMoundInstanceMatrix.
+    const out3x4 = new Float32Array(12)
+    buildMoundInstanceMatrix3x4(
+      W,
+      decoded.positions[0]!,
+      decoded.positions[1]!,
+      decoded.positions[2]!,
+      decoded.quaternions[0]!,
+      decoded.quaternions[1]!,
+      decoded.quaternions[2]!,
+      decoded.quaternions[3]!,
+      decoded.scaleXY[0]!,
+      decoded.scaleZ[0]!,
+      out3x4,
+      0
+    )
+    const expected3x4 = [
+      out[0],
+      out[4],
+      out[8],
+      out[12],
+      out[1],
+      out[5],
+      out[9],
+      out[13],
+      out[2],
+      out[6],
+      out[10],
+      out[14],
+    ]
+    for (let i = 0; i < 12; i++) {
+      expect(out3x4[i]).toBeCloseTo(expected3x4[i]!, 5)
+    }
+  })
+
+  it('inflates raw deflate-raw-json streams and packs RGBA8 slices into a DataArrayTexture', async () => {
+    const payload = { grass_lod0: { wgsl: 'fn _k() {}' }, flowerBlue: { wgsl: 'fn _k() {}' } }
+    const compressed = new Uint8Array(deflateRawSync(Buffer.from(JSON.stringify(payload), 'utf8')))
+    const inflated = await inflateDeflateRaw(compressed)
+    expect(JSON.parse(new TextDecoder().decode(inflated))).toEqual(payload)
+
+    const slice0 = { width: 2, height: 2, data: new Uint8Array(16).fill(100) }
+    const slice1 = { width: 2, height: 2, data: new Uint8Array(16).fill(200) }
+    const arrTex = buildDataArrayTextureFromSlices([slice0, slice1], {
+      name: 'flowerBlue-slot2-array',
+      srgb: true,
+      wrapU: true,
+      wrapV: false,
+    })
+    expect(arrTex).toBeInstanceOf(DataArrayTexture)
+    expect(arrTex!.colorSpace).toBe(SRGBColorSpace)
+    expect(arrTex!.wrapS).toBe(RepeatWrapping)
+    expect(arrTex!.wrapT).toBe(ClampToEdgeWrapping)
+    expect(arrTex!.flipY).toBe(false)
+    expect(arrTex!.image.width).toBe(2)
+    expect(arrTex!.image.height).toBe(2)
+    expect(arrTex!.image.depth).toBe(2)
+    const packed = arrTex!.image.data as Uint8Array
+    expect(packed[0]).toBe(100)
+    expect(packed[16]).toBe(200)
+    arrTex!.dispose()
+  })
+
+  it('rasterizes oriented 2D OBB furniture footprints into terrainField alpha with feathering, height filtering, and tree trunk clamping', () => {
+    // 41x41 terrain grid covering [-1025, +1025] cm (step = 50 cm) at uniform terrainZ = 100 cm.
+    const width = 41
+    const height = 41
+    const extent: readonly [number, number, number] = [1025, 1025, 200]
+    const origin: readonly [number, number, number] = [0, 0, 100]
+    const heightOffset = 32768
+    const terrainZ = 100
+    const hU16 = terrainZ + heightOffset
+    const baseData = new Uint8Array(width * height * 4)
+    for (let i = 0; i < width * height; i++) {
+      baseData[i * 4] = (hU16 >> 8) & 0xff
+      baseData[i * 4 + 1] = hU16 & 0xff
+      baseData[i * 4 + 2] = 255
+      baseData[i * 4 + 3] = 255
+    }
+    const field = {
+      width,
+      height,
+      origin,
+      extent,
+      heightOffset,
+      cachedPosZ: 0,
+      flipY: true,
+    }
+    const readAlpha = (buf: Uint8Array, srcX: number, srcY: number) => {
+      const ix = Math.round((srcX + extent[0]) / 50 - 0.5)
+      const iy = Math.round((srcY + extent[1]) / 50 - 0.5)
+      return buf[(iy * width + ix) * 4 + 3]!
+    }
+
+    const catalog: Record<number, GrassFlattenItemInfo> = {
+      1001: { size: [400, 120, 10], categoryId: 4002 }, // Carpet (400 x 120 x 10 cm)
+      1002: { size: [600, 600, 500], categoryId: 6002 }, // Tall Tree (600 x 600 x 500 cm)
+      1003: { size: [600, 600, 140], categoryId: 6005 }, // Flower Mound (Terrain category)
+    }
+    const getInfo = (id: number) => catalog[id] ?? null
+
+    // 1. Floating carpet (minZ = 200 > terrainZ + 75) leaves baseData untouched with zero copy.
+    const floatingCarpet = makeItem(1001, 0, 0, 200)
+    const afterFloating = rasterizeTerrainFlattenMask(field, baseData, [floatingCarpet], getInfo)
+    expect(afterFloating).toBe(baseData)
+
+    // 2. Ground-placed carpet rotated 45 deg around Z flattens interior & diagonal tips, feathers perimeter,
+    //    and leaves perpendicular non-OBB cells untouched at 255.
+    const rotatedCarpet = makeItem(1001, 0, 0, 100, { x: 0, y: 0, z: 45 })
+    const afterCarpet = rasterizeTerrainFlattenMask(field, baseData, [rotatedCarpet], getInfo)
+    expect(afterCarpet).not.toBe(baseData)
+    expect(readAlpha(afterCarpet, 0, 0)).toBe(0)
+    // Along +45 deg diagonal: distance from center = 141 cm < hx=200 cm -> strictly inside -> A = 0.
+    expect(readAlpha(afterCarpet, 100, 100)).toBe(0)
+    // Along -45 deg perpendicular axis: distance = 141 cm vs hy=60 cm -> +81 cm outside > 65 cm -> A = 255.
+    expect(readAlpha(afterCarpet, 100, -100)).toBe(255)
+    // Feather band just outside hy=60 cm along -45 deg axis: (50, -50) -> dist = 70.7 cm -> signedDist = +10.7 cm.
+    const featherAlpha = readAlpha(afterCarpet, 50, -50)
+    expect(featherAlpha).toBeGreaterThan(0)
+    expect(featherAlpha).toBeLessThan(255)
+
+    // 3. Tall tree (category 6002, height 500 > 300) clamps footprint to <= 80 cm trunk radius.
+    const tallTree = makeItem(1002, 0, 0, 100)
+    const afterTree = rasterizeTerrainFlattenMask(field, baseData, [tallTree], getInfo)
+    expect(readAlpha(afterTree, 0, 0)).toBe(0)
+    // At 200 cm from trunk center (well inside 300 cm canopy radius, outside 80+65=145 cm trunk+feather): A = 255!
+    expect(readAlpha(afterTree, 200, 0)).toBe(255)
+
+    // 4. Wide terrain flower mound (category 6005, NOT tree) flattens full 600x600 footprint at 200 cm.
+    const flowerMound = makeItem(1003, 0, 0, 100)
+    const afterMound = rasterizeTerrainFlattenMask(field, baseData, [flowerMound], getInfo)
+    expect(readAlpha(afterMound, 200, 0)).toBe(0)
+  })
+
+  it('applies ScaleRenderCompensation identically to useModelMode on non-uniformly scaled items', () => {
+    const compensatedId = SCALE_RENDER_COMPENSATION_X_GAME_IDS[0]
+    const item = makeItem(
+      compensatedId,
+      1000,
+      -500,
+      120,
+      { x: 0, y: 0, z: 37 },
+      { X: 0.7, Y: 1.3, Z: 1.1 }
+    )
+    const info: GrassFlattenItemInfo = {
+      size: [400, 200, 100],
+      compensationSizes: { sizeX: 420, sizeY: 210 },
+    }
+
+    const compensated = buildGrassItemWorldMatrix(item, true, info)
+    const raw = matrixTransform.buildWorldMatrixFromItem(item, true)
+    expect(
+      new Vector3()
+        .setFromMatrixPosition(compensated)
+        .distanceTo(new Vector3().setFromMatrixPosition(raw))
+    ).toBeGreaterThan(100)
+
+    // Reference matching useModelMode.ts: local compose + applyScaleRenderCompensationToPositionInPlace + parent flip.
+    const pos = new Vector3(item.x, item.y, item.z)
+    const quat = new Quaternion().setFromEuler(
+      new Euler(
+        (-item.rotation.x * Math.PI) / 180,
+        (-item.rotation.y * Math.PI) / 180,
+        (item.rotation.z * Math.PI) / 180,
+        'ZYX'
+      )
+    )
+    applyScaleRenderCompensationToPositionInPlace(pos, item, quat, info.compensationSizes!)
+    const expectedLocal = new Matrix4().compose(
+      pos,
+      quat,
+      new Vector3(item.extra.Scale.Y, item.extra.Scale.X, item.extra.Scale.Z)
+    )
+    const expectedWorld = matrixTransform.applyParentFlip(expectedLocal)
+    for (let i = 0; i < 16; i++) {
+      expect(compensated.elements[i]).toBeCloseTo(expectedWorld.elements[i]!, 4)
+    }
   })
 })
 
@@ -685,6 +884,9 @@ describe('useHomeGrass composable lifecycle', () => {
 
   it('builds non-shadow-casting flower mounds with height GTAO, spiral cavity occlusion, clamped alpha AA, and clean disposal', async () => {
     const { flowerBlueProto, flowerWhiteProto } = setupMockGlb()
+    // Force source.vertexColors = true (matching GLTFLoader when COLOR_0 Pivot Painter bytes exist).
+    ;(flowerBlueProto.material as MeshStandardMaterial).vertexColors = true
+    ;(flowerWhiteProto.material as MeshStandardMaterial).vertexColors = true
 
     const enabled = ref(true)
     const shadingQuality = ref<ShadingQuality>('original')
@@ -739,6 +941,8 @@ describe('useHomeGrass composable lifecycle', () => {
     // stem floor 0.38/0.42, crown boost 0, specularScale 1).
     const flowerMat = mound0.material as MeshPhysicalMaterial
     const whiteMat = mound1.material as MeshPhysicalMaterial
+    expect(flowerMat.vertexColors).toBe(false)
+    expect(whiteMat.vertexColors).toBe(false)
     expect(flowerMat.alphaToCoverage).toBe(true)
     expect(flowerMat.map?.anisotropy).toBe(4)
     expect(flowerMat.normalScale.x).toBeCloseTo(1.55, 5)
@@ -1072,6 +1276,1205 @@ describe('useHomeGrass composable lifecycle', () => {
     expect(root.visible).toBe(true)
     expect(mound0.visible).toBe(true)
     expect(mound1.visible).toBe(true)
+
+    scope.stop()
+  })
+
+  it('hides foliage on gizmo drag start, rebuilds at updated transform on commit, restores on cancel, and ignores non-mound drags', async () => {
+    setupMockGlb()
+
+    const enabled = ref(true)
+    const shadingQuality = ref<ShadingQuality>('original')
+    const antialias = ref(true)
+    const moundItem = makeItem(1170000464, 500, -300, 100)
+    const chairItem = makeItem(1170000769, 100, 200, 0)
+    const items = ref<readonly AppItem[]>([moundItem, chairItem])
+    const suspended = ref(false)
+    const suspendedItemIds = ref<ReadonlySet<string> | null>(new Set([moundItem.internalId]))
+    const invalidate = vi.fn()
+
+    const scope = effectScope()
+    const state = scope.run(() =>
+      useHomeGrass({
+        enabled,
+        shadingQuality,
+        antialias,
+        items,
+        suspended,
+        suspendedItemIds,
+        invalidate,
+      })
+    )!
+    await flushAsync()
+
+    const root = state.grassObject.value!
+    const mound0 = root.getObjectByName('home-grass-mound-0') as InstancedMesh
+    expect(root.visible).toBe(true)
+
+    const initialMatrix = new Matrix4()
+    mound0.getMatrixAt(0, initialMatrix)
+    const initialPos = new Vector3().setFromMatrixPosition(initialMatrix)
+    const initialVersion = mound0.instanceMatrix.version
+
+    // 1. Dragging a non-mound item leaves foliage visible with zero invalidations.
+    invalidate.mockClear()
+    suspendedItemIds.value = new Set([chairItem.internalId])
+    suspended.value = true
+    await flushAsync()
+    expect(root.visible).toBe(true)
+    expect(mound0.instanceMatrix.version).toBe(initialVersion)
+    expect(invalidate).not.toHaveBeenCalled()
+
+    suspended.value = false
+    await flushAsync()
+    expect(root.visible).toBe(true)
+    expect(invalidate).not.toHaveBeenCalled()
+
+    // 2. Starting a gizmo drag on a mound hides the foliage layer immediately without rebuilding matrices.
+    suspendedItemIds.value = new Set([moundItem.internalId])
+    suspended.value = true
+    await flushAsync()
+    expect(root.visible).toBe(false)
+    expect(mound0.instanceMatrix.version).toBe(initialVersion)
+    expect(invalidate).toHaveBeenCalledTimes(1)
+
+    // 3. Cancelling the drag (no item change) restores visibility cleanly without stale hidden state.
+    invalidate.mockClear()
+    suspended.value = false
+    await flushAsync()
+    expect(root.visible).toBe(true)
+    expect(mound0.instanceMatrix.version).toBe(initialVersion)
+    expect(invalidate).toHaveBeenCalledTimes(1)
+
+    // 4. Starting a drag then committing a moved/rotated/scaled mound updates matrices & version on release.
+    invalidate.mockClear()
+    suspended.value = true
+    await flushAsync()
+    expect(root.visible).toBe(false)
+    expect(invalidate).toHaveBeenCalledTimes(1)
+
+    invalidate.mockClear()
+    const movedMound: AppItem = {
+      ...moundItem,
+      x: 1500,
+      y: -800,
+      z: 250,
+      rotation: { x: 0, y: 0, z: 45 },
+      extra: {
+        ...moundItem.extra,
+        Scale: { X: 1.5, Y: 1.5, Z: 1.2 },
+      },
+    }
+    // Match handleGizmoMouseUp order: commit items then end drag in the same tick.
+    items.value = [movedMound, chairItem]
+    suspended.value = false
+    await flushAsync()
+
+    expect(root.visible).toBe(true)
+    expect(mound0.instanceMatrix.version).toBeGreaterThan(initialVersion)
+    expect(invalidate).toHaveBeenCalledTimes(1)
+
+    const movedMatrix = new Matrix4()
+    mound0.getMatrixAt(0, movedMatrix)
+    const movedPos = new Vector3().setFromMatrixPosition(movedMatrix)
+    expect(movedPos.distanceTo(initialPos)).toBeGreaterThan(900)
+
+    const expectedWorld = matrixTransform.buildWorldMatrixFromItem(movedMound, true)
+    const expectedPos = new Vector3(10, 20, 15).applyMatrix4(expectedWorld)
+    expect(movedPos.distanceTo(expectedPos)).toBeLessThan(1e-3)
+
+    // 5. Mid-drag item updates defer rebuild until drag finishes.
+    invalidate.mockClear()
+    const versionAfterMove = mound0.instanceMatrix.version
+    suspended.value = true
+    await flushAsync()
+    expect(root.visible).toBe(false)
+
+    const secondMove: AppItem = { ...movedMound, x: 2500 }
+    items.value = [secondMove, chairItem]
+    await flushAsync()
+    expect(root.visible).toBe(false)
+    expect(mound0.instanceMatrix.version).toBe(versionAfterMove)
+
+    invalidate.mockClear()
+    suspended.value = false
+    await flushAsync()
+    expect(root.visible).toBe(true)
+    expect(mound0.instanceMatrix.version).toBeGreaterThan(versionAfterMove)
+    expect(invalidate).toHaveBeenCalledTimes(1)
+
+    const secondMatrix = new Matrix4()
+    mound0.getMatrixAt(0, secondMatrix)
+    const secondExpected = new Vector3(10, 20, 15).applyMatrix4(
+      matrixTransform.buildWorldMatrixFromItem(secondMove, true)
+    )
+    expect(
+      new Vector3().setFromMatrixPosition(secondMatrix).distanceTo(secondExpected)
+    ).toBeLessThan(1e-3)
+
+    scope.stop()
+  })
+
+  it('builds native WebGPU grass + mound payload, prevents double-draw, and honors terrainEnabled & gizmo suspend', async () => {
+    const flowerBlueProto = makePrototypeMesh('flowerBlue', {
+      materialName: 'FlowerBlue_58',
+      roughness: 0.8,
+      specularIntensity: 0.2,
+    })
+    const flowerWhiteProto = makePrototypeMesh('flowerWhite', {
+      materialName: 'FlowerWhite_12',
+      roughness: 1.0,
+      specularIntensity: 0.2,
+    })
+    const grassLod0 = makePrototypeMesh('grass_lod0', { materialName: 'Grass0' })
+    const grassLod1 = makePrototypeMesh('grass_lod1', { materialName: 'Grass1' })
+    const grassBillboard = makePrototypeMesh('grass_billboard', { materialName: 'Grass2' })
+
+    // Ensure computeBoundingBox() is exercised from a clean null state on all geometries.
+    for (const m of [flowerBlueProto, flowerWhiteProto, grassLod0, grassLod1, grassBillboard]) {
+      m.geometry.boundingBox = null
+    }
+
+    const flowerPatchBuf = packMoundRecordsV2([
+      {
+        x: 10,
+        y: -20,
+        z: 15,
+        quat: new Quaternion(),
+        scaleXYByte: 109,
+        scaleZByte: 109,
+        kindIndex: 0,
+      },
+    ])
+    const grassPatchBuf = packMoundRecordsV2([
+      {
+        x: 30,
+        y: 40,
+        z: 5,
+        quat: new Quaternion(),
+        scaleXYByte: 146,
+        scaleZByte: 120,
+        kindIndex: 0,
+      },
+      {
+        x: -25,
+        y: 12,
+        z: 8,
+        quat: new Quaternion(),
+        scaleXYByte: 109,
+        scaleZByte: 109,
+        kindIndex: 0,
+      },
+    ])
+
+    const shaderSourcesJson = {
+      flowerBlue: { wgsl: 'fn _k(_i: _I) -> _O {}', vsWgsl: 'fn _v(_vi: _VI) -> _VO {}' },
+      flowerWhite: { wgsl: 'fn _k(_i: _I) -> _O {}' },
+      grass_lod0: { wgsl: 'fn _k(_i: _I) -> _O {}', vsWgsl: 'fn _v(_vi: _VI) -> _VO {}' },
+    }
+    const compressedSources = new Uint8Array(
+      deflateRawSync(Buffer.from(JSON.stringify(shaderSourcesJson), 'utf8'))
+    )
+    const paramsBuf = new Float32Array([1, 2, 3, 4]).buffer
+
+    // Terrain field 4x3 RGBA8 bytes (A=255 everywhere, NPOT dimensions, terrainZ = 100 cm).
+    const fieldW = 4
+    const fieldH = 3
+    const hU16 = 32768 + 100
+    const fieldPixels = new Uint8Array(fieldW * fieldH * 4)
+    for (let i = 0; i < fieldW * fieldH; i++) {
+      fieldPixels[i * 4] = (hU16 >> 8) & 0xff
+      fieldPixels[i * 4 + 1] = hU16 & 0xff
+      fieldPixels[i * 4 + 2] = 0xff
+      fieldPixels[i * 4 + 3] = 0xff
+    }
+
+    const closeSpy = vi.fn()
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({
+        width: fieldW,
+        height: fieldH,
+        data: fieldPixels,
+        close: closeSpy,
+      }))
+    )
+
+    const sliceTex = new Texture()
+    sliceTex.image = { width: 2, height: 2, data: new Uint8Array(16).fill(180) }
+    const normTex = new Texture()
+    const flattenTex = new Texture()
+
+    // Forward-compatible v8 schema: LOD2 uses kernelKey 'grass_lod0' with no 'grass_billboard' kernel.
+    const extras: HomeGrassExtras = {
+      version: 2,
+      prototypes: [
+        {
+          kind: 'flowerBlue',
+          kernelKey: 'flowerBlue',
+          meshIndex: 0,
+          fadeStartCm: 12000,
+          fadeEndCm: 16000,
+        },
+        {
+          kind: 'flowerWhite',
+          kernelKey: 'flowerWhite',
+          meshIndex: 1,
+          fadeStartCm: 12000,
+          fadeEndCm: 16000,
+        },
+      ],
+      grassPrototypes: [
+        {
+          kind: 'grass',
+          lod: 0,
+          meshIndex: 2,
+          minDistCm: 0,
+          maxDistCm: 3000,
+          kernelKey: 'grass_lod0',
+        },
+        {
+          kind: 'grass',
+          lod: 1,
+          meshIndex: 3,
+          minDistCm: 3000,
+          maxDistCm: 7500,
+          kernelKey: 'grass_lod0',
+        },
+        {
+          kind: 'grass',
+          lod: 2,
+          meshIndex: 4,
+          minDistCm: 7500,
+          maxDistCm: 13000,
+          kernelKey: 'grass_lod0',
+        },
+      ],
+      terrainField: {
+        imageIndex: 0,
+        width: fieldW,
+        height: fieldH,
+        encoding: 'rgba8_u16be_height_rg_weight_b',
+        originUE: [0, 0, 100],
+        extentUE: [400, 300, 200],
+        cachedPosZ: 0,
+        heightOffset: 32768,
+        cellStepCm: 101,
+        placementJitter: 1,
+        startCullCm: 11000,
+        endCullCm: 13000,
+        scaleMin: 0.5,
+        scaleMax: 1.5,
+        scaleZMin: 1,
+        scaleZMax: 1,
+        alignToSurface: true,
+        randomRotation: true,
+      },
+      moundPatches: {
+        '1170000466': { bufferView: 0, count: 1 },
+      },
+      grassMoundPatches: {
+        '1170000467': { bufferView: 1, count: 2 },
+      },
+      nativeKernels: {
+        shaderSourcesEncoding: 'deflate-raw-json',
+        shaderSourcesBufferView: 2,
+        kernels: {
+          flowerBlue: {
+            key: 'flowerBlue',
+            kind: 0,
+            shadingMode: 6,
+            blendMode: 1,
+            twoSided: true,
+            castsShadow: true,
+            alphaCutoff: 0.3333,
+            uVec4Count: 1,
+            featureFlags: 28671,
+            slotFixupMask: 1,
+            paramsBufferView: 3,
+            paramsFloatCount: 4,
+            arrayLayer: 1,
+            slots: [
+              { slot: 0, texKind: 0, samplerFlags: 3, fixupCode: 1, textureIndex: 1 },
+              {
+                slot: 1,
+                texKind: 1,
+                samplerFlags: 7,
+                fixupCode: 0,
+                textureIndex: 0,
+                arrayTextureIndices: [0, 0],
+              },
+            ],
+          },
+          flowerWhite: {
+            key: 'flowerWhite',
+            kind: 0,
+            shadingMode: 6,
+            blendMode: 1,
+            twoSided: true,
+            castsShadow: true,
+            alphaCutoff: 0.3333,
+            uVec4Count: 1,
+            featureFlags: 28655,
+            slotFixupMask: 0,
+            paramsBufferView: 3,
+            paramsFloatCount: 4,
+            slots: [
+              {
+                slot: 0,
+                texKind: 0,
+                samplerFlags: 0,
+                textureIndex: 2,
+                nearest: true,
+                noMipmaps: true,
+              },
+            ],
+          },
+          grass_lod0: {
+            key: 'grass_lod0',
+            kind: 0,
+            shadingMode: 6,
+            blendMode: 1,
+            twoSided: true,
+            castsShadow: false,
+            alphaCutoff: 0.3333,
+            uVec4Count: 1,
+            featureFlags: 26575,
+            slotFixupMask: 0,
+            paramsBufferView: 3,
+            paramsFloatCount: 4,
+            slots: [{ slot: 0, texKind: 0, samplerFlags: 7, textureIndex: 0 }],
+          },
+        },
+      },
+    }
+
+    const scene = new Group()
+    scene.add(flowerBlueProto, flowerWhiteProto, grassLod0, grassLod1, grassBillboard)
+    mocks.parseAsync.mockResolvedValue({
+      scene,
+      parser: {
+        json: {
+          images: [{ bufferView: 4, mimeType: 'image/webp' }],
+          extras: { homeGrass: extras },
+        },
+        getDependency: vi.fn(async (type: string, index: number) => {
+          if (type === 'mesh') {
+            return [flowerBlueProto, flowerWhiteProto, grassLod0, grassLod1, grassBillboard][index]
+          }
+          if (type === 'bufferView') {
+            if (index === 0) return flowerPatchBuf
+            if (index === 1) return grassPatchBuf
+            if (index === 2) return compressedSources
+            if (index === 3) return paramsBuf
+            if (index === 4) return new Uint8Array([1, 2, 3, 4]).buffer
+          }
+          if (type === 'texture') {
+            if (index === 0) return sliceTex
+            if (index === 1) return normTex
+            if (index === 2) return flattenTex
+          }
+          throw new Error(`Unexpected dependency ${type}:${index}`)
+        }),
+      },
+    })
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => new ArrayBuffer(8),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    mocks.hasActiveRenderContext.mockReturnValue(true)
+
+    const enabled = ref(true)
+    const shadingQuality = ref<ShadingQuality>('original')
+    const antialias = ref(true)
+    const items = ref<readonly AppItem[]>([])
+    const terrainEnabled = ref(true)
+    const grassDistance = ref<HomeGrassDistancePreference>('far')
+    const webgpuActive = ref(true)
+    const suspended = ref(false)
+    const suspendedItemIds = ref<ReadonlySet<string> | null>(null)
+    const itemCatalog: Record<number, GrassFlattenItemInfo> = {
+      1170000769: { size: [300, 300, 10], categoryId: 4002 }, // Carpet at terrainZ=100
+    }
+    const invalidate = vi.fn()
+
+    const scope = effectScope()
+    const state = scope.run(() =>
+      useHomeGrass({
+        enabled,
+        shadingQuality,
+        antialias,
+        items,
+        terrainEnabled,
+        grassDistance,
+        webgpuActive,
+        suspended,
+        suspendedItemIds,
+        getItemInfo: (id) => itemCatalog[id] ?? null,
+        invalidate,
+      })
+    )!
+    await vi.waitFor(() => {
+      expect(state.webgpuGrassPayload.value).not.toBeNull()
+      expect(state.grassObject.value).not.toBeNull()
+    })
+
+    // 1. Loads even with empty items when terrainEnabled=true, skipping WebGL2 shader prep while WebGPU active.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(mocks.prepareSceneObject).not.toHaveBeenCalled()
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+    expect(state.grassObject.value!.visible).toBe(false)
+
+    const initialPayload = state.webgpuGrassPayload.value!
+    expect(initialPayload).not.toBeNull()
+    expect(initialPayload.terrainEnabled).toBe(true)
+    expect(initialPayload.terrainField?.width).toBe(fieldW)
+    expect(initialPayload.terrainField?.height).toBe(fieldH)
+    expect(initialPayload.terrainField?.flipY).toBe(true)
+    expect(initialPayload.terrainField?.startCullCm).toBe(
+      HOME_GRASS_DISTANCE_CONFIGS.far.startCullCm
+    )
+    expect(initialPayload.terrainField?.endCullCm).toBe(HOME_GRASS_DISTANCE_CONFIGS.far.endCullCm)
+    expect(initialPayload.grassLods).toHaveLength(3)
+    expect(initialPayload.grassLods.map((l) => [l.minDistCm, l.maxDistCm])).toEqual([
+      [0, 4200],
+      [4200, 9500],
+      [9500, 22000],
+    ])
+    expect(initialPayload.moundBatches).toEqual([])
+
+    // All grass LOD & flower mound geometries computed bounding boxes for _vi.bmin/_vi.bmax.
+    for (const m of [flowerBlueProto, flowerWhiteProto, grassLod0, grassLod1, grassBillboard]) {
+      expect(m.geometry.boundingBox).not.toBeNull()
+    }
+
+    // Dynamic nativeKernels works cleanly without 'grass_billboard'; DataArrayTexture & nearest slots match.
+    expect(Object.keys(initialPayload.kernels).sort()).toEqual([
+      'flowerBlue',
+      'flowerWhite',
+      'grass_lod0',
+    ])
+    const fbArrayTex = initialPayload.kernels.flowerBlue!.slots[1]!.texture
+    expect(fbArrayTex).toBeInstanceOf(DataArrayTexture)
+    expect(fbArrayTex!.colorSpace).toBe(SRGBColorSpace)
+    expect(fbArrayTex!.wrapS).toBe(RepeatWrapping)
+    expect(fbArrayTex!.wrapT).toBe(RepeatWrapping)
+    expect((fbArrayTex as DataArrayTexture).image.depth).toBe(2)
+
+    const fwFlattenTex = initialPayload.kernels.flowerWhite!.slots[0]!.texture as Texture
+    expect(fwFlattenTex.colorSpace).toBe(NoColorSpace)
+    expect(fwFlattenTex.wrapS).toBe(ClampToEdgeWrapping)
+    expect(fwFlattenTex.minFilter).toBe(NearestFilter)
+    expect(fwFlattenTex.magFilter).toBe(NearestFilter)
+    expect(fwFlattenTex.generateMipmaps).toBe(false)
+
+    const stableFieldDataRef = initialPayload.terrainField!.data
+
+    // 1b. Switching grassDistance updates LOD/cull envelopes in O(1) without re-copying terrainField.data.
+    grassDistance.value = 'ultra'
+    await flushAsync()
+    const ultraPayload = state.webgpuGrassPayload.value!
+    expect(ultraPayload.terrainEnabled).toBe(true)
+    expect(ultraPayload.terrainField!.startCullCm).toBe(42000)
+    expect(ultraPayload.terrainField!.endCullCm).toBe(48000)
+    expect(ultraPayload.grassLods.map((l) => [l.minDistCm, l.maxDistCm])).toEqual([
+      [0, 4500],
+      [4500, 10500],
+      [10500, 48000],
+    ])
+    expect(ultraPayload.terrainField!.data).toBe(stableFieldDataRef)
+
+    grassDistance.value = 'standard'
+    await flushAsync()
+    const stdPayload = state.webgpuGrassPayload.value!
+    expect(stdPayload.terrainField!.startCullCm).toBe(10000)
+    expect(stdPayload.terrainField!.endCullCm).toBe(12500)
+    expect(stdPayload.grassLods.map((l) => [l.minDistCm, l.maxDistCm])).toEqual([
+      [0, 3800],
+      [3800, 8000],
+      [8000, 12500],
+    ])
+
+    // 1c. grassDistance = 'off' disables terrainEnabled while keeping placed moundBatches active!
+    const flowerItem = makeItem(1170000466, 500, -300, 100)
+    const grassItem = makeItem(1170000467, -200, 400, 50)
+    items.value = [flowerItem, grassItem]
+    grassDistance.value = 'off'
+    await flushAsync()
+
+    const offGrassPayload = state.webgpuGrassPayload.value!
+    expect(offGrassPayload.terrainEnabled).toBe(false)
+    expect(offGrassPayload.moundBatches).toHaveLength(4)
+    expect(offGrassPayload.moundBatches!.every((b) => b.visible)).toBe(true)
+
+    // 2. Placing a flower mound + a grass mound builds native mound batches even when terrainEnabled=false.
+    grassDistance.value = 'far'
+    terrainEnabled.value = false
+    await flushAsync()
+
+    const withMounds = state.webgpuGrassPayload.value!
+    expect(withMounds.terrainEnabled).toBe(false)
+    expect(withMounds.terrainField!.data).toBe(stableFieldDataRef)
+    expect(state.grassObject.value!.visible).toBe(false)
+    expect(withMounds.moundBatches).toHaveLength(4) // 1 flower + 3 grass LODs
+
+    const flowerBatch = withMounds.moundBatches!.find((b) => b.id === 'flower-mound-0')!
+    const grassBatches = withMounds.moundBatches!.filter((b) =>
+      b.id?.startsWith('grass-mound-lod-')
+    )
+    expect(flowerBatch.instanceCount).toBe(1)
+    expect(flowerBatch.visible).toBe(true)
+    expect(grassBatches).toHaveLength(3)
+    expect(grassBatches.map((gb) => [gb.minDistCm, gb.fadeEndCm])).toEqual([
+      [0, 4200],
+      [4200, 9500],
+      [9500, 15000],
+    ])
+    for (const gb of grassBatches) {
+      expect(gb.instanceCount).toBe(2)
+      expect(gb.visible).toBe(true)
+      expect(gb.fadeStartCm).toBeLessThan(gb.fadeEndCm)
+    }
+
+    // 3. Gizmo drag on flower mound hides ONLY flower batch in O(1) without bumping version.
+    const flowerVerBefore = flowerBatch.version
+    const grassVerBefore = grassBatches[0]!.version
+    suspendedItemIds.value = new Set([flowerItem.internalId])
+    suspended.value = true
+    await flushAsync()
+
+    const suspendedPayload = state.webgpuGrassPayload.value!
+    const suspendedFlower = suspendedPayload.moundBatches!.find((b) => b.id === 'flower-mound-0')!
+    const activeGrass = suspendedPayload.moundBatches!.find((b) => b.id === 'grass-mound-lod-0')!
+    expect(suspendedFlower.visible).toBe(false)
+    expect(suspendedFlower.version).toBe(flowerVerBefore)
+    expect(activeGrass.visible).toBe(true)
+    expect(activeGrass.version).toBe(grassVerBefore)
+
+    // 4. Commit moved flower mound bumps flower version and restores visible=true at new world position.
+    const movedFlower: AppItem = { ...flowerItem, x: 1800, y: -900, z: 220 }
+    items.value = [movedFlower, grassItem]
+    suspended.value = false
+    await flushAsync()
+
+    const committedPayload = state.webgpuGrassPayload.value!
+    const committedFlower = committedPayload.moundBatches!.find((b) => b.id === 'flower-mound-0')!
+    expect(committedFlower.visible).toBe(true)
+    expect(committedFlower.version).toBeGreaterThan(flowerVerBefore!)
+    const expectedWorld = matrixTransform.buildWorldMatrixFromItem(movedFlower, true)
+    const expectedPos = new Vector3(10, 20, 15).applyMatrix4(expectedWorld)
+    expect(committedFlower.instances[3]).toBeCloseTo(expectedPos.x, 3)
+    expect(committedFlower.instances[7]).toBeCloseTo(expectedPos.y, 3)
+    expect(committedFlower.instances[11]).toBeCloseTo(expectedPos.z, 3)
+
+    // 4b. Gizmo drag on grass mound hides ONLY grass mound batches in O(1), cancel restores without version bump.
+    const grassVerAfterMove = committedPayload.moundBatches!.find(
+      (b) => b.id === 'grass-mound-lod-0'
+    )!.version
+    const flowerVerAfterMove = committedFlower.version
+    suspendedItemIds.value = new Set([grassItem.internalId])
+    suspended.value = true
+    await flushAsync()
+
+    const grassSuspendedPayload = state.webgpuGrassPayload.value!
+    expect(
+      grassSuspendedPayload.moundBatches!.find((b) => b.id === 'flower-mound-0')!.visible
+    ).toBe(true)
+    for (const gb of grassSuspendedPayload.moundBatches!.filter((b) =>
+      b.id?.startsWith('grass-mound-lod-')
+    )) {
+      expect(gb.visible).toBe(false)
+      expect(gb.version).toBe(grassVerAfterMove)
+    }
+
+    suspended.value = false
+    await flushAsync()
+    const restoredPayload = state.webgpuGrassPayload.value!
+    expect(restoredPayload.moundBatches!.find((b) => b.id === 'flower-mound-0')!.version).toBe(
+      flowerVerAfterMove
+    )
+    expect(restoredPayload.moundBatches!.find((b) => b.id === 'grass-mound-lod-0')!.visible).toBe(
+      true
+    )
+    expect(restoredPayload.moundBatches!.find((b) => b.id === 'grass-mound-lod-0')!.version).toBe(
+      grassVerAfterMove
+    )
+
+    // 4c. Dragging a non-mound item leaves all batches visible with zero invalidations.
+    const chairItem = makeItem(1170000769, 0, 0, 100)
+    items.value = [movedFlower, grassItem, chairItem]
+    await flushAsync()
+    invalidate.mockClear()
+    suspendedItemIds.value = new Set([chairItem.internalId])
+    suspended.value = true
+    await flushAsync()
+    expect(invalidate).not.toHaveBeenCalled()
+    expect(state.webgpuGrassPayload.value!.moundBatches!.every((b) => b.visible)).toBe(true)
+    suspended.value = false
+    await flushAsync()
+    expect(invalidate).not.toHaveBeenCalled()
+
+    // 4d. Ground carpet flattens terrainField.data alpha when terrainEnabled=true, and defers rasterization during drag.
+    terrainEnabled.value = true
+    await flushAsync()
+    const flattenedData = state.webgpuGrassPayload.value!.terrainField!.data
+    expect(flattenedData).not.toBe(stableFieldDataRef)
+    // Center cell (ix=1, iy=1) at (-100, 0) lies inside 300x300 carpet centered at (0,0) -> A = 0.
+    expect(flattenedData[(1 * fieldW + 1) * 4 + 3]).toBe(0)
+
+    // Mid-drag item move must NOT re-rasterize terrainField.data until drag ends.
+    suspended.value = true
+    items.value = [movedFlower, grassItem, makeItem(1170000769, 10000, 10000, 100)]
+    await flushAsync()
+    expect(state.webgpuGrassPayload.value!.terrainField!.data).toBe(flattenedData)
+
+    // Drag commit re-rasterizes and restores full baseTerrainData (no ground item in bounds).
+    suspended.value = false
+    await flushAsync()
+    expect(state.webgpuGrassPayload.value!.terrainField!.data).toBe(stableFieldDataRef)
+
+    // 5. Switching webgpuActive=false reveals legacy WebGL2 flower mounds cleanly.
+    webgpuActive.value = false
+    await flushAsync()
+    expect(state.grassObject.value!.visible).toBe(true)
+
+    // 6. Disabling grass or entering economy clears webgpuGrassPayload to null.
+    shadingQuality.value = 'economy'
+    await flushAsync()
+    expect(state.webgpuGrassPayload.value).toBeNull()
+    expect(state.grassObject.value).toBeNull()
+
+    scope.stop()
+  })
+
+  it('culls interior mound tufts and presses down perimeter tufts under overlapping neighbor furniture even when terrainEnabled is false', async () => {
+    const flowerBlueProto = makePrototypeMesh('flowerBlue', { materialName: 'FlowerBlue_58' })
+    const grassLod0 = makePrototypeMesh('grass_lod0', { materialName: 'Grass0' })
+    const pondPatchBuf = packMoundRecordsV2([
+      // Tuft 0: at local (0, 0, 0) -> world (0, 0, 100) -> inside carpet [200x200] -> culled (flatten < 0.18).
+      { x: 0, y: 0, z: 0, quat: new Quaternion(), scaleXYByte: 109, scaleZByte: 109, kindIndex: 0 },
+      // Tuft 1: at local (120, 0, 0) -> world (120, 0, 100) -> 20cm outside hx=100 -> perimeter press-down.
+      {
+        x: 120,
+        y: 0,
+        z: 0,
+        quat: new Quaternion(),
+        scaleXYByte: 109,
+        scaleZByte: 109,
+        kindIndex: 0,
+      },
+      // Tuft 2: at local (500, 0, 0) -> world (500, 0, 100) -> far outside -> untouched full height.
+      {
+        x: 500,
+        y: 0,
+        z: 0,
+        quat: new Quaternion(),
+        scaleXYByte: 109,
+        scaleZByte: 109,
+        kindIndex: 0,
+      },
+    ])
+    const compressedSources = new Uint8Array(
+      deflateRawSync(
+        Buffer.from(JSON.stringify({ grass_lod0: { wgsl: 'fn _k(_i: _I) -> _O {}' } }), 'utf8')
+      )
+    )
+    const paramsBuf = new Float32Array([1, 2, 3, 4]).buffer
+    const tex = new Texture()
+    const extras: HomeGrassExtras = {
+      version: 2,
+      prototypes: [{ kind: 'flowerBlue', meshIndex: 0, fadeStartCm: 12000, fadeEndCm: 16000 }],
+      grassPrototypes: [
+        {
+          kind: 'grass',
+          lod: 0,
+          meshIndex: 1,
+          minDistCm: 0,
+          maxDistCm: 4200,
+          kernelKey: 'grass_lod0',
+        },
+      ],
+      moundPatches: {},
+      grassMoundPatches: {
+        '1170000551': { bufferView: 0, count: 3 },
+      },
+      nativeKernels: {
+        shaderSourcesEncoding: 'deflate-raw-json',
+        shaderSourcesBufferView: 1,
+        kernels: {
+          grass_lod0: {
+            key: 'grass_lod0',
+            kind: 0,
+            shadingMode: 6,
+            blendMode: 1,
+            twoSided: true,
+            castsShadow: false,
+            alphaCutoff: 0.3333,
+            uVec4Count: 1,
+            featureFlags: 0,
+            slotFixupMask: 0,
+            paramsBufferView: 2,
+            paramsFloatCount: 4,
+            slots: [{ slot: 0, texKind: 0, samplerFlags: 7, textureIndex: 0 }],
+          },
+        },
+      },
+    }
+
+    const scene = new Group()
+    scene.add(flowerBlueProto, grassLod0)
+    mocks.parseAsync.mockResolvedValue({
+      scene,
+      parser: {
+        json: { extras: { homeGrass: extras } },
+        getDependency: vi.fn(async (type: string, index: number) => {
+          if (type === 'mesh') return index === 0 ? flowerBlueProto : grassLod0
+          if (type === 'bufferView') {
+            if (index === 0) return pondPatchBuf
+            if (index === 1) return compressedSources
+            if (index === 2) return paramsBuf
+          }
+          if (type === 'texture') return tex
+          throw new Error(`Unexpected ${type}:${index}`)
+        }),
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) }))
+    )
+
+    const catalog: Record<number, GrassFlattenItemInfo> = {
+      1170000551: { size: [4753.6, 4438.2, 119.7], categoryId: 6005 }, // Pond mound itself
+      1170000900: { size: [200, 200, 20], categoryId: 4002 }, // Pool/carpet placed on pond bank
+    }
+    const pondItem = makeItem(1170000551, 0, 0, 100)
+    const carpetItem = makeItem(1170000900, 0, 0, 100)
+
+    const enabled = ref(true)
+    const shadingQuality = ref<ShadingQuality>('original')
+    const antialias = ref(true)
+    const items = ref<readonly AppItem[]>([pondItem])
+    const terrainEnabled = ref(false)
+    const webgpuActive = ref(true)
+    const invalidate = vi.fn()
+
+    const scope = effectScope()
+    const state = scope.run(() =>
+      useHomeGrass({
+        enabled,
+        shadingQuality,
+        antialias,
+        items,
+        terrainEnabled,
+        webgpuActive,
+        getItemInfo: (id) => catalog[id] ?? null,
+        invalidate,
+      })
+    )!
+    await vi.waitFor(() => {
+      expect(state.webgpuGrassPayload.value).not.toBeNull()
+    })
+
+    // 1. Pond mound alone must NEVER self-cull: all 3 tufts survive at full height.
+    const aloneBatch = state.webgpuGrassPayload.value!.moundBatches![0]!
+    expect(aloneBatch.instanceCount).toBe(3)
+    const fullZ = aloneBatch.instances[10]! // col2.z of tuft 0
+
+    // 2. Placing an overlapping carpet on the pond bank (while terrainEnabled=false!) culls interior
+    //    tuft 0, presses down perimeter tuft 1's local Z scale, and leaves distant tuft 2 untouched.
+    items.value = [pondItem, carpetItem]
+    await flushAsync()
+
+    const flattenedBatch = state.webgpuGrassPayload.value!.moundBatches![0]!
+    expect(state.webgpuGrassPayload.value!.terrainEnabled).toBe(false)
+    expect(flattenedBatch.instanceCount).toBe(2)
+    // Surviving index 0 is former tuft 1 at x=120 with pressed-down Z scale in (0.25, 1.0) * fullZ.
+    expect(flattenedBatch.instances[3]).toBeCloseTo(120, 3)
+    const pressedZ = flattenedBatch.instances[10]!
+    expect(pressedZ).toBeGreaterThan(fullZ * 0.25)
+    expect(pressedZ).toBeLessThan(fullZ * 0.99)
+    // Surviving index 1 is former tuft 2 at x=500 with untouched fullZ.
+    expect(flattenedBatch.instances[12 + 3]).toBeCloseTo(500, 3)
+    expect(flattenedBatch.instances[12 + 10]).toBeCloseTo(fullZ, 5)
+
+    scope.stop()
+  })
+
+  it('caches per-gameId grass flatten info and invalidates cleanly on clear()', () => {
+    const resolver = vi.fn((gameId: number): GrassFlattenItemInfo | null =>
+      gameId === 100 ? { size: [120, 80, 50], categoryId: 4001 } : null
+    )
+    const cache = createGrassItemInfoCache(resolver)
+
+    expect(cache.get(100)).toEqual({ size: [120, 80, 50], categoryId: 4001 })
+    expect(cache.get(100)).toEqual({ size: [120, 80, 50], categoryId: 4001 })
+    expect(cache.get(999)).toBeNull()
+    expect(cache.get(999)).toBeNull()
+    expect(resolver).toHaveBeenCalledTimes(2)
+    expect(cache.size).toBe(2)
+
+    cache.clear()
+    expect(cache.size).toBe(0)
+    expect(cache.get(100)).toEqual({ size: [120, 80, 50], categoryId: 4001 })
+    expect(resolver).toHaveBeenCalledTimes(3)
+  })
+
+  it('toggles terrainEnabled true -> false -> true (Top View) without refetching GLB and loads cleanly when cold-starting in Top View', async () => {
+    const flowerBlueProto = makePrototypeMesh('FlowerBlue_58')
+    const grassLod0 = makePrototypeMesh('GrassLOD0')
+    const compressedSources = new Uint8Array(
+      deflateRawSync(
+        Buffer.from(JSON.stringify({ grass_lod0: { wgsl: 'fn _k(_i: _I) -> _O {}' } }), 'utf8')
+      )
+    )
+    const paramsBuf = new Float32Array([1, 2, 3, 4]).buffer
+    const tex = new Texture()
+    const terrainBytes = new Uint8Array(4 * 4 * 4)
+    terrainBytes.fill(255)
+    const extras: HomeGrassExtras = {
+      version: 2,
+      prototypes: [{ kind: 'flowerBlue', meshIndex: 0, fadeStartCm: 12000, fadeEndCm: 16000 }],
+      grassPrototypes: [
+        {
+          kind: 'grass',
+          lod: 0,
+          meshIndex: 1,
+          minDistCm: 0,
+          maxDistCm: 4200,
+          kernelKey: 'grass_lod0',
+        },
+      ],
+      moundPatches: {},
+      grassMoundPatches: {},
+      terrainField: {
+        width: 4,
+        height: 4,
+        originUE: [0, 0, 0],
+        extentUE: [400, 400, 1000],
+        heightOffset: 32768,
+        cachedPosZ: 0,
+        cellStepCm: 50,
+        placementJitter: 1,
+        scaleMin: 0.8,
+        scaleMax: 1.2,
+        scaleZMin: 0.8,
+        scaleZMax: 1.2,
+        startCullCm: 18000,
+        endCullCm: 22000,
+        imageIndex: 0,
+      },
+      nativeKernels: {
+        shaderSourcesEncoding: 'deflate-raw-json',
+        shaderSourcesBufferView: 1,
+        kernels: {
+          grass_lod0: {
+            key: 'grass_lod0',
+            kind: 0,
+            shadingMode: 6,
+            blendMode: 1,
+            twoSided: true,
+            castsShadow: false,
+            alphaCutoff: 0.3333,
+            uVec4Count: 1,
+            featureFlags: 0,
+            slotFixupMask: 0,
+            paramsBufferView: 2,
+            paramsFloatCount: 4,
+            slots: [{ slot: 0, texKind: 0, samplerFlags: 7, textureIndex: 0 }],
+          },
+        },
+      },
+    }
+
+    const mockImageData = { width: 4, height: 4, data: new Uint8ClampedArray(terrainBytes) }
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext() {
+          return {
+            imageSmoothingEnabled: false,
+            globalCompositeOperation: 'copy',
+            drawImage: vi.fn(),
+            getImageData: () => mockImageData,
+          }
+        }
+      }
+    )
+
+    const scene = new Group()
+    scene.add(flowerBlueProto, grassLod0)
+    mocks.parseAsync.mockResolvedValue({
+      scene,
+      parser: {
+        json: {
+          extras: { homeGrass: extras },
+          images: [{ bufferView: 3, mimeType: 'image/webp' }],
+        },
+        getDependency: vi.fn(async (type: string, index: number) => {
+          if (type === 'mesh') return index === 0 ? flowerBlueProto : grassLod0
+          if (type === 'bufferView') {
+            if (index === 1) return compressedSources
+            if (index === 2) return paramsBuf
+            if (index === 3) return terrainBytes.buffer
+          }
+          if (type === 'texture') return tex
+          throw new Error(`Unexpected ${type}:${index}`)
+        }),
+      },
+    })
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => new ArrayBuffer(8),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 4, height: 4, close: vi.fn() }))
+    )
+
+    // Case 1: Cold start in Top View (terrainEnabled=false, 0 items) -> does not fetch until Perspective.
+    const enabled = ref(true)
+    const shadingQuality = ref<ShadingQuality>('original')
+    const antialias = ref(true)
+    const items = ref<readonly AppItem[]>([])
+    const terrainEnabled = ref(false)
+    const webgpuActive = ref(true)
+    const invalidate = vi.fn()
+
+    const scope = effectScope()
+    const state = scope.run(() =>
+      useHomeGrass({
+        enabled,
+        shadingQuality,
+        antialias,
+        items,
+        terrainEnabled,
+        webgpuActive,
+        invalidate,
+      })
+    )!
+
+    await flushAsync()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(state.webgpuGrassPayload.value).toBeNull()
+
+    // Switch Top -> Perspective: shouldLoad flips true and fetches once.
+    terrainEnabled.value = true
+    await vi.waitFor(() => {
+      expect(state.webgpuGrassPayload.value?.terrainEnabled).toBe(true)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const initialTerrainDataRef = state.webgpuGrassPayload.value!.terrainField!.data
+
+    // Switch Perspective -> Top: hides ground grass without refetching or discarding flatten buffer.
+    terrainEnabled.value = false
+    await nextTick()
+    expect(state.webgpuGrassPayload.value?.terrainEnabled).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Switch Top -> Perspective: restores ground grass immediately reusing same terrain data buffer.
+    terrainEnabled.value = true
+    await nextTick()
+    expect(state.webgpuGrassPayload.value?.terrainEnabled).toBe(true)
+    expect(state.webgpuGrassPayload.value!.terrainField!.data).toBe(initialTerrainDataRef)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Non-geometry edit (lamp state / ColorMap change) does not rebuild grass or re-invalidate.
+    const itemA = makeAppItem({
+      internalId: 'lamp-grass',
+      gameId: 100,
+      x: 0,
+      y: 0,
+      z: 0,
+      extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0, state: 0, ColorMap: { '1': 11 } },
+    })
+    items.value = [itemA]
+    await nextTick()
+    const payloadAfterGeo = state.webgpuGrassPayload.value
+    invalidate.mockClear()
+
+    items.value = [
+      {
+        ...itemA,
+        extra: { ...itemA.extra, state: 1, ColorMap: { '1': 12 } },
+      },
+    ]
+    await nextTick()
+    expect(state.webgpuGrassPayload.value).toBe(payloadAfterGeo)
+    expect(invalidate).not.toHaveBeenCalled()
+
+    scope.stop()
+  })
+
+  it('re-rasterizes terrain flatten mask when compensationSizes arrive via itemInfoRevision', async () => {
+    const flowerBlueProto = makePrototypeMesh('FlowerBlue_58')
+    const grassLod0 = makePrototypeMesh('GrassLOD0')
+    const compressedSources = new Uint8Array(
+      deflateRawSync(
+        Buffer.from(JSON.stringify({ grass_lod0: { wgsl: 'fn _k(_i: _I) -> _O {}' } }), 'utf8')
+      )
+    )
+    const paramsBuf = new Float32Array([1, 2, 3, 4]).buffer
+    const tex = new Texture()
+    const terrainBytes = new Uint8Array(8 * 8 * 4)
+    terrainBytes.fill(255)
+    // Height = 0 in all cells (heightHi=128, heightLo=0 => 32768 - 32768 = 0)
+    for (let i = 0; i < terrainBytes.length; i += 4) {
+      terrainBytes[i] = 128
+      terrainBytes[i + 1] = 0
+      terrainBytes[i + 2] = 255
+      terrainBytes[i + 3] = 255
+    }
+    const extras: HomeGrassExtras = {
+      version: 2,
+      prototypes: [{ kind: 'flowerBlue', meshIndex: 0, fadeStartCm: 12000, fadeEndCm: 16000 }],
+      grassPrototypes: [
+        {
+          kind: 'grass',
+          lod: 0,
+          meshIndex: 1,
+          minDistCm: 0,
+          maxDistCm: 4200,
+          kernelKey: 'grass_lod0',
+        },
+      ],
+      moundPatches: {},
+      grassMoundPatches: {},
+      terrainField: {
+        width: 8,
+        height: 8,
+        originUE: [0, 0, 0],
+        extentUE: [400, 400, 1000],
+        heightOffset: 32768,
+        cachedPosZ: 0,
+        cellStepCm: 50,
+        placementJitter: 1,
+        scaleMin: 0.8,
+        scaleMax: 1.2,
+        scaleZMin: 0.8,
+        scaleZMax: 1.2,
+        startCullCm: 18000,
+        endCullCm: 22000,
+        imageIndex: 0,
+      },
+      nativeKernels: {
+        shaderSourcesEncoding: 'deflate-raw-json',
+        shaderSourcesBufferView: 1,
+        kernels: {
+          grass_lod0: {
+            key: 'grass_lod0',
+            kind: 0,
+            shadingMode: 6,
+            blendMode: 1,
+            twoSided: true,
+            castsShadow: false,
+            alphaCutoff: 0.3333,
+            uVec4Count: 1,
+            featureFlags: 0,
+            slotFixupMask: 0,
+            paramsBufferView: 2,
+            paramsFloatCount: 4,
+            slots: [{ slot: 0, texKind: 0, samplerFlags: 7, textureIndex: 0 }],
+          },
+        },
+      },
+    }
+    const mockImageData = { width: 8, height: 8, data: new Uint8ClampedArray(terrainBytes) }
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext() {
+          return {
+            imageSmoothingEnabled: false,
+            globalCompositeOperation: 'copy',
+            drawImage: vi.fn(),
+            getImageData: () => mockImageData,
+          }
+        }
+      }
+    )
+    const scene = new Group()
+    scene.add(flowerBlueProto, grassLod0)
+    mocks.parseAsync.mockResolvedValue({
+      scene,
+      parser: {
+        json: {
+          extras: { homeGrass: extras },
+          images: [{ bufferView: 3, mimeType: 'image/webp' }],
+        },
+        getDependency: vi.fn(async (type: string, index: number) => {
+          if (type === 'mesh') return index === 0 ? flowerBlueProto : grassLod0
+          if (type === 'bufferView') {
+            if (index === 1) return compressedSources
+            if (index === 2) return paramsBuf
+            if (index === 3) return terrainBytes.buffer
+          }
+          if (type === 'texture') return tex
+          throw new Error(`Unexpected ${type}:${index}`)
+        }),
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new ArrayBuffer(8),
+      }))
+    )
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 8, height: 8, close: vi.fn() }))
+    )
+
+    // Use a scale-compensated furniture ID scaled asymmetrically so changing compensationSizes shifts its OBB.
+    let compSizeX = 100
+    const itemInfoRevision = ref(0)
+    const items = ref<readonly AppItem[]>([
+      makeAppItem({
+        internalId: 'scaled-mound',
+        gameId: SCALE_RENDER_COMPENSATION_X_GAME_IDS[0],
+        x: 0,
+        y: 0,
+        z: 0,
+        extra: { Scale: { X: 2, Y: 1, Z: 1 }, AttachID: 0 },
+      }),
+    ])
+    const invalidate = vi.fn()
+
+    const scope = effectScope()
+    const state = scope.run(() =>
+      useHomeGrass({
+        enabled: ref(true),
+        shadingQuality: ref<ShadingQuality>('original'),
+        antialias: ref(true),
+        items,
+        terrainEnabled: ref(true),
+        webgpuActive: ref(true),
+        itemInfoRevision,
+        getItemInfo: () => ({
+          size: [100, 100, 60],
+          compensationSizes: { sizeX: compSizeX, sizeY: 100 },
+        }),
+        invalidate,
+      })
+    )!
+
+    await vi.waitFor(() => {
+      expect(state.webgpuGrassPayload.value?.terrainField?.data).toBeDefined()
+    })
+    const beforeMask = new Uint8Array(state.webgpuGrassPayload.value!.terrainField!.data)
+
+    // Async model bounds arrive with wider compensationSizes.sizeX -> shifts OBB -> must re-rasterize.
+    compSizeX = 360
+    itemInfoRevision.value++
+    await nextTick()
+    const afterMask = state.webgpuGrassPayload.value!.terrainField!.data
+    expect(Array.from(afterMask)).not.toEqual(Array.from(beforeMask))
 
     scope.stop()
   })

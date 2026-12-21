@@ -31,21 +31,102 @@ export const homeEnvironmentSHSigns = [1, 1, 1, -1, -1, 1, 1, -1, 1] as const
 // combined with S_NHNature_Grass_03 3D island turf.
 export const homeTerrainReflectionAlbedo = [0.048, 0.078, 0.016] as const
 
-// Uniform radiance/exposure unit divisor aligning unscaled UE5 CLFS_BaseLightMuti
-// scene light units to BuildingMomo's sky dome, clouds, fog, water caustics, and
-// emissive scale. Scene directional and SH probe lights divide by this factor and
-// exposure multiplies by it, while scene.environmentIntensity stays un-divided so
-// PBR metallic IBL and sampleEnvironmentTint keep their calibrated 1.0x scale.
-export const HOME_LIGHT_UNIT_SCALE = 2.4
+// Native 1:1 UE5 physical radiance/exposure unit scale shared across direct sun,
+// sky SH probe, specular IBL (scene.environmentIntensity), emissive, sky dome,
+// clouds, fog, and water.
+export const HOME_LIGHT_UNIT_SCALE = 1
+
+/** UE5-X6 DiffuseIndirectComposite.usf PaperCharacterIndirectLightingFactor (bit7 == 1). */
+export const HOME_PAPER_CHAR_INDIRECT_SCALE = 0.45
+
+/** UE5-X6 fuses M_CLFS_MasterMat (CLFS_BaseLightMuti) inline into DeferredLightPixelMain:
+ * environment pixels (GBufferB.a bit7 == 0) take the unclamped multiplier (4.2x at noon),
+ * while PaperCharacter pixels (bit7 == 1) saturate to 1.0x via add_sat. Returns the scale
+ * factor converting environment sun intensity down to PaperCharacter sun intensity. */
+export function computeHomePaperCharSunScale(multiply: number): number {
+  return multiply > 1 ? 1 / multiply : 1
+}
+
+/** UE5-X6 LightingChannel 1 character fill light scale (frame96039 eid 10873):
+ * 1.10 at midday (dayWeight = 1) tapering to 0.165 at midnight (dayWeight = 0). */
+export function computeHomePaperCharFillScale(dayWeight: number): number {
+  const w = Math.max(0, Math.min(1, dayWeight))
+  return 1.1 * (0.15 + 0.85 * w)
+}
+
+// Horizontal dipole azimuth of the baked T_WorldBase_Midday SH in editor world space.
+const SOURCE_SH_DIPOLE_AZIMUTH = (() => {
+  const lx =
+    0.2126 * homeEnvironmentSH[3][0] * homeEnvironmentSHSigns[3] +
+    0.7152 * homeEnvironmentSH[3][1] * homeEnvironmentSHSigns[3] +
+    0.0722 * homeEnvironmentSH[3][2] * homeEnvironmentSHSigns[3]
+  const ly =
+    0.2126 * homeEnvironmentSH[1][0] * homeEnvironmentSHSigns[1] +
+    0.7152 * homeEnvironmentSH[1][1] * homeEnvironmentSHSigns[1] +
+    0.0722 * homeEnvironmentSH[1][2] * homeEnvironmentSHSigns[1]
+  return Math.atan2(ly, lx)
+})()
+
+// Outdoor multi-bounce Lumen GI smooths the baked sky cubemap's east-west horizontal dipole.
+const HOME_SH_HORIZONTAL_ANISOTROPY = 0.15
+
+/** Rotates signed source sky SH around +Z so its horizontal dipole aligns with sunDirectionWorld.xy
+ * while keeping zonal bands (L00, L10, L20 — hence +Z upward irradiance) mathematically invariant. */
+export function buildAlignedHomeSkySH(
+  skyColor: readonly [number, number, number],
+  sunDirectionWorld: readonly [number, number, number]
+): [number, number, number][] {
+  const horizLen = Math.hypot(sunDirectionWorld[0], sunDirectionWorld[1])
+  const theta =
+    horizLen > 1e-4
+      ? Math.atan2(sunDirectionWorld[1], sunDirectionWorld[0]) - SOURCE_SH_DIPOLE_AZIMUTH
+      : 0
+  const ct = Math.cos(theta)
+  const st = Math.sin(theta)
+  const c2 = Math.cos(2 * theta)
+  const s2 = Math.sin(2 * theta)
+
+  const signed = homeEnvironmentSH.map((coeff, i) => {
+    const s = homeEnvironmentSHSigns[i]!
+    return [coeff[0] * s, coeff[1] * s, coeff[2] * s] as [number, number, number]
+  })
+
+  const out: [number, number, number][] = signed.map((c) => [
+    c[0] * skyColor[0],
+    c[1] * skyColor[1],
+    c[2] * skyColor[2],
+  ])
+
+  const k = HOME_SH_HORIZONTAL_ANISOTROPY
+  for (let c = 0; c < 3; c++) {
+    const sc = skyColor[c]! * k
+    const s1 = signed[1]![c]!
+    const s3 = signed[3]![c]!
+    const s4 = signed[4]![c]!
+    const s5 = signed[5]![c]!
+    const s7 = signed[7]![c]!
+    const s8 = signed[8]![c]!
+
+    out[3]![c] = (s3 * ct - s1 * st) * sc
+    out[1]![c] = (s3 * st + s1 * ct) * sc
+    out[7]![c] = (s7 * ct - s5 * st) * sc
+    out[5]![c] = (s7 * st + s5 * ct) * sc
+    out[4]![c] = (s4 * c2 + s8 * s2) * sc
+    out[8]![c] = (s8 * c2 - s4 * s2) * sc
+  }
+
+  return out
+}
 
 // Open-sky Lumen SkyVisibility (1.0 day, 0.94 night) paired with universal AOMultiBounce on crevices.
 export function homeSkyVisibility(dayWeight: number): number {
   return dayWeight + 0.94 * (1 - dayWeight)
 }
 
-// UE5 PC Shipping Lumen outdoor SkyAtmosphere diffuse GI boost alongside TOD_SkyLight.
+// Outdoor Lumen diffuse GI ratio vs pure T_WorldBase_Midday SkyLight SH
+// (verified against live UE5 RenderDoc eid 11403 DiffuseIndirectComposite: ~1.10x day, 1.00x night).
 export function homeLumenSkyBoost(dayWeight: number): number {
-  return 1.72 - 0.32 * (1 - dayWeight)
+  return 1 + 0.1 * dayWeight
 }
 
 // Upward (+Z) unit irradiance of the unscaled source sky SH (Three.js getIrradianceAt((0,0,1))).
@@ -57,15 +138,15 @@ const RAW_SKY_UP_IRRADIANCE: HomeTodColor = [0, 1, 2].map(
 ) as HomeTodColor
 
 // Viewport metering weights approximating UE5 AEM_Histogram + EM_Mask across
-// sunlit meadow/props and horizon sky fog under full CLFS_BaseLightMuti sun
-// irradiance, landing directly on ExposureCurve_NikkiHome with zero EV fudge.
-const GROUND_METER_WEIGHT = 0.2
-const HORIZON_METER_WEIGHT = 0.1
+// sunlit meadow/props (under unclamped CLFS_BaseLightMuti) and horizon sky fog,
+// landing Midday (~0.661) and Midnight (~1.86..2.03) directly on ExposureCurve_NikkiHome.
+const GROUND_METER_WEIGHT = 0.015
+const HORIZON_METER_WEIGHT = 0.36
 
 export function computeHomeMeteringAvgLum(sample: HomeTodSample): number {
   const sunCos = Math.max(0, sample.sunDirectionWorld[2])
   const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
-  const effectiveSunIntensity = sample.sunIntensity * sample.sunIntensityMultiply
+  const effectiveSunIntensity = sample.sunIntensity * Math.max(sample.sunIntensityMultiply, 0)
   const effectiveSkyIntensity =
     sample.skyIntensity * homeLumenSkyBoost(dayWeight) * homeSkyVisibility(dayWeight)
   const eR =
@@ -87,15 +168,4 @@ export function computeHomeMeteringAvgLum(sample: HomeTodSample): number {
       0.7152 * (fog[1] + secondFog[1]) +
       0.0722 * (fog[2] + secondFog[2]))
   return Math.max(1e-6, GROUND_METER_WEIGHT * eHorizOverPi + HORIZON_METER_WEIGHT * horizonLum)
-}
-
-/** Night scene illumination lift applied to lights/IBL rather than toneMappingExposure,
- * preserving calibrated night prop/terrain luminance without over-brightening the sky dome. */
-export function homeNightLightLift(sample: HomeTodSample): number {
-  const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
-  const nightWeight = 1 - dayWeight
-  if (nightWeight <= 0) return 1
-  const ev100 = Math.log2(computeHomeMeteringAvgLum(sample) / 0.18)
-  const earlyNightFill = Math.max(0, Math.min(1, (-ev100 - 0.9) / 1.1))
-  return 1 + 0.3 * earlyNightFill * nightWeight
 }

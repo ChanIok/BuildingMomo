@@ -1,14 +1,19 @@
 import { computed, markRaw, onScopeDispose, shallowRef, watch, type Ref } from 'vue'
 import {
+  ClampToEdgeWrapping,
+  DataArrayTexture,
   DoubleSide,
   Group,
   InstancedMesh,
+  LinearFilter,
   LinearMipmapLinearFilter,
   Matrix4,
   Mesh,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
+  NearestFilter,
   NoColorSpace,
+  RepeatWrapping,
   ShaderChunk,
   SRGBColorSpace,
   Texture,
@@ -27,27 +32,299 @@ import {
   applyShadingQuality,
   type ShadingQuality,
 } from '@nuan5-pro/render'
-import { matrixTransform } from '@/lib/transform/matrixTransform'
+import { matrixTransform, resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
+import {
+  applyScaleRenderCompensationToWorldMatrixInPlace,
+  type ScaleCompensationSizes,
+} from '@/lib/transform/scaleRenderCompensation'
 import {
   hasActiveRenderContext,
   prepareSceneObject,
 } from '@/composables/renderer/useFurnitureRender'
+import type { HomeGrassDistancePreference } from '@/stores/settingsStore'
 import type { AppItem } from '@/types/editor'
 
 // Protected static asset under stable path; Cloudflare Functions gates it alongside home-terrain.glb.
-export const HOME_GRASS_URL = import.meta.env.BASE_URL + 'assets/terrain/home-grass.glb?v=6'
+export const HOME_GRASS_URL = import.meta.env.BASE_URL + 'assets/terrain/home-grass.glb?v=9'
+
+export interface HomeGrassDistanceTierConfig {
+  readonly lodRanges: readonly [
+    readonly [number, number],
+    readonly [number, number],
+    readonly [number, number],
+  ]
+  readonly startCullCm: number
+  readonly endCullCm: number
+}
+
+export const HOME_GRASS_DISTANCE_CONFIGS: Readonly<
+  Record<Exclude<HomeGrassDistancePreference, 'off'>, HomeGrassDistanceTierConfig>
+> = {
+  standard: {
+    lodRanges: [
+      [0, 3800],
+      [3800, 8000],
+      [8000, 12500],
+    ],
+    startCullCm: 10000,
+    endCullCm: 12500,
+  },
+  far: {
+    lodRanges: [
+      [0, 4200],
+      [4200, 9500],
+      [9500, 22000],
+    ],
+    startCullCm: 18000,
+    endCullCm: 22000,
+  },
+  ultra: {
+    lodRanges: [
+      [0, 4500],
+      [4500, 10500],
+      [10500, 48000],
+    ],
+    startCullCm: 42000,
+    endCullCm: 48000,
+  },
+}
+
+export interface GrassFlattenItemInfo {
+  readonly size: readonly [number, number, number]
+  readonly categoryId?: number
+  readonly compensationSizes?: ScaleCompensationSizes
+}
+
+export interface GrassItemInfoCache {
+  get(gameId: number): GrassFlattenItemInfo | null
+  clear(): void
+  readonly size: number
+}
+
+/** Per-gameId cache avoiding repeated geometry/bounds resolution across thousands of placed items. */
+export function createGrassItemInfoCache(
+  resolve: (gameId: number) => GrassFlattenItemInfo | null
+): GrassItemInfoCache {
+  const entries = new Map<number, GrassFlattenItemInfo | null>()
+  return {
+    get(gameId: number): GrassFlattenItemInfo | null {
+      if (entries.has(gameId)) return entries.get(gameId) ?? null
+      const resolved = resolve(gameId)
+      entries.set(gameId, resolved)
+      return resolved
+    },
+    clear() {
+      entries.clear()
+    },
+    get size() {
+      return entries.size
+    },
+  }
+}
+
+/** Above this item count, post-initial terrain grass flattening re-rasterization runs in an idle slice. */
+export const DEFERRED_TERRAIN_FLATTEN_ITEM_THRESHOLD = 256
+
+export interface GrassFlattenObb {
+  readonly internalId: string
+  readonly gameId: number
+  readonly cx: number
+  readonly cy: number
+  readonly ux: number
+  readonly uy: number
+  readonly vx: number
+  readonly vy: number
+  readonly hx: number
+  readonly hy: number
+  readonly aabbMinX: number
+  readonly aabbMaxX: number
+  readonly aabbMinY: number
+  readonly aabbMaxY: number
+  readonly minZ: number
+  readonly maxZ: number
+}
+
+export type HomeGrassSlotFallbackKind = 0 | 1 | 2 | 3 | 4 | 5
+
+export interface HomeGrassCompiledSlotDesc {
+  texKind: 0 | 1 | 2
+  samplerFlags: number
+  fallbackKind?: HomeGrassSlotFallbackKind
+}
+
+export interface HomeGrassCompiledKernelSpec {
+  key: string
+  kind: 0 | 1 | 2
+  shadingMode: number
+  uVec4Count: number
+  slots: readonly HomeGrassCompiledSlotDesc[]
+  featureFlags: number
+  wgsl: string
+  clipWgsl?: string
+  vsWgsl?: string
+}
+
+export interface HomeGrassKernelSlotInput {
+  readonly texture: Texture | DataArrayTexture | null | undefined
+  readonly srgb: boolean
+  readonly wrapU: boolean
+  readonly wrapV: boolean
+  readonly texKind: 0 | 1 | 2
+  readonly fixup: 0 | 1 | 2 | 3
+  readonly fallbackKind?: HomeGrassSlotFallbackKind
+}
+
+export interface HomeGrassKernelInput {
+  readonly kernel: HomeGrassCompiledKernelSpec
+  readonly paramFloats: Float32Array
+  readonly slots: readonly HomeGrassKernelSlotInput[]
+  readonly fixupMask: number
+  readonly alphaCutoff: number
+  readonly twoSided: boolean
+  readonly blendMode?: 0 | 1 | 2 | 3
+  readonly castsShadow?: boolean
+  readonly shadingModeOverride?: number
+  readonly arrayLayer?: number
+}
+
+export interface HomeGrassLodMeshInput {
+  readonly geometry: BufferGeometry
+  readonly kernelKey: string
+  readonly minDistCm: number
+  readonly maxDistCm: number
+}
+
+export interface HomeGrassTerrainFieldInput {
+  readonly data: Uint8Array
+  readonly width: number
+  readonly height: number
+  readonly origin: readonly [number, number, number]
+  readonly extent: readonly [number, number, number]
+  readonly heightOffset?: number
+  readonly cachedPosZ?: number
+  readonly cellStepCm: number
+  readonly placementJitter?: number
+  readonly startCullCm: number
+  readonly endCullCm: number
+  readonly scaleMin: number
+  readonly scaleMax: number
+  readonly scaleZMin?: number
+  readonly scaleZMax?: number
+  readonly alignToSurface?: boolean
+  readonly randomRotation?: boolean
+  readonly flipY?: boolean
+}
+
+export interface HomeGrassMoundBatchInput {
+  readonly id?: string
+  readonly geometry: BufferGeometry
+  readonly kernelKey: string
+  readonly instances: Float32Array
+  readonly instanceCount?: number
+  readonly version?: number
+  readonly minDistCm?: number
+  readonly fadeStartCm: number
+  readonly fadeEndCm: number
+  readonly boundingRadiusCm?: number
+  readonly customDataByte?: number
+  readonly visible: boolean
+}
+
+export interface HomeGrassPayload {
+  readonly terrainEnabled: boolean
+  readonly terrainField?: HomeGrassTerrainFieldInput | null
+  readonly grassLods: readonly HomeGrassLodMeshInput[]
+  readonly moundBatches?: readonly HomeGrassMoundBatchInput[]
+  readonly kernels: Readonly<Record<string, HomeGrassKernelInput>>
+  readonly excludeBoxes?: Float32Array | null
+}
 
 export interface HomeGrassPrototypeSpec {
   kind: string
   meshIndex: number
   fadeStartCm: number
   fadeEndCm: number
+  kernelKey?: string
+}
+
+export interface HomeGrassLodPrototypeSpec {
+  kind: string
+  lod: number
+  meshIndex: number
+  minDistCm: number
+  maxDistCm: number
+  kernelKey: string
+  triangles?: number
+  vertices?: number
+}
+
+export interface HomeGrassTerrainFieldSpec {
+  imageIndex: number
+  width: number
+  height: number
+  encoding: string
+  originUE: [number, number, number]
+  extentUE: [number, number, number]
+  cachedPosZ?: number
+  heightOffset?: number
+  cellStepCm: number
+  placementJitter?: number
+  startCullCm: number
+  endCullCm: number
+  scaleMin: number
+  scaleMax: number
+  scaleZMin?: number
+  scaleZMax?: number
+  alignToSurface?: boolean
+  randomRotation?: boolean
+}
+
+export interface HomeGrassNativeSlotSpec {
+  slot: number
+  texKind: 0 | 1 | 2
+  samplerFlags: number
+  fallbackKind?: number
+  fixupCode?: number
+  textureIndex: number
+  arrayTextureIndices?: number[]
+  nearest?: boolean
+  noMipmaps?: boolean
+  uePath?: string
+}
+
+export interface HomeGrassNativeKernelSpec {
+  key: string
+  uePath?: string
+  kind: 0 | 1 | 2
+  shadingMode: number
+  blendMode: 0 | 1 | 2 | 3
+  twoSided: boolean
+  castsShadow: boolean
+  alphaCutoff: number
+  uVec4Count: number
+  featureFlags: number
+  slotFixupMask: number
+  paramsBufferView: number
+  paramsFloatCount: number
+  arrayLayer?: number
+  slots: HomeGrassNativeSlotSpec[]
+}
+
+export interface HomeGrassNativeKernelsExtras {
+  shaderSourcesEncoding: string
+  shaderSourcesBufferView: number
+  shaderSourcesUncompressedBytes?: number
+  kernels: Record<string, HomeGrassNativeKernelSpec>
 }
 
 export interface HomeGrassExtras {
   version: 2
   prototypes: HomeGrassPrototypeSpec[]
+  grassPrototypes?: HomeGrassLodPrototypeSpec[]
+  terrainField?: HomeGrassTerrainFieldSpec
   moundPatches: Record<string, { bufferView: number; count: number }>
+  grassMoundPatches?: Record<string, { bufferView: number; count: number }>
+  nativeKernels?: HomeGrassNativeKernelsExtras
 }
 
 export interface DecodedMoundPatch {
@@ -70,6 +347,13 @@ export interface UseHomeGrassOptions {
   shadingQuality: Ref<ShadingQuality>
   antialias: Ref<boolean>
   items: Ref<readonly AppItem[]>
+  terrainEnabled?: Ref<boolean>
+  grassDistance?: Ref<HomeGrassDistancePreference>
+  webgpuActive?: Ref<boolean>
+  suspended?: Ref<boolean>
+  suspendedItemIds?: Ref<ReadonlySet<string> | null>
+  getItemInfo?: (gameId: number) => GrassFlattenItemInfo | null
+  itemInfoRevision?: Ref<number>
   invalidate: () => void
 }
 
@@ -86,14 +370,69 @@ interface MoundPrimitiveSlot {
   capacity: number
 }
 
+interface NativeShaderSourceBlob {
+  wgsl?: string
+  vsWgsl?: string
+  clipWgsl?: string
+  glsl?: string
+  vsGlsl300?: string
+  clipGlsl?: string
+}
+
+interface NativeMoundBufferSlot {
+  id: string
+  geometry: BufferGeometry
+  kernelKey: string
+  minDistCm: number
+  fadeStartCm: number
+  fadeEndCm: number
+  instances: Float32Array
+  capacity: number
+  instanceCount: number
+  version: number
+}
+
+interface NativeGrassMoundLodSpec {
+  id: string
+  geometry: BufferGeometry
+  kernelKey: string
+  minDistCm: number
+  fadeStartCm: number
+  fadeEndCm: number
+}
+
+interface LoadedNativeGrassState {
+  kernels: Readonly<Record<string, HomeGrassKernelInput>>
+  terrainField: HomeGrassTerrainFieldInput | null
+  activeTerrainData: Uint8Array | null
+  lastFlattenSnapshot: Float64Array | null
+  grassLods: readonly HomeGrassLodMeshInput[]
+  flowerBatchSlots: Array<NativeMoundBufferSlot | null>
+  grassMoundInstances: Float32Array
+  grassMoundCapacity: number
+  grassMoundCount: number
+  grassMoundVersion: number
+  grassMoundBatchSpecs: readonly NativeGrassMoundLodSpec[]
+  emittedOnce: boolean
+  lastTerrainEnabled: boolean
+  lastGrassDistance: HomeGrassDistancePreference
+  lastFlowerSuspended: boolean
+  lastGrassSuspended: boolean
+}
+
 interface LoadedMoundRuntime {
   extras: HomeGrassExtras
   moundPatches: Map<string, DecodedMoundPatch>
+  grassMoundPatches: Map<string, DecodedMoundPatch>
   root: Group
   moundCamUniform: { value: Vector3 }
   moundSlots: MoundPrimitiveSlot[][]
   preparedKinds: Set<number>
-  hasActiveMounds: boolean
+  activeFlowerItemIds: Set<string>
+  activeGrassMoundItemIds: Set<string>
+  hasActiveFlowerMounds: boolean
+  hasActiveGrassMounds: boolean
+  native: LoadedNativeGrassState | null
   ownedMaterials: Set<Material>
   ownedGeometries: Set<BufferGeometry>
   ownedTextures: Set<Texture>
@@ -102,6 +441,90 @@ interface LoadedMoundRuntime {
 
 const MOUND_PERF_FADE_SCALE = 0.85
 const MOUND_RECORD_BYTES = 20
+const MOUND_ROW_MAJOR_FLOATS = 12
+const SLOT_SAMPLER_WRAP_U = 1 << 0
+const SLOT_SAMPLER_WRAP_V = 1 << 1
+const SLOT_SAMPLER_SRGB = 1 << 2
+// Category IDs from building-momo-furniture.json: 6001 = Potted Plant (盆栽), 6002 = Tree (树木).
+const GRASS_FLATTEN_TREE_CATEGORIES = new Set([6001, 6002])
+const GRASS_FLATTEN_TREE_MIN_HEIGHT_CM = 300
+const GRASS_FLATTEN_TREE_MAX_HALF_EXTENT_CM = 80
+const GRASS_FLATTEN_ABOVE_TERRAIN_CM = 75
+const GRASS_FLATTEN_BELOW_TERRAIN_CM = 20
+const GRASS_FLATTEN_MOUND_BELOW_CM = 35
+const GRASS_FLATTEN_MOUND_CULL_THRESHOLD = 0.18
+const GRASS_FLATTEN_MOUND_OVERLAP_SLACK_CM = 150
+const GRASS_FLATTEN_INNER_CM = -20
+const GRASS_FLATTEN_OUTER_CM = 65
+const GRASS_FLATTEN_SPAN_CM = GRASS_FLATTEN_OUTER_CM - GRASS_FLATTEN_INNER_CM
+const GRASS_FLATTEN_MARGIN_CM = 70
+const GRASS_FLATTEN_SNAPSHOT_STRIDE = 16
+const ITEM_GEOMETRY_SIGNATURE_STRIDE = 10
+
+interface ItemGeometrySignature {
+  readonly length: number
+  readonly ids: string[]
+  readonly values: Float64Array
+}
+
+function captureItemGeometrySignature(items: readonly AppItem[]): ItemGeometrySignature {
+  const length = items.length
+  const ids = new Array<string>(length)
+  const values = new Float64Array(length * ITEM_GEOMETRY_SIGNATURE_STRIDE)
+  for (let i = 0; i < length; i++) {
+    const item = items[i]!
+    const scale = item.extra?.Scale
+    ids[i] = item.internalId
+    const off = i * ITEM_GEOMETRY_SIGNATURE_STRIDE
+    values[off] = item.gameId
+    values[off + 1] = item.x
+    values[off + 2] = item.y
+    values[off + 3] = item.z
+    values[off + 4] = item.rotation.x ?? 0
+    values[off + 5] = item.rotation.y ?? 0
+    values[off + 6] = item.rotation.z ?? 0
+    values[off + 7] = resolvePositiveScaleAxis(scale?.X)
+    values[off + 8] = resolvePositiveScaleAxis(scale?.Y)
+    values[off + 9] = resolvePositiveScaleAxis(scale?.Z)
+  }
+  return { length, ids, values }
+}
+
+function matchesItemGeometrySignature(
+  sig: ItemGeometrySignature | null,
+  items: readonly AppItem[]
+): boolean {
+  if (!sig || sig.length !== items.length) return false
+  const { ids, values } = sig
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    if (ids[i] !== item.internalId) return false
+    const scale = item.extra?.Scale
+    const off = i * ITEM_GEOMETRY_SIGNATURE_STRIDE
+    if (
+      values[off] !== item.gameId ||
+      values[off + 1] !== item.x ||
+      values[off + 2] !== item.y ||
+      values[off + 3] !== item.z ||
+      values[off + 4] !== (item.rotation.x ?? 0) ||
+      values[off + 5] !== (item.rotation.y ?? 0) ||
+      values[off + 6] !== (item.rotation.z ?? 0) ||
+      values[off + 7] !== resolvePositiveScaleAxis(scale?.X) ||
+      values[off + 8] !== resolvePositiveScaleAxis(scale?.Y) ||
+      values[off + 9] !== resolvePositiveScaleAxis(scale?.Z)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+const GRASS_MOUND_LOD_RANGES: readonly (readonly [number, number])[] = [
+  [0, 4200],
+  [4200, 9500],
+  [9500, 15000],
+]
+const GRASS_MOUND_FINAL_FADE_BAND_CM = 2000
+const DEFAULT_COMPENSATION_SIZES: ScaleCompensationSizes = { sizeX: 100, sizeY: 100 }
 const DIRECT_CALL =
   'RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );'
 
@@ -390,6 +813,260 @@ export function generateCoveragePreservingMipChain(
   return levels
 }
 
+function toUint8Array(raw: ArrayBuffer | ArrayBufferView): Uint8Array {
+  if (raw instanceof Uint8Array) return raw
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+  return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+}
+
+function toFloat32Array(raw: ArrayBuffer | ArrayBufferView, floatCount: number): Float32Array {
+  const targetLen = Math.max(0, floatCount)
+  const out = new Float32Array(targetLen)
+  const bytes = toUint8Array(raw)
+  const copyBytes = Math.min(bytes.byteLength, targetLen * 4)
+  if (copyBytes <= 0) return out
+  const aligned = new ArrayBuffer(copyBytes)
+  new Uint8Array(aligned).set(bytes.subarray(0, copyBytes))
+  out.set(new Float32Array(aligned, 0, Math.floor(copyBytes / 4)))
+  return out
+}
+
+/** Decompresses a raw DEFLATE stream (RFC 1951) using the Web Streams API. */
+export async function inflateDeflateRaw(bytes: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream("deflate-raw") is not available')
+  }
+  const stream = new DecompressionStream('deflate-raw')
+  const writer = stream.writable.getWriter()
+  const writePromise = writer.write(bytes as BufferSource).then(() => writer.close())
+
+  const chunks: Uint8Array[] = []
+  let totalLength = 0
+  const reader = stream.readable.getReader()
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (value) {
+        chunks.push(value)
+        totalLength += value.byteLength
+      }
+    }
+    await writePromise
+  } finally {
+    reader.releaseLock()
+  }
+
+  const out = new Uint8Array(totalLength)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+/** Extracts tightly packed RGBA8 pixel bytes from any image/canvas/typed-pixel source (including NPOT). */
+export function extractImageRgbaBytes(
+  source: unknown
+): { width: number; height: number; data: Uint8Array } | null {
+  if (!source || typeof source !== 'object') return null
+
+  const typed = source as { width?: unknown; height?: unknown; data?: unknown }
+  if (typed.data && ArrayBuffer.isView(typed.data)) {
+    const width = Number(typed.width) || 0
+    const height = Number(typed.height) || 0
+    const expected = width * height * 4
+    if (width <= 0 || height <= 0 || typed.data.byteLength < expected) return null
+    const view = toUint8Array(typed.data)
+    const copy = new Uint8Array(expected)
+    copy.set(view.subarray(0, expected))
+    return { width, height, data: copy }
+  }
+
+  const canvasSource = source as CanvasImageSource & {
+    naturalWidth?: unknown
+    naturalHeight?: unknown
+    width?: unknown
+    height?: unknown
+  }
+  let width = 0
+  let height = 0
+  if (typeof canvasSource.naturalWidth === 'number') {
+    width = canvasSource.naturalWidth || Number(canvasSource.width) || 0
+    height = Number(canvasSource.naturalHeight) || Number(canvasSource.height) || 0
+  } else {
+    width = Number(canvasSource.width) || 0
+    height = Number(canvasSource.height) || 0
+  }
+  if (width <= 0 || height <= 0) return null
+
+  let ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(width, height)
+    ctx = canvas.getContext('2d', { willReadFrequently: true })
+  } else if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    ctx = canvas.getContext('2d', { willReadFrequently: true })
+  }
+  if (!ctx) return null
+
+  ctx.imageSmoothingEnabled = false
+  ctx.globalCompositeOperation = 'copy'
+  ctx.drawImage(canvasSource, 0, 0, width, height)
+  const imageData = ctx.getImageData(0, 0, width, height)
+  const expected = width * height * 4
+  const data = new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, expected)
+  return { width, height, data }
+}
+
+/** 1-pass 4-neighbor RGB dilation into alpha=0 texels so 2D canvas premultiplication never
+ * introduces black cutout fringes on alpha-tested 2D array slices. */
+function dilateTransparentRgbOnce(rgba: Uint8Array, width: number, height: number): void {
+  const copy = new Uint8Array(rgba)
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width
+    for (let x = 0; x < width; x++) {
+      const dst = (rowOff + x) * 4
+      if (copy[dst + 3]! > 0) continue
+
+      let nCount = 0
+      let nr = 0
+      let ng = 0
+      let nb = 0
+      if (x > 0 && copy[dst - 1]! > 0) {
+        nr += copy[dst - 4]!
+        ng += copy[dst - 3]!
+        nb += copy[dst - 2]!
+        nCount++
+      }
+      if (x + 1 < width && copy[dst + 7]! > 0) {
+        nr += copy[dst + 4]!
+        ng += copy[dst + 5]!
+        nb += copy[dst + 6]!
+        nCount++
+      }
+      if (y > 0) {
+        const up = dst - width * 4
+        if (copy[up + 3]! > 0) {
+          nr += copy[up]!
+          ng += copy[up + 1]!
+          nb += copy[up + 2]!
+          nCount++
+        }
+      }
+      if (y + 1 < height) {
+        const dn = dst + width * 4
+        if (copy[dn + 3]! > 0) {
+          nr += copy[dn]!
+          ng += copy[dn + 1]!
+          nb += copy[dn + 2]!
+          nCount++
+        }
+      }
+      if (nCount > 0) {
+        rgba[dst] = Math.round(nr / nCount)
+        rgba[dst + 1] = Math.round(ng / nCount)
+        rgba[dst + 2] = Math.round(nb / nCount)
+      }
+    }
+  }
+}
+
+async function decodeImageBytesToRgba(
+  bytes: Uint8Array,
+  mimeType: string
+): Promise<{ width: number; height: number; data: Uint8Array } | null> {
+  if (typeof Blob === 'undefined') return null
+  const blob = new Blob([bytes as BlobPart], { type: mimeType || 'image/webp' })
+
+  if (typeof createImageBitmap === 'function') {
+    const bitmap = await createImageBitmap(blob, {
+      colorSpaceConversion: 'none',
+      premultiplyAlpha: 'none',
+    })
+    try {
+      return extractImageRgbaBytes(bitmap)
+    } finally {
+      if (typeof bitmap.close === 'function') bitmap.close()
+    }
+  }
+
+  if (
+    typeof Image !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    const objectUrl = URL.createObjectURL(blob)
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image()
+        el.onload = () => resolve(el)
+        el.onerror = () => reject(new Error('Failed to decode terrain field image'))
+        el.src = objectUrl
+      })
+      return extractImageRgbaBytes(img)
+    } finally {
+      URL.revokeObjectURL(objectUrl)
+    }
+  }
+
+  return null
+}
+
+/** Packs equal-sized RGBA8 slice buffers into a Three.js DataArrayTexture for WebGPU 2D-array slots. */
+export function buildDataArrayTextureFromSlices(
+  slices: readonly { width: number; height: number; data: Uint8Array }[],
+  options: {
+    name: string
+    srgb: boolean
+    wrapU: boolean
+    wrapV: boolean
+    nearest?: boolean
+    noMipmaps?: boolean
+    dilateTransparentEdges?: boolean
+  }
+): DataArrayTexture | null {
+  if (slices.length === 0) return null
+  const first = slices[0]!
+  const { width, height } = first
+  if (width <= 0 || height <= 0) return null
+
+  const sliceBytes = width * height * 4
+  const depth = slices.length
+  const packed = new Uint8Array(sliceBytes * depth)
+
+  for (let z = 0; z < depth; z++) {
+    const slice = slices[z]!
+    if (slice.width !== width || slice.height !== height || slice.data.byteLength < sliceBytes) {
+      return null
+    }
+    const dst = packed.subarray(z * sliceBytes, (z + 1) * sliceBytes)
+    dst.set(slice.data.subarray(0, sliceBytes))
+    if (options.dilateTransparentEdges) {
+      dilateTransparentRgbOnce(dst, width, height)
+    }
+  }
+
+  const tex = new DataArrayTexture(packed, width, height, depth)
+  tex.name = options.name
+  tex.flipY = false
+  tex.colorSpace = options.srgb ? SRGBColorSpace : NoColorSpace
+  tex.wrapS = options.wrapU ? RepeatWrapping : ClampToEdgeWrapping
+  tex.wrapT = options.wrapV ? RepeatWrapping : ClampToEdgeWrapping
+  tex.magFilter = options.nearest ? NearestFilter : LinearFilter
+  tex.minFilter = options.nearest
+    ? NearestFilter
+    : options.noMipmaps
+      ? LinearFilter
+      : LinearMipmapLinearFilter
+  tex.generateMipmaps = !options.noMipmaps
+  tex.needsUpdate = true
+  return tex
+}
+
 function extractBaseImagePixels(
   source: CanvasImageSource
 ): { width: number; height: number; data: Uint8ClampedArray } | null {
@@ -586,6 +1263,390 @@ export function buildMoundInstanceMatrix(
   out[offset + 15] = 1
 }
 
+/** Writes M_inst = (W * S) * T_tuft_three in row-major 3x4 order (12 floats per instance)
+ * matching HomeGrassMoundBatchInput.instances: [e0,e4,e8,e12, e1,e5,e9,e13, e2,e6,e10,e14]. */
+export function buildMoundInstanceMatrix3x4(
+  itemWorldMatrix: Matrix4,
+  x: number,
+  y: number,
+  z: number,
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+  scaleXY: number,
+  scaleZ: number,
+  out: Float32Array,
+  offset: number
+): void {
+  const m = itemWorldMatrix.elements
+
+  const m00 = m[0]!
+  const m10 = m[1]!
+  const m20 = m[2]!
+
+  const m01 = -m[4]!
+  const m11 = -m[5]!
+  const m21 = -m[6]!
+
+  const m02 = m[8]!
+  const m12 = m[9]!
+  const m22 = m[10]!
+
+  const m03 = m[12]!
+  const m13 = m[13]!
+  const m23 = m[14]!
+
+  const x2 = qx + qx
+  const y2 = qy + qy
+  const z2 = qz + qz
+  const xx = qx * x2
+  const xy = qx * y2
+  const xz = qx * z2
+  const yy = qy * y2
+  const yz = qy * z2
+  const zz = qz * z2
+  const wx = qw * x2
+  const wy = qw * y2
+  const wz = qw * z2
+
+  const r00 = (1 - (yy + zz)) * scaleXY
+  const r10 = (xy + wz) * scaleXY
+  const r20 = (xz - wy) * scaleXY
+
+  const r01 = (xy - wz) * scaleXY
+  const r11 = (1 - (xx + zz)) * scaleXY
+  const r21 = (yz + wx) * scaleXY
+
+  const r02 = (xz + wy) * scaleZ
+  const r12 = (yz - wx) * scaleZ
+  const r22 = (1 - (xx + yy)) * scaleZ
+
+  out[offset] = m00 * r00 + m01 * r10 + m02 * r20
+  out[offset + 1] = m00 * r01 + m01 * r11 + m02 * r21
+  out[offset + 2] = m00 * r02 + m01 * r12 + m02 * r22
+  out[offset + 3] = m00 * x + m01 * y + m02 * z + m03
+
+  out[offset + 4] = m10 * r00 + m11 * r10 + m12 * r20
+  out[offset + 5] = m10 * r01 + m11 * r11 + m12 * r21
+  out[offset + 6] = m10 * r02 + m11 * r12 + m12 * r22
+  out[offset + 7] = m10 * x + m11 * y + m12 * z + m13
+
+  out[offset + 8] = m20 * r00 + m21 * r10 + m22 * r20
+  out[offset + 9] = m20 * r01 + m21 * r11 + m22 * r21
+  out[offset + 10] = m20 * r02 + m21 * r12 + m22 * r22
+  out[offset + 11] = m20 * x + m21 * y + m22 * z + m23
+}
+
+/** Builds a world-space item matrix matching useModelMode's ScaleRenderCompensation behavior. */
+export function buildGrassItemWorldMatrix(
+  item: AppItem,
+  hasModelConfig: boolean,
+  info?: GrassFlattenItemInfo | null
+): Matrix4 {
+  const size = info?.size
+  const worldMatrix = matrixTransform.buildWorldMatrixFromItem(item, hasModelConfig, size)
+  const sizes =
+    info?.compensationSizes ??
+    (size ? { sizeX: size[0], sizeY: size[1] } : DEFAULT_COMPENSATION_SIZES)
+  applyScaleRenderCompensationToWorldMatrixInPlace(worldMatrix, item, sizes)
+  return worldMatrix
+}
+
+/** Projects an item's compensated box into an oriented 2D OBB + vertical interval
+ * in either world space (ySign = 1) or flipped source terrainField space (ySign = -1). */
+export function buildGrassFlattenObb(
+  item: AppItem,
+  info: GrassFlattenItemInfo,
+  ySign: 1 | -1
+): GrassFlattenObb | null {
+  const sizeX = info.size[0]
+  const sizeY = info.size[1]
+  const sizeZ = info.size[2]
+  if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return null
+
+  const scaleZ = resolvePositiveScaleAxis(item.extra?.Scale?.Z)
+  const isTallTree =
+    info.categoryId !== undefined &&
+    GRASS_FLATTEN_TREE_CATEGORIES.has(info.categoryId) &&
+    sizeZ * scaleZ > GRASS_FLATTEN_TREE_MIN_HEIGHT_CM
+
+  const worldMatrix = buildGrassItemWorldMatrix(item, false, info)
+  const e = worldMatrix.elements
+
+  // Local box is [-0.5, +0.5] x [-0.5, +0.5] x [0, +1.0]; center is P0 + 0.5 * Ez.
+  const cz = e[14]! + 0.5 * e[10]!
+  const hz = 0.5 * (Math.abs(e[2]!) + Math.abs(e[6]!) + Math.abs(e[10]!))
+  const minZ = cz - hz
+  const maxZ = cz + hz
+
+  const e0x = e[0]!
+  const e0y = ySign * e[1]!
+  const e1x = e[4]!
+  const e1y = ySign * e[5]!
+  const e2x = e[8]!
+  const e2y = ySign * e[9]!
+
+  const len0 = Math.hypot(e0x, e0y)
+  const len1 = Math.hypot(e1x, e1y)
+  const len2 = Math.hypot(e2x, e2y)
+
+  let ux = 1
+  let uy = 0
+  if (len0 >= len1 && len0 >= len2 && len0 > 1e-4) {
+    ux = e0x / len0
+    uy = e0y / len0
+  } else if (len1 >= len2 && len1 > 1e-4) {
+    ux = e1x / len1
+    uy = e1y / len1
+  } else if (len2 > 1e-4) {
+    ux = e2x / len2
+    uy = e2y / len2
+  }
+  const vx = -uy
+  const vy = ux
+
+  let hx =
+    0.5 *
+    (Math.abs(e0x * ux + e0y * uy) + Math.abs(e1x * ux + e1y * uy) + Math.abs(e2x * ux + e2y * uy))
+  let hy =
+    0.5 *
+    (Math.abs(e0x * vx + e0y * vy) + Math.abs(e1x * vx + e1y * vy) + Math.abs(e2x * vx + e2y * vy))
+
+  if (isTallTree) {
+    hx = Math.min(hx, GRASS_FLATTEN_TREE_MAX_HALF_EXTENT_CM)
+    hy = Math.min(hy, GRASS_FLATTEN_TREE_MAX_HALF_EXTENT_CM)
+  }
+  if (hx <= 0 && hy <= 0) return null
+
+  const cx = e[12]! + 0.5 * e[8]!
+  const cy = ySign * (e[13]! + 0.5 * e[9]!)
+  const aabbHalfX = Math.abs(ux) * hx + Math.abs(vx) * hy
+  const aabbHalfY = Math.abs(uy) * hx + Math.abs(vy) * hy
+
+  return {
+    internalId: item.internalId,
+    gameId: item.gameId,
+    cx,
+    cy,
+    ux,
+    uy,
+    vx,
+    vy,
+    hx,
+    hy,
+    aabbMinX: cx - aabbHalfX,
+    aabbMaxX: cx + aabbHalfX,
+    aabbMinY: cy - aabbHalfY,
+    aabbMaxY: cy + aabbHalfY,
+    minZ,
+    maxZ,
+  }
+}
+
+/** Evaluates smooth 2D OBB flatten factor in [0, 1] over signed distance [-20 cm .. +65 cm]. */
+function evaluateObbFlattenFactor(obb: GrassFlattenObb, px: number, py: number): number {
+  const relX = px - obb.cx
+  const relY = py - obb.cy
+  const localX = relX * obb.ux + relY * obb.uy
+  const localY = relX * obb.vx + relY * obb.vy
+
+  const dx = Math.abs(localX) - obb.hx
+  const dy = Math.abs(localY) - obb.hy
+  const outside = Math.hypot(dx > 0 ? dx : 0, dy > 0 ? dy : 0)
+  const inside = Math.min(dx < 0 ? -dx : 0, dy < 0 ? -dy : 0)
+  const signedDist = outside > 0 ? outside : -inside
+  if (signedDist >= GRASS_FLATTEN_OUTER_CM) return 1
+
+  const t = clamp01((signedDist - GRASS_FLATTEN_INNER_CM) / GRASS_FLATTEN_SPAN_CM)
+  return t * t * (3 - 2 * t)
+}
+
+/** Evaluates minimum OBB flatten factor across overlapping neighbor flatteners at tuft world (wx, wy, wz). */
+function evaluateMoundTuftFlatten(
+  flatteners: readonly GrassFlattenObb[],
+  wx: number,
+  wy: number,
+  wz: number
+): number {
+  let minFactor = 1
+  for (let i = 0; i < flatteners.length; i++) {
+    const f = flatteners[i]!
+    if (
+      f.minZ > wz + GRASS_FLATTEN_ABOVE_TERRAIN_CM ||
+      f.maxZ < wz - GRASS_FLATTEN_MOUND_BELOW_CM
+    ) {
+      continue
+    }
+    if (
+      wx < f.aabbMinX - GRASS_FLATTEN_OUTER_CM ||
+      wx > f.aabbMaxX + GRASS_FLATTEN_OUTER_CM ||
+      wy < f.aabbMinY - GRASS_FLATTEN_OUTER_CM ||
+      wy > f.aabbMaxY + GRASS_FLATTEN_OUTER_CM
+    ) {
+      continue
+    }
+    const factor = evaluateObbFlattenFactor(f, wx, wy)
+    if (factor < minFactor) {
+      minFactor = factor
+      if (minFactor < GRASS_FLATTEN_MOUND_CULL_THRESHOLD) return minFactor
+    }
+  }
+  return minFactor
+}
+
+function buildFlattenSnapshot(
+  items: readonly AppItem[],
+  getItemInfo: (gameId: number) => GrassFlattenItemInfo | null
+): Float64Array {
+  let count = 0
+  for (let i = 0; i < items.length; i++) {
+    if (getItemInfo(items[i]!.gameId)) count++
+  }
+  const snap = new Float64Array(count * GRASS_FLATTEN_SNAPSHOT_STRIDE)
+  let off = 0
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    const info = getItemInfo(item.gameId)
+    if (!info) continue
+    const scale = item.extra?.Scale
+    snap[off] = item.gameId
+    snap[off + 1] = item.x
+    snap[off + 2] = item.y
+    snap[off + 3] = item.z
+    snap[off + 4] = item.rotation.x ?? 0
+    snap[off + 5] = item.rotation.y ?? 0
+    snap[off + 6] = item.rotation.z ?? 0
+    snap[off + 7] = resolvePositiveScaleAxis(scale?.X)
+    snap[off + 8] = resolvePositiveScaleAxis(scale?.Y)
+    snap[off + 9] = resolvePositiveScaleAxis(scale?.Z)
+    snap[off + 10] = info.size[0]
+    snap[off + 11] = info.size[1]
+    snap[off + 12] = info.size[2]
+    snap[off + 13] = info.categoryId ?? -1
+    snap[off + 14] = info.compensationSizes?.sizeX ?? info.size[0]
+    snap[off + 15] = info.compensationSizes?.sizeY ?? info.size[1]
+    off += GRASS_FLATTEN_SNAPSHOT_STRIDE
+  }
+  return snap
+}
+
+function flattenSnapshotsEqual(a: Float64Array | null, b: Float64Array): boolean {
+  if (!a || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+/** Rasterizes oriented 2D furniture OBB footprints into the terrainField RGBA8 alpha channel
+ * (255 = full grass, 0 = culled under furniture interior, 1..254 = smooth perimeter press-down).
+ * Returns `baseData` directly (zero copy) when no ground-contacting item modifies any cell. */
+export function rasterizeTerrainFlattenMask(
+  field: Pick<
+    HomeGrassTerrainFieldInput,
+    'width' | 'height' | 'origin' | 'extent' | 'heightOffset' | 'cachedPosZ' | 'flipY'
+  >,
+  baseData: Uint8Array,
+  items: readonly AppItem[],
+  getItemInfo: (gameId: number) => GrassFlattenItemInfo | null
+): Uint8Array {
+  const { width, height, origin, extent } = field
+  if (width < 2 || height < 2 || items.length === 0) return baseData
+
+  const extX = extent[0]
+  const extY = extent[1]
+  if (extX <= 0 || extY <= 0) return baseData
+
+  const minSrcX = origin[0] - extX
+  const minSrcY = origin[1] - extY
+  const stepX = (2 * extX) / width
+  const stepY = (2 * extY) / height
+  const invStepX = 1 / stepX
+  const invStepY = 1 / stepY
+  const heightOffset = field.heightOffset ?? 32768
+  const cachedPosZ = field.cachedPosZ ?? 0
+  const ySign: 1 | -1 = field.flipY === false ? 1 : -1
+
+  let out: Uint8Array | null = null
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    const info = getItemInfo(item.gameId)
+    if (!info) continue
+
+    const obb = buildGrassFlattenObb(item, info, ySign)
+    if (!obb) continue
+
+    const ixMin = Math.max(
+      0,
+      Math.floor((obb.aabbMinX - GRASS_FLATTEN_MARGIN_CM - minSrcX) * invStepX)
+    )
+    const ixMax = Math.min(
+      width - 1,
+      Math.floor((obb.aabbMaxX + GRASS_FLATTEN_MARGIN_CM - minSrcX) * invStepX)
+    )
+    const iyMin = Math.max(
+      0,
+      Math.floor((obb.aabbMinY - GRASS_FLATTEN_MARGIN_CM - minSrcY) * invStepY)
+    )
+    const iyMax = Math.min(
+      height - 1,
+      Math.floor((obb.aabbMaxY + GRASS_FLATTEN_MARGIN_CM - minSrcY) * invStepY)
+    )
+    if (ixMin > ixMax || iyMin > iyMax) continue
+
+    for (let iy = iyMin; iy <= iyMax; iy++) {
+      const cellSrcY = minSrcY + (iy + 0.5) * stepY
+      const rowOffset = iy * width
+
+      for (let ix = ixMin; ix <= ixMax; ix++) {
+        const pxOff = (rowOffset + ix) * 4
+        const hU16 = (baseData[pxOff]! << 8) | baseData[pxOff + 1]!
+        if (hU16 === 0) continue
+
+        const terrainZ = hU16 - heightOffset + cachedPosZ
+        if (
+          obb.minZ > terrainZ + GRASS_FLATTEN_ABOVE_TERRAIN_CM ||
+          obb.maxZ < terrainZ - GRASS_FLATTEN_BELOW_TERRAIN_CM
+        ) {
+          continue
+        }
+
+        const cellSrcX = minSrcX + (ix + 0.5) * stepX
+        const smooth = evaluateObbFlattenFactor(obb, cellSrcX, cellSrcY)
+        if (smooth >= 1) continue
+
+        const alphaByte = Math.round(smooth * 255)
+        if (alphaByte >= 255) continue
+
+        if (!out) out = new Uint8Array(baseData)
+        if (alphaByte < out[pxOff + 3]!) {
+          out[pxOff + 3] = alphaByte
+        }
+      }
+    }
+  }
+
+  return out ?? baseData
+}
+
+function extractFirstGeometry(
+  dep: Object3D | undefined,
+  ownedGeometries: Set<BufferGeometry>
+): BufferGeometry | null {
+  if (!dep) return null
+  let found: BufferGeometry | null = null
+  dep.traverse((node) => {
+    if (found || !(node instanceof Mesh)) return
+    const geometry = node.geometry
+    found = geometry
+    ownedGeometries.add(geometry)
+    if (!geometry.boundingBox) geometry.computeBoundingBox()
+  })
+  return found
+}
+
 function collectMeshPrimitives(
   dep: Object3D,
   ownedGeometries: Set<BufferGeometry>
@@ -595,6 +1656,7 @@ function collectMeshPrimitives(
     if (!(node instanceof Mesh)) return
     const geometry = node.geometry
     ownedGeometries.add(geometry)
+    if (!geometry.boundingBox) geometry.computeBoundingBox()
     const materials = Array.isArray(node.material) ? node.material : [node.material]
     const material = materials[0]
     if (!(material instanceof MeshStandardMaterial)) return
@@ -649,6 +1711,9 @@ function createMoundMaterial(
   processedMipTextures: Set<Texture>
 ): MeshStandardMaterial {
   const material = source.clone()
+  // FlowerBlue_58 / FlowerWhite_12 store Pivot Painter bytes in COLOR_0 for native shaders;
+  // disable vertexColors on WebGL2 MeshStandardMaterial so GLTFLoader's auto-flag never tints albedo.
+  material.vertexColors = false
   const { hasFoliageAO, aoRange } = bindFoliageGeometryAttributes(geometry, material)
   const authoredNormals = material.userData.render?.foliageNormals === 'authored'
   const authoredFoliageAO =
@@ -928,6 +1993,23 @@ function collectObjectTextures(root: Object3D, out: Set<Texture>, materials: Set
   })
 }
 
+function disposeTexturesAndGeometries(
+  textures: Iterable<Texture>,
+  geometries: Iterable<BufferGeometry>,
+  materials: Iterable<Material> = []
+) {
+  const images = new Set<unknown>()
+  for (const texture of textures) {
+    images.add(texture.source.data)
+    texture.dispose()
+  }
+  for (const image of images) {
+    if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) image.close()
+  }
+  for (const material of materials) material.dispose()
+  for (const geometry of geometries) geometry.dispose()
+}
+
 function disposeRuntime(runtime: LoadedMoundRuntime) {
   const textures = new Set<Texture>(runtime.ownedTextures)
   const materials = new Set<Material>(runtime.ownedMaterials)
@@ -940,17 +2022,7 @@ function disposeRuntime(runtime: LoadedMoundRuntime) {
     for (const slot of slots) slot.mesh?.dispose()
   }
 
-  const images = new Set<unknown>()
-  for (const texture of textures) {
-    images.add(texture.source.data)
-    texture.dispose()
-  }
-  for (const image of images) {
-    if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) image.close()
-  }
-
-  materials.forEach((material) => material.dispose())
-  geometries.forEach((geometry) => geometry.dispose())
+  disposeTexturesAndGeometries(textures, geometries, materials)
 }
 
 function disposeParsedGltf(gltf: GLTF) {
@@ -967,16 +2039,337 @@ function disposeParsedGltf(gltf: GLTF) {
       }
     }
   })
-  const images = new Set<unknown>()
-  for (const texture of textures) {
-    images.add(texture.source.data)
-    texture.dispose()
+  disposeTexturesAndGeometries(textures, geometries, materials)
+}
+
+async function decodeTerrainField(
+  gltf: GLTF,
+  spec: HomeGrassTerrainFieldSpec
+): Promise<HomeGrassTerrainFieldInput | null> {
+  const images = (
+    gltf.parser?.json as { images?: Array<{ bufferView?: number; mimeType?: string }> }
+  )?.images
+  const imageDef = images?.[spec.imageIndex]
+  if (!imageDef || typeof imageDef.bufferView !== 'number') return null
+
+  const raw = (await gltf.parser.getDependency('bufferView', imageDef.bufferView)) as
+    ArrayBuffer | ArrayBufferView
+  const bytes = toUint8Array(raw)
+  const decoded = await decodeImageBytesToRgba(bytes, imageDef.mimeType || 'image/webp')
+  if (
+    !decoded ||
+    decoded.width !== spec.width ||
+    decoded.height !== spec.height ||
+    decoded.data.byteLength < spec.width * spec.height * 4
+  ) {
+    return null
   }
-  for (const image of images) {
-    if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) image.close()
+
+  return {
+    data: decoded.data,
+    width: spec.width,
+    height: spec.height,
+    origin: [spec.originUE[0], spec.originUE[1], spec.originUE[2]] as const,
+    extent: [spec.extentUE[0], spec.extentUE[1], spec.extentUE[2]] as const,
+    heightOffset: spec.heightOffset ?? 32768,
+    cachedPosZ: spec.cachedPosZ ?? 0,
+    cellStepCm: spec.cellStepCm,
+    placementJitter: spec.placementJitter ?? 1,
+    startCullCm: spec.startCullCm,
+    endCullCm: spec.endCullCm,
+    scaleMin: spec.scaleMin,
+    scaleMax: spec.scaleMax,
+    scaleZMin: spec.scaleZMin,
+    scaleZMax: spec.scaleZMax,
+    alignToSurface: spec.alignToSurface ?? true,
+    randomRotation: spec.randomRotation ?? true,
+    flipY: true,
   }
-  materials.forEach((mat) => mat.dispose())
-  geometries.forEach((geo) => geo.dispose())
+}
+
+async function buildNativeKernels(
+  gltf: GLTF,
+  nativeSpec: HomeGrassNativeKernelsExtras,
+  ownedTextures: Set<Texture>
+): Promise<Record<string, HomeGrassKernelInput>> {
+  const rawSources = (await gltf.parser.getDependency(
+    'bufferView',
+    nativeSpec.shaderSourcesBufferView
+  )) as ArrayBuffer | ArrayBufferView
+  const sourceBytes = toUint8Array(rawSources)
+  const uncompressed =
+    nativeSpec.shaderSourcesEncoding === 'deflate-raw-json'
+      ? await inflateDeflateRaw(sourceBytes)
+      : sourceBytes
+  const shaderSources = JSON.parse(new TextDecoder().decode(uncompressed)) as Record<
+    string,
+    NativeShaderSourceBlob
+  >
+
+  const kernelSpecs = Object.values(nativeSpec.kernels ?? {})
+  const uniqueTexIndices = new Set<number>()
+  for (const spec of kernelSpecs) {
+    for (const slot of spec.slots) {
+      if (typeof slot.textureIndex === 'number' && slot.textureIndex >= 0) {
+        uniqueTexIndices.add(slot.textureIndex)
+      }
+      if (Array.isArray(slot.arrayTextureIndices)) {
+        for (const idx of slot.arrayTextureIndices) {
+          if (typeof idx === 'number' && idx >= 0) uniqueTexIndices.add(idx)
+        }
+      }
+    }
+  }
+
+  const [loadedTexEntries, paramEntries] = await Promise.all([
+    Promise.all(
+      Array.from(uniqueTexIndices).map(async (idx) => {
+        const tex = (await gltf.parser.getDependency('texture', idx)) as Texture | null
+        if (tex) ownedTextures.add(tex)
+        return [idx, tex] as const
+      })
+    ),
+    Promise.all(
+      kernelSpecs.map(async (spec) => {
+        const raw = (await gltf.parser.getDependency('bufferView', spec.paramsBufferView)) as
+          ArrayBuffer | ArrayBufferView
+        const floatCount = Math.max(spec.paramsFloatCount, spec.uVec4Count * 4)
+        return [spec.key, toFloat32Array(raw, floatCount)] as const
+      })
+    ),
+  ])
+
+  const loadedTextures = new Map<number, Texture | null>(loadedTexEntries)
+  const paramBuffers = new Map<string, Float32Array>(paramEntries)
+  const extractedSliceCache = new Map<
+    number,
+    { width: number; height: number; data: Uint8Array; fromCanvas: boolean } | null
+  >()
+
+  const getSlicePixels = (texIdx: number) => {
+    if (extractedSliceCache.has(texIdx)) return extractedSliceCache.get(texIdx) ?? null
+    const baseTex = loadedTextures.get(texIdx)
+    const img = baseTex?.image as unknown
+    const isTyped = Boolean(
+      img &&
+      typeof img === 'object' &&
+      'data' in img &&
+      ArrayBuffer.isView((img as { data?: unknown }).data)
+    )
+    const extracted = img ? extractImageRgbaBytes(img) : null
+    const entry = extracted ? { ...extracted, fromCanvas: !isTyped } : null
+    extractedSliceCache.set(texIdx, entry)
+    return entry
+  }
+
+  const kernels: Record<string, HomeGrassKernelInput> = {}
+  for (const spec of kernelSpecs) {
+    const src = shaderSources[spec.key]
+    if (!src?.wgsl) continue
+
+    const orderedSlots = [...spec.slots].sort((a, b) => a.slot - b.slot)
+    const compiledSlots: HomeGrassCompiledSlotDesc[] = []
+    const kernelSlots: HomeGrassKernelSlotInput[] = []
+
+    for (const slot of orderedSlots) {
+      const wrapU = Boolean(slot.samplerFlags & SLOT_SAMPLER_WRAP_U)
+      const wrapV = Boolean(slot.samplerFlags & SLOT_SAMPLER_WRAP_V)
+      const srgb = Boolean(slot.samplerFlags & SLOT_SAMPLER_SRGB)
+      const fallbackKind = (slot.fallbackKind ?? 0) as HomeGrassKernelSlotInput['fallbackKind']
+      const fixup = ((slot.fixupCode ?? 0) & 3) as 0 | 1 | 2 | 3
+
+      compiledSlots.push({
+        texKind: slot.texKind,
+        samplerFlags:
+          (wrapU ? SLOT_SAMPLER_WRAP_U : 0) |
+          (wrapV ? SLOT_SAMPLER_WRAP_V : 0) |
+          (srgb ? SLOT_SAMPLER_SRGB : 0),
+        fallbackKind,
+      })
+
+      let slotTexture: Texture | DataArrayTexture | null = null
+      if (slot.texKind === 1) {
+        const indices = slot.arrayTextureIndices?.length
+          ? slot.arrayTextureIndices
+          : [slot.textureIndex]
+        const slices: Array<{ width: number; height: number; data: Uint8Array }> = []
+        let anyFromCanvas = false
+        for (const idx of indices) {
+          const pixels = getSlicePixels(idx)
+          if (!pixels) {
+            slices.length = 0
+            break
+          }
+          if (pixels.fromCanvas) anyFromCanvas = true
+          slices.push(pixels)
+        }
+        const arrayTex = buildDataArrayTextureFromSlices(slices, {
+          name: `${spec.key}-slot${slot.slot}-array`,
+          srgb,
+          wrapU,
+          wrapV,
+          nearest: slot.nearest,
+          noMipmaps: slot.noMipmaps,
+          dilateTransparentEdges: srgb && anyFromCanvas,
+        })
+        if (arrayTex) {
+          ownedTextures.add(arrayTex)
+          slotTexture = arrayTex
+        }
+      } else {
+        const baseTex = loadedTextures.get(slot.textureIndex) ?? null
+        if (baseTex) {
+          const cloned = baseTex.clone()
+          cloned.flipY = false
+          cloned.mipmaps = []
+          cloned.colorSpace = srgb ? SRGBColorSpace : NoColorSpace
+          cloned.wrapS = wrapU ? RepeatWrapping : ClampToEdgeWrapping
+          cloned.wrapT = wrapV ? RepeatWrapping : ClampToEdgeWrapping
+          cloned.magFilter = slot.nearest ? NearestFilter : LinearFilter
+          cloned.minFilter = slot.nearest
+            ? NearestFilter
+            : slot.noMipmaps
+              ? LinearFilter
+              : LinearMipmapLinearFilter
+          cloned.generateMipmaps = !slot.noMipmaps
+          cloned.needsUpdate = true
+          ownedTextures.add(cloned)
+          slotTexture = cloned
+        }
+      }
+
+      kernelSlots.push({
+        texture: slotTexture,
+        srgb,
+        wrapU,
+        wrapV,
+        texKind: slot.texKind,
+        fixup,
+        fallbackKind,
+      })
+    }
+
+    const compiledKernel: HomeGrassCompiledKernelSpec = {
+      key: `home-grass:${spec.key}`,
+      kind: spec.kind,
+      shadingMode: spec.shadingMode,
+      uVec4Count: spec.uVec4Count,
+      slots: compiledSlots,
+      featureFlags: spec.featureFlags,
+      wgsl: src.wgsl,
+      ...(src.clipWgsl ? { clipWgsl: src.clipWgsl } : {}),
+      ...(src.vsWgsl ? { vsWgsl: src.vsWgsl } : {}),
+    }
+
+    kernels[spec.key] = {
+      kernel: compiledKernel,
+      paramFloats: paramBuffers.get(spec.key) ?? new Float32Array(Math.max(1, spec.uVec4Count) * 4),
+      slots: kernelSlots,
+      fixupMask: spec.slotFixupMask,
+      alphaCutoff: spec.alphaCutoff,
+      twoSided: spec.twoSided,
+      blendMode: spec.blendMode,
+      castsShadow: spec.castsShadow,
+      ...(spec.arrayLayer !== undefined ? { arrayLayer: spec.arrayLayer } : {}),
+    }
+  }
+
+  return kernels
+}
+
+async function buildNativeGrassState(
+  gltf: GLTF,
+  extras: HomeGrassExtras,
+  prototypeMeshes: Object3D[],
+  grassProtoMeshes: Object3D[],
+  ownedGeometries: Set<BufferGeometry>,
+  ownedTextures: Set<Texture>
+): Promise<LoadedNativeGrassState | null> {
+  if (!extras.nativeKernels) return null
+
+  const [kernels, terrainField] = await Promise.all([
+    buildNativeKernels(gltf, extras.nativeKernels, ownedTextures),
+    extras.terrainField ? decodeTerrainField(gltf, extras.terrainField) : Promise.resolve(null),
+  ])
+
+  if (Object.keys(kernels).length === 0) return null
+
+  const rawGrassProtos = extras.grassPrototypes ?? []
+  const indexedGrassLods = rawGrassProtos
+    .map((spec, idx) => ({ spec, dep: grassProtoMeshes[idx] }))
+    .sort((a, b) => a.spec.lod - b.spec.lod)
+
+  const grassLods: HomeGrassLodMeshInput[] = []
+  for (const { spec, dep } of indexedGrassLods) {
+    if (!kernels[spec.kernelKey]) continue
+    const geometry = extractFirstGeometry(dep, ownedGeometries)
+    if (!geometry) continue
+    grassLods.push({
+      geometry,
+      kernelKey: spec.kernelKey,
+      minDistCm: spec.minDistCm,
+      maxDistCm: spec.maxDistCm,
+    })
+  }
+
+  const flowerBatchSlots: Array<NativeMoundBufferSlot | null> = extras.prototypes.map(
+    (proto, k) => {
+      const kernelKey = proto.kernelKey ?? proto.kind
+      if (!kernels[kernelKey]) return null
+      const geometry = extractFirstGeometry(prototypeMeshes[k], ownedGeometries)
+      if (!geometry) return null
+      return {
+        id: `flower-mound-${k}`,
+        geometry,
+        kernelKey,
+        minDistCm: 0,
+        fadeStartCm: proto.fadeStartCm,
+        fadeEndCm: proto.fadeEndCm,
+        instances: new Float32Array(0),
+        capacity: 0,
+        instanceCount: 0,
+        version: 0,
+      }
+    }
+  )
+
+  const grassMoundBatchSpecs: NativeGrassMoundLodSpec[] = grassLods.map((lod, idx) => {
+    const isLast = idx === grassLods.length - 1
+    const range = GRASS_MOUND_LOD_RANGES[idx]
+    const minDistCm = range ? range[0] : lod.minDistCm
+    const fadeEndCm = range ? range[1] : lod.maxDistCm
+    // Keep fadeStartCm strictly below fadeEndCm so WGSL smoothstep(edge0, edge1, x) never divides by zero.
+    const fadeStartCm = isLast
+      ? Math.max(minDistCm, fadeEndCm - GRASS_MOUND_FINAL_FADE_BAND_CM)
+      : Math.max(minDistCm, fadeEndCm - 1)
+    return {
+      id: `grass-mound-lod-${idx}`,
+      geometry: lod.geometry,
+      kernelKey: lod.kernelKey,
+      minDistCm,
+      fadeStartCm,
+      fadeEndCm,
+    }
+  })
+
+  return {
+    kernels,
+    terrainField,
+    activeTerrainData: terrainField?.data ?? null,
+    lastFlattenSnapshot: null,
+    grassLods,
+    flowerBatchSlots,
+    grassMoundInstances: new Float32Array(0),
+    grassMoundCapacity: 0,
+    grassMoundCount: 0,
+    grassMoundVersion: 0,
+    grassMoundBatchSpecs,
+    emittedOnce: false,
+    lastTerrainEnabled: false,
+    lastGrassDistance: 'far',
+    lastFlowerSuspended: false,
+    lastGrassSuspended: false,
+  }
 }
 
 /** Masks framebuffer alpha writes during MSAA alpha-to-coverage so partial coverage
@@ -1012,14 +2405,21 @@ function installMoundRenderHooks(
   }
 }
 
-/** Lightweight GPU-instanced 3D flower foliage for placed flower-mound furniture items. */
+/** Lightweight GPU-instanced 3D lawn & foliage mound provider (WebGPU native pass + WebGL2 fallback). */
 export function useHomeGrass(options: UseHomeGrassOptions) {
   const grassObject = shallowRef<Group | null>(null)
+  const webgpuGrassPayload = shallowRef<HomeGrassPayload | null>(null)
   const error = shallowRef<string | null>(null)
   const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
 
   const active = computed(() => options.enabled.value && options.shadingQuality.value !== 'economy')
-  const shouldLoad = computed(() => active.value && options.items.value.length > 0)
+  const effectiveTerrainEnabled = computed(
+    () =>
+      Boolean(options.terrainEnabled?.value) && (options.grassDistance?.value ?? 'far') !== 'off'
+  )
+  const shouldLoad = computed(
+    () => active.value && (options.items.value.length > 0 || effectiveTerrainEnabled.value)
+  )
 
   let runtime: LoadedMoundRuntime | null = null
   let controller: AbortController | null = null
@@ -1027,7 +2427,142 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
   let moundPrepGeneration = 0
   let pendingPrep = false
   let disposed = false
-  let itemsDirty = true
+  let legacyDirty = true
+  let nativeFlowerDirty = true
+  let nativeGrassDirty = true
+  let terrainFlattenDirty = true
+  let legacySyncedItems: readonly AppItem[] | null = null
+  let nativeFlowerSyncedItems: readonly AppItem[] | null = null
+  let nativeGrassSyncedItems: readonly AppItem[] | null = null
+  let deferredFlattenHandle: number | null = null
+  let deferredFlattenUsesRic = false
+
+  function cancelDeferredTerrainFlatten() {
+    if (deferredFlattenHandle === null) return
+    if (deferredFlattenUsesRic && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(deferredFlattenHandle)
+    } else {
+      clearTimeout(deferredFlattenHandle)
+    }
+    deferredFlattenHandle = null
+    deferredFlattenUsesRic = false
+  }
+
+  function scheduleDeferredTerrainFlatten(rt: LoadedMoundRuntime) {
+    cancelDeferredTerrainFlatten()
+    const run = () => {
+      deferredFlattenHandle = null
+      deferredFlattenUsesRic = false
+      if (disposed || runtime !== rt || !active.value || !rt.native) return
+      if (options.suspended?.value) return
+
+      const items = options.items.value
+      const flowerSuspended = isFlowerSuspended(rt)
+      const grassSuspended = isGrassMoundSuspended(rt)
+      const needFlowerRebuild =
+        !flowerSuspended && (nativeFlowerDirty || items !== nativeFlowerSyncedItems)
+      const needGrassRebuild =
+        !grassSuspended && (nativeGrassDirty || items !== nativeGrassSyncedItems)
+      let changed = false
+
+      if (needFlowerRebuild || needGrassRebuild) {
+        const neighborFlatteners = collectMoundNeighborFlatteners(rt, items)
+        if (needFlowerRebuild && rebuildNativeFlowerMounds(rt, items, neighborFlatteners)) {
+          changed = true
+        }
+        if (needGrassRebuild && rebuildNativeGrassMounds(rt, items, neighborFlatteners)) {
+          changed = true
+        }
+        // Clear pending suspension visibility even if batch contents didn't mutate.
+        changed = true
+      }
+
+      if (effectiveTerrainEnabled.value && terrainFlattenDirty) {
+        if (syncTerrainFlattenMask(rt, items)) changed = true
+      }
+
+      if (changed) {
+        rt.native.lastFlowerSuspended = flowerSuspended
+        rt.native.lastGrassSuspended = grassSuspended
+        webgpuGrassPayload.value = buildWebGpuPayload(rt, flowerSuspended, grassSuspended)
+        if (options.webgpuActive?.value !== false) {
+          options.invalidate()
+        }
+      }
+    }
+    if (typeof requestIdleCallback === 'function') {
+      deferredFlattenUsesRic = true
+      deferredFlattenHandle = requestIdleCallback(run, { timeout: 120 })
+    } else {
+      deferredFlattenUsesRic = false
+      deferredFlattenHandle = setTimeout(run, 16) as unknown as number
+    }
+  }
+
+  function isLegacySuppressedByWebGpu(): boolean {
+    return Boolean(options.webgpuActive?.value) && webgpuGrassPayload.value !== null
+  }
+
+  function isCategorySuspended(
+    activeIds: ReadonlySet<string>,
+    patchMap: ReadonlyMap<string, DecodedMoundPatch>,
+    hasActive: boolean,
+    isDirty: boolean,
+    syncedRef: readonly AppItem[] | null
+  ): boolean {
+    if (!options.suspended?.value) return false
+
+    const ids = options.suspendedItemIds?.value
+    if (!ids) return true
+    if (ids.size === 0) return false
+
+    if (isDirty || options.items.value !== syncedRef) {
+      const items = options.items.value
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!
+        if (ids.has(item.internalId) && patchMap.has(String(item.gameId))) {
+          return true
+        }
+      }
+      return false
+    }
+
+    if (!hasActive) return false
+
+    if (ids.size <= activeIds.size) {
+      for (const id of ids) {
+        if (activeIds.has(id)) return true
+      }
+    } else {
+      for (const id of activeIds) {
+        if (ids.has(id)) return true
+      }
+    }
+
+    return false
+  }
+
+  function isFlowerSuspended(rt: LoadedMoundRuntime): boolean {
+    const syncedRef = rt.native ? nativeFlowerSyncedItems : legacySyncedItems
+    const isDirty = rt.native ? nativeFlowerDirty : legacyDirty
+    return isCategorySuspended(
+      rt.activeFlowerItemIds,
+      rt.moundPatches,
+      rt.hasActiveFlowerMounds,
+      isDirty,
+      syncedRef
+    )
+  }
+
+  function isGrassMoundSuspended(rt: LoadedMoundRuntime): boolean {
+    return isCategorySuspended(
+      rt.activeGrassMoundItemIds,
+      rt.grassMoundPatches,
+      rt.hasActiveGrassMounds,
+      nativeGrassDirty,
+      nativeGrassSyncedItems
+    )
+  }
 
   function syncFadeRanges(rt: LoadedMoundRuntime) {
     const fadeScale = options.shadingQuality.value === 'performance' ? MOUND_PERF_FADE_SCALE : 1
@@ -1046,7 +2581,7 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     mesh: InstancedMesh
   }
 
-  function rebuildMoundInstances(
+  function rebuildLegacyMoundInstances(
     rt: LoadedMoundRuntime,
     items: readonly AppItem[]
   ): { hasActiveMounds: boolean; pending: PendingMoundMesh[] } {
@@ -1054,11 +2589,13 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     const counts = new Uint32Array(protoCount)
 
     // First pass: count instances per prototype kind so we resize each InstancedMesh at most once.
+    rt.activeFlowerItemIds.clear()
     const matchedItems: Array<{ item: AppItem; patch: DecodedMoundPatch }> = []
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!
       const patch = rt.moundPatches.get(String(item.gameId))
       if (!patch || patch.count === 0) continue
+      rt.activeFlowerItemIds.add(item.internalId)
       matchedItems.push({ item, patch })
       const kinds = patch.kindIndex
       for (let j = 0; j < patch.count; j++) {
@@ -1118,7 +2655,7 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     const writeCursors = new Uint32Array(protoCount)
     for (let i = 0; i < matchedItems.length; i++) {
       const { item, patch } = matchedItems[i]!
-      const worldMatrix = matrixTransform.buildWorldMatrixFromItem(item, true)
+      const worldMatrix = buildGrassItemWorldMatrix(item, true, options.getItemInfo?.(item.gameId))
       const { count, positions, quaternions, scaleXY, scaleZ, kindIndex } = patch
 
       for (let j = 0; j < count; j++) {
@@ -1164,11 +2701,520 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     return { hasActiveMounds: true, pending }
   }
 
-  function syncItems(rt: LoadedMoundRuntime): PendingMoundMesh[] {
-    const result = rebuildMoundInstances(rt, options.items.value)
-    rt.hasActiveMounds = result.hasActiveMounds
-    itemsDirty = false
+  function collectMoundNeighborFlatteners(
+    rt: LoadedMoundRuntime,
+    items: readonly AppItem[]
+  ): GrassFlattenObb[] {
+    const getItemInfo = options.getItemInfo
+    if (!getItemInfo) return []
+
+    // Fast bailout when the scheme contains zero flower or grass mounds (avoids O(N) OBB builds on every edit).
+    let hasAnyMound = false
+    for (let i = 0; i < items.length; i++) {
+      const gid = String(items[i]!.gameId)
+      if (rt.moundPatches.has(gid) || rt.grassMoundPatches.has(gid)) {
+        hasAnyMound = true
+        break
+      }
+    }
+    if (!hasAnyMound) return []
+
+    const flatteners: GrassFlattenObb[] = []
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!
+      const gid = String(item.gameId)
+      // Do not flatten adjacent terrain hills/flower mounds against each other's 50-100m bounding boxes.
+      if (rt.moundPatches.has(gid) || rt.grassMoundPatches.has(gid)) continue
+      const info = getItemInfo(item.gameId)
+      if (!info) continue
+      const obb = buildGrassFlattenObb(item, info, 1)
+      if (obb) flatteners.push(obb)
+    }
+    return flatteners
+  }
+
+  function filterOverlappingFlatteners(
+    moundItem: AppItem,
+    allFlatteners: readonly GrassFlattenObb[]
+  ): GrassFlattenObb[] {
+    if (allFlatteners.length === 0) return []
+    const info = options.getItemInfo?.(moundItem.gameId)
+    const moundObb = info ? buildGrassFlattenObb(moundItem, info, 1) : null
+    if (!moundObb) {
+      return allFlatteners.filter((f) => f.internalId !== moundItem.internalId)
+    }
+
+    const slack = GRASS_FLATTEN_MARGIN_CM + GRASS_FLATTEN_MOUND_OVERLAP_SLACK_CM
+    const overlapping: GrassFlattenObb[] = []
+    for (let i = 0; i < allFlatteners.length; i++) {
+      const f = allFlatteners[i]!
+      if (f.internalId === moundItem.internalId) continue
+      if (
+        f.aabbMaxX < moundObb.aabbMinX - slack ||
+        f.aabbMinX > moundObb.aabbMaxX + slack ||
+        f.aabbMaxY < moundObb.aabbMinY - slack ||
+        f.aabbMinY > moundObb.aabbMaxY + slack ||
+        f.maxZ < moundObb.minZ - slack ||
+        f.minZ > moundObb.maxZ + slack
+      ) {
+        continue
+      }
+      overlapping.push(f)
+    }
+    return overlapping
+  }
+
+  function rebuildNativeFlowerMounds(
+    rt: LoadedMoundRuntime,
+    items: readonly AppItem[],
+    neighborFlatteners: readonly GrassFlattenObb[]
+  ): boolean {
+    const native = rt.native
+    if (!native) return false
+
+    const slotCount = native.flowerBatchSlots.length
+    const counts = new Uint32Array(slotCount)
+    const matchedItems: Array<{ item: AppItem; patch: DecodedMoundPatch }> = []
+
+    rt.activeFlowerItemIds.clear()
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!
+      const patch = rt.moundPatches.get(String(item.gameId))
+      if (!patch || patch.count === 0) continue
+      rt.activeFlowerItemIds.add(item.internalId)
+      matchedItems.push({ item, patch })
+      const kinds = patch.kindIndex
+      for (let j = 0; j < patch.count; j++) {
+        const k = kinds[j]!
+        if (k < slotCount && native.flowerBatchSlots[k]) {
+          counts[k] = counts[k]! + 1
+        }
+      }
+    }
+
+    let hadPrevious = false
+    let anyCandidate = false
+    for (let k = 0; k < slotCount; k++) {
+      const slot = native.flowerBatchSlots[k]
+      if (!slot) continue
+      if (slot.instanceCount > 0) hadPrevious = true
+      const needed = counts[k]!
+      if (needed === 0) {
+        if (slot.instanceCount !== 0) {
+          slot.instanceCount = 0
+          slot.version++
+        }
+        continue
+      }
+
+      anyCandidate = true
+      if (slot.capacity < needed) {
+        const nextCap = Math.max(needed, Math.ceil(slot.capacity * 1.5), 256)
+        slot.instances = new Float32Array(nextCap * MOUND_ROW_MAJOR_FLOATS)
+        slot.capacity = nextCap
+      }
+    }
+
+    nativeFlowerDirty = false
+    nativeFlowerSyncedItems = items
+
+    if (!anyCandidate) {
+      rt.hasActiveFlowerMounds = false
+      return hadPrevious
+    }
+
+    const writeCursors = new Uint32Array(slotCount)
+    for (let i = 0; i < matchedItems.length; i++) {
+      const { item, patch } = matchedItems[i]!
+      const worldMatrix = buildGrassItemWorldMatrix(item, true, options.getItemInfo?.(item.gameId))
+      const overlapping = filterOverlappingFlatteners(item, neighborFlatteners)
+      const hasOverlap = overlapping.length > 0
+      const { count, positions, quaternions, scaleXY, scaleZ, kindIndex } = patch
+
+      for (let j = 0; j < count; j++) {
+        const k = kindIndex[j]!
+        const slot = k < slotCount ? native.flowerBatchSlots[k] : null
+        if (!slot) continue
+
+        const instIdx = writeCursors[k]!
+        const offset = instIdx * MOUND_ROW_MAJOR_FLOATS
+        const posOffset = j * 3
+        const quatOffset = j * 4
+
+        buildMoundInstanceMatrix3x4(
+          worldMatrix,
+          positions[posOffset]!,
+          positions[posOffset + 1]!,
+          positions[posOffset + 2]!,
+          quaternions[quatOffset]!,
+          quaternions[quatOffset + 1]!,
+          quaternions[quatOffset + 2]!,
+          quaternions[quatOffset + 3]!,
+          scaleXY[j]!,
+          scaleZ[j]!,
+          slot.instances,
+          offset
+        )
+
+        if (hasOverlap) {
+          const flatten = evaluateMoundTuftFlatten(
+            overlapping,
+            slot.instances[offset + 3]!,
+            slot.instances[offset + 7]!,
+            slot.instances[offset + 11]!
+          )
+          if (flatten < GRASS_FLATTEN_MOUND_CULL_THRESHOLD) continue
+          if (flatten < 1) {
+            const ft = clamp01(
+              (flatten - GRASS_FLATTEN_MOUND_CULL_THRESHOLD) /
+                (1 - GRASS_FLATTEN_MOUND_CULL_THRESHOLD)
+            )
+            const zScale = 0.25 + 0.75 * (ft * ft * (3 - 2 * ft))
+            slot.instances[offset + 2] = slot.instances[offset + 2]! * zScale
+            slot.instances[offset + 6] = slot.instances[offset + 6]! * zScale
+            slot.instances[offset + 10] = slot.instances[offset + 10]! * zScale
+          }
+        }
+
+        writeCursors[k] = instIdx + 1
+      }
+    }
+
+    let anyActive = false
+    for (let k = 0; k < slotCount; k++) {
+      const slot = native.flowerBatchSlots[k]
+      if (!slot) continue
+      const finalCount = writeCursors[k]!
+      if (finalCount > 0) anyActive = true
+      if (finalCount > 0 || slot.instanceCount !== 0) {
+        slot.instanceCount = finalCount
+        slot.version++
+      }
+    }
+
+    rt.hasActiveFlowerMounds = anyActive
+    return anyActive || hadPrevious
+  }
+
+  function rebuildNativeGrassMounds(
+    rt: LoadedMoundRuntime,
+    items: readonly AppItem[],
+    neighborFlatteners: readonly GrassFlattenObb[]
+  ): boolean {
+    const native = rt.native
+    if (!native) return false
+
+    let totalCount = 0
+    const matchedItems: Array<{ item: AppItem; patch: DecodedMoundPatch }> = []
+
+    rt.activeGrassMoundItemIds.clear()
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!
+      const patch = rt.grassMoundPatches.get(String(item.gameId))
+      if (!patch || patch.count === 0) continue
+      rt.activeGrassMoundItemIds.add(item.internalId)
+      matchedItems.push({ item, patch })
+      totalCount += patch.count
+    }
+
+    nativeGrassDirty = false
+    nativeGrassSyncedItems = items
+
+    if (totalCount === 0) {
+      rt.hasActiveGrassMounds = false
+      if (native.grassMoundCount === 0) return false
+      native.grassMoundCount = 0
+      native.grassMoundVersion++
+      return true
+    }
+
+    if (native.grassMoundCapacity < totalCount) {
+      const nextCap = Math.max(totalCount, Math.ceil(native.grassMoundCapacity * 1.5), 512)
+      native.grassMoundInstances = new Float32Array(nextCap * MOUND_ROW_MAJOR_FLOATS)
+      native.grassMoundCapacity = nextCap
+    }
+
+    let writeIdx = 0
+    const dst = native.grassMoundInstances
+    for (let i = 0; i < matchedItems.length; i++) {
+      const { item, patch } = matchedItems[i]!
+      const worldMatrix = buildGrassItemWorldMatrix(item, true, options.getItemInfo?.(item.gameId))
+      const overlapping = filterOverlappingFlatteners(item, neighborFlatteners)
+      const hasOverlap = overlapping.length > 0
+      const { count, positions, quaternions, scaleXY, scaleZ } = patch
+
+      for (let j = 0; j < count; j++) {
+        const offset = writeIdx * MOUND_ROW_MAJOR_FLOATS
+        const posOffset = j * 3
+        const quatOffset = j * 4
+
+        buildMoundInstanceMatrix3x4(
+          worldMatrix,
+          positions[posOffset]!,
+          positions[posOffset + 1]!,
+          positions[posOffset + 2]!,
+          quaternions[quatOffset]!,
+          quaternions[quatOffset + 1]!,
+          quaternions[quatOffset + 2]!,
+          quaternions[quatOffset + 3]!,
+          scaleXY[j]!,
+          scaleZ[j]!,
+          dst,
+          offset
+        )
+
+        if (hasOverlap) {
+          const flatten = evaluateMoundTuftFlatten(
+            overlapping,
+            dst[offset + 3]!,
+            dst[offset + 7]!,
+            dst[offset + 11]!
+          )
+          if (flatten < GRASS_FLATTEN_MOUND_CULL_THRESHOLD) continue
+          if (flatten < 1) {
+            const ft = clamp01(
+              (flatten - GRASS_FLATTEN_MOUND_CULL_THRESHOLD) /
+                (1 - GRASS_FLATTEN_MOUND_CULL_THRESHOLD)
+            )
+            const zScale = 0.25 + 0.75 * (ft * ft * (3 - 2 * ft))
+            dst[offset + 2] = dst[offset + 2]! * zScale
+            dst[offset + 6] = dst[offset + 6]! * zScale
+            dst[offset + 10] = dst[offset + 10]! * zScale
+          }
+        }
+
+        writeIdx++
+      }
+    }
+
+    const hadPrevious = native.grassMoundCount > 0
+    native.grassMoundCount = writeIdx
+    rt.hasActiveGrassMounds = writeIdx > 0
+    if (writeIdx > 0 || hadPrevious) {
+      native.grassMoundVersion++
+      return true
+    }
+    return false
+  }
+
+  function syncTerrainFlattenMask(rt: LoadedMoundRuntime, items: readonly AppItem[]): boolean {
+    const native = rt.native
+    const baseField = native?.terrainField
+    if (!native || !baseField) {
+      terrainFlattenDirty = false
+      return false
+    }
+
+    if (!options.getItemInfo) {
+      terrainFlattenDirty = false
+      const changed = native.activeTerrainData !== baseField.data
+      native.activeTerrainData = baseField.data
+      return changed
+    }
+
+    const snapshot = buildFlattenSnapshot(items, options.getItemInfo)
+    terrainFlattenDirty = false
+    if (flattenSnapshotsEqual(native.lastFlattenSnapshot, snapshot)) {
+      return false
+    }
+
+    const prevData = native.activeTerrainData
+    const nextData = rasterizeTerrainFlattenMask(
+      baseField,
+      baseField.data,
+      items,
+      options.getItemInfo
+    )
+    native.lastFlattenSnapshot = snapshot
+    native.activeTerrainData = nextData
+    return nextData !== prevData
+  }
+
+  function buildWebGpuPayload(
+    rt: LoadedMoundRuntime,
+    flowerSuspended: boolean,
+    grassSuspended: boolean
+  ): HomeGrassPayload | null {
+    const native = rt.native
+    if (!native) return null
+
+    const tier: HomeGrassDistancePreference = options.grassDistance?.value ?? 'far'
+    const terrainOn = effectiveTerrainEnabled.value
+    const tierConfig = tier === 'off' ? null : HOME_GRASS_DISTANCE_CONFIGS[tier]
+
+    const terrainField: HomeGrassTerrainFieldInput | null = native.terrainField
+      ? {
+          ...native.terrainField,
+          data: native.activeTerrainData ?? native.terrainField.data,
+          ...(tierConfig
+            ? { startCullCm: tierConfig.startCullCm, endCullCm: tierConfig.endCullCm }
+            : {}),
+        }
+      : null
+
+    const grassLods: readonly HomeGrassLodMeshInput[] = tierConfig
+      ? native.grassLods.map((lod, idx) => {
+          const range = tierConfig.lodRanges[idx]
+          if (!range) return lod
+          return {
+            geometry: lod.geometry,
+            kernelKey: lod.kernelKey,
+            minDistCm: range[0],
+            maxDistCm: range[1],
+          }
+        })
+      : native.grassLods
+
+    const moundBatches: HomeGrassMoundBatchInput[] = []
+    for (const slot of native.flowerBatchSlots) {
+      if (!slot || slot.instanceCount === 0) continue
+      moundBatches.push({
+        id: slot.id,
+        geometry: slot.geometry,
+        kernelKey: slot.kernelKey,
+        instances: slot.instances,
+        instanceCount: slot.instanceCount,
+        version: slot.version,
+        minDistCm: slot.minDistCm,
+        fadeStartCm: slot.fadeStartCm,
+        fadeEndCm: slot.fadeEndCm,
+        visible: !flowerSuspended,
+      })
+    }
+
+    if (native.grassMoundCount > 0) {
+      for (const spec of native.grassMoundBatchSpecs) {
+        moundBatches.push({
+          id: spec.id,
+          geometry: spec.geometry,
+          kernelKey: spec.kernelKey,
+          instances: native.grassMoundInstances,
+          instanceCount: native.grassMoundCount,
+          version: native.grassMoundVersion,
+          minDistCm: spec.minDistCm,
+          fadeStartCm: spec.fadeStartCm,
+          fadeEndCm: spec.fadeEndCm,
+          visible: !grassSuspended,
+        })
+      }
+    }
+
+    return markRaw({
+      terrainEnabled: terrainOn,
+      terrainField,
+      grassLods,
+      moundBatches,
+      kernels: native.kernels,
+    })
+  }
+
+  function syncLegacyItems(rt: LoadedMoundRuntime): PendingMoundMesh[] {
+    const items = options.items.value
+    const result = rebuildLegacyMoundInstances(rt, items)
+    rt.hasActiveFlowerMounds = result.hasActiveMounds
+    legacyDirty = false
+    legacySyncedItems = items
     return result.pending
+  }
+
+  function syncRuntimeState(rt: LoadedMoundRuntime) {
+    const items = options.items.value
+    const flowerSuspended = isFlowerSuspended(rt)
+    const grassSuspended = isGrassMoundSuspended(rt)
+    const anyDragSuspended = Boolean(options.suspended?.value)
+
+    let nativeChanged = false
+    if (rt.native) {
+      let dataRebuilt = false
+      const terrainOn = effectiveTerrainEnabled.value
+      const tier: HomeGrassDistancePreference = options.grassDistance?.value ?? 'far'
+      const needFlowerRebuild =
+        !flowerSuspended && (nativeFlowerDirty || items !== nativeFlowerSyncedItems)
+      const needGrassRebuild =
+        !grassSuspended && (nativeGrassDirty || items !== nativeGrassSyncedItems)
+      const needTerrainRebuild = !anyDragSuspended && terrainOn && terrainFlattenDirty
+      const deferLargeCommit =
+        rt.native.emittedOnce &&
+        !anyDragSuspended &&
+        items.length > DEFERRED_TERRAIN_FLATTEN_ITEM_THRESHOLD
+
+      let effectiveFlowerSuspended = flowerSuspended
+      let effectiveGrassSuspended = grassSuspended
+
+      if (deferLargeCommit && (needFlowerRebuild || needGrassRebuild || needTerrainRebuild)) {
+        scheduleDeferredTerrainFlatten(rt)
+        // Keep moved mounds hidden until the idle rebuild commits updated matrices.
+        if (needFlowerRebuild) effectiveFlowerSuspended = true
+        if (needGrassRebuild) effectiveGrassSuspended = true
+      } else {
+        if (needFlowerRebuild || needGrassRebuild) {
+          const neighborFlatteners = collectMoundNeighborFlatteners(rt, items)
+          if (needFlowerRebuild && rebuildNativeFlowerMounds(rt, items, neighborFlatteners)) {
+            dataRebuilt = true
+          }
+          if (needGrassRebuild && rebuildNativeGrassMounds(rt, items, neighborFlatteners)) {
+            dataRebuilt = true
+          }
+        }
+
+        if (anyDragSuspended || !terrainOn) {
+          cancelDeferredTerrainFlatten()
+        } else if (terrainFlattenDirty) {
+          cancelDeferredTerrainFlatten()
+          if (syncTerrainFlattenMask(rt, items)) dataRebuilt = true
+        }
+      }
+
+      const stateChanged =
+        !rt.native.emittedOnce ||
+        rt.native.lastTerrainEnabled !== terrainOn ||
+        rt.native.lastGrassDistance !== tier ||
+        rt.native.lastFlowerSuspended !== effectiveFlowerSuspended ||
+        rt.native.lastGrassSuspended !== effectiveGrassSuspended ||
+        webgpuGrassPayload.value === null
+
+      if (dataRebuilt || stateChanged) {
+        rt.native.emittedOnce = true
+        rt.native.lastTerrainEnabled = terrainOn
+        rt.native.lastGrassDistance = tier
+        rt.native.lastFlowerSuspended = effectiveFlowerSuspended
+        rt.native.lastGrassSuspended = effectiveGrassSuspended
+        webgpuGrassPayload.value = buildWebGpuPayload(
+          rt,
+          effectiveFlowerSuspended,
+          effectiveGrassSuspended
+        )
+        nativeChanged = true
+      }
+    } else if (webgpuGrassPayload.value !== null) {
+      webgpuGrassPayload.value = null
+    }
+
+    const suppressedByWebGpu = isLegacySuppressedByWebGpu()
+    const hadVisible = rt.root.visible
+    let legacyChanged = false
+
+    if (suppressedByWebGpu || flowerSuspended) {
+      rt.root.visible = false
+      if (hadVisible) legacyChanged = true
+    } else {
+      let rebuilt = false
+      if (legacyDirty || items !== legacySyncedItems) {
+        const pending = syncLegacyItems(rt)
+        rebuilt = true
+        if (pending.length > 0) preparePendingMounds(rt, pending)
+      }
+      const nextVisible = rt.hasActiveFlowerMounds
+      rt.root.visible = nextVisible
+      if (hadVisible !== nextVisible || (rebuilt && nextVisible)) {
+        legacyChanged = true
+      }
+    }
+
+    const notifyNative = nativeChanged && options.webgpuActive?.value !== false
+    if (notifyNative || (!suppressedByWebGpu && legacyChanged)) {
+      options.invalidate()
+    }
   }
 
   function preparePendingMounds(rt: LoadedMoundRuntime, pending: PendingMoundMesh[]) {
@@ -1192,12 +3238,14 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
           if (!failedKinds.has(kind)) rt.preparedKinds.add(kind)
           mesh.visible = mesh.count > 0
         })
-        rt.root.visible = rt.hasActiveMounds
-        if (rt.hasActiveMounds) options.invalidate()
+        const nextVisible =
+          !isLegacySuppressedByWebGpu() && rt.hasActiveFlowerMounds && !isFlowerSuspended(rt)
+        rt.root.visible = nextVisible
+        if (nextVisible) options.invalidate()
       })
       .catch((cause) => {
         if (stale()) return
-        itemsDirty = true
+        legacyDirty = true
         console.warn('[HomeGrass]', cause)
       })
       .finally(() => {
@@ -1209,16 +3257,17 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     gltf: GLTF,
     extras: HomeGrassExtras,
     prototypeMeshes: Object3D[],
-    decodedPatches: Map<string, DecodedMoundPatch>
+    decodedPatches: Map<string, DecodedMoundPatch>,
+    decodedGrassMoundPatches: Map<string, DecodedMoundPatch>,
+    native: LoadedNativeGrassState | null,
+    ownedMaterials: Set<Material>,
+    ownedGeometries: Set<BufferGeometry>,
+    ownedTextures: Set<Texture>
   ): LoadedMoundRuntime {
     const root = new Group()
     root.name = 'home-grass-root'
 
-    const ownedMaterials = new Set<Material>()
-    const ownedGeometries = new Set<BufferGeometry>()
-    const ownedTextures = new Set<Texture>()
     const processedMipTextures = new Set<Texture>()
-
     const shadingQuality = options.shadingQuality.value
     const antialias = options.antialias.value
     const moundCamUniform = { value: new Vector3() }
@@ -1260,11 +3309,16 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     return {
       extras,
       moundPatches: decodedPatches,
+      grassMoundPatches: decodedGrassMoundPatches,
       root,
       moundCamUniform,
       moundSlots,
       preparedKinds: new Set<number>(),
-      hasActiveMounds: false,
+      activeFlowerItemIds: new Set<string>(),
+      activeGrassMoundItemIds: new Set<string>(),
+      hasActiveFlowerMounds: false,
+      hasActiveGrassMounds: false,
+      native,
       ownedMaterials,
       ownedGeometries,
       ownedTextures,
@@ -1284,6 +3338,9 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     void (async () => {
       let parsedGltf: GLTF | null = null
       let pendingRuntime: LoadedMoundRuntime | null = null
+      const ownedMaterials = new Set<Material>()
+      const ownedGeometries = new Set<BufferGeometry>()
+      const ownedTextures = new Set<Texture>()
       try {
         const response = await fetch(HOME_GRASS_URL, { signal })
         if (!response.ok) throw new Error(`Home grass GLB HTTP ${response.status}`)
@@ -1304,20 +3361,33 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
           throw new Error('Home grass GLB missing extras.homeGrass v2 metadata')
         }
 
-        const [prototypeMeshes, patchEntries] = await Promise.all([
-          Promise.all(
-            extras.prototypes.map(
-              (proto) => gltf.parser.getDependency('mesh', proto.meshIndex) as Promise<Object3D>
-            )
-          ),
-          Promise.all(
-            Object.entries(extras.moundPatches ?? {}).map(async ([itemId, patch]) => {
-              const raw = (await gltf.parser.getDependency('bufferView', patch.bufferView)) as
-                ArrayBuffer | ArrayBufferView
-              return [itemId, decodeMoundPatchBuffer(raw, patch.count)] as const
-            })
-          ),
-        ])
+        const [prototypeMeshes, grassProtoMeshes, patchEntries, grassPatchEntries] =
+          await Promise.all([
+            Promise.all(
+              extras.prototypes.map(
+                (proto) => gltf.parser.getDependency('mesh', proto.meshIndex) as Promise<Object3D>
+              )
+            ),
+            Promise.all(
+              (extras.grassPrototypes ?? []).map(
+                (proto) => gltf.parser.getDependency('mesh', proto.meshIndex) as Promise<Object3D>
+              )
+            ),
+            Promise.all(
+              Object.entries(extras.moundPatches ?? {}).map(async ([itemId, patch]) => {
+                const raw = (await gltf.parser.getDependency('bufferView', patch.bufferView)) as
+                  ArrayBuffer | ArrayBufferView
+                return [itemId, decodeMoundPatchBuffer(raw, patch.count)] as const
+              })
+            ),
+            Promise.all(
+              Object.entries(extras.grassMoundPatches ?? {}).map(async ([itemId, patch]) => {
+                const raw = (await gltf.parser.getDependency('bufferView', patch.bufferView)) as
+                  ArrayBuffer | ArrayBufferView
+                return [itemId, decodeMoundPatchBuffer(raw, patch.count)] as const
+              })
+            ),
+          ])
 
         if (disposed || request !== generation) {
           disposeParsedGltf(gltf)
@@ -1325,48 +3395,80 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
           return
         }
 
+        // Build native kernels BEFORE createMoundMaterial mutates WebGL2 material.map mipmaps.
+        const nativeState = await buildNativeGrassState(
+          gltf,
+          extras,
+          prototypeMeshes,
+          grassProtoMeshes,
+          ownedGeometries,
+          ownedTextures
+        )
+
+        if (disposed || request !== generation) {
+          disposeTexturesAndGeometries(ownedTextures, ownedGeometries, ownedMaterials)
+          disposeParsedGltf(gltf)
+          parsedGltf = null
+          return
+        }
+
         const decodedPatches = new Map<string, DecodedMoundPatch>(patchEntries)
-        const nextRuntime = buildRuntime(gltf, extras, prototypeMeshes, decodedPatches)
+        const decodedGrassMoundPatches = new Map<string, DecodedMoundPatch>(grassPatchEntries)
+        const nextRuntime = buildRuntime(
+          gltf,
+          extras,
+          prototypeMeshes,
+          decodedPatches,
+          decodedGrassMoundPatches,
+          nativeState,
+          ownedMaterials,
+          ownedGeometries,
+          ownedTextures
+        )
         parsedGltf = null
         pendingRuntime = nextRuntime
 
         syncFadeRanges(nextRuntime)
-        const initialPending = syncItems(nextRuntime)
 
-        if (initialPending.length > 0) {
-          const stale = () => disposed || request !== generation || signal.aborted
-          const ready = await prepareSceneObject(nextRuntime.root, stale)
-          if (stale()) {
-            disposeRuntime(nextRuntime)
-            pendingRuntime = null
-            return
-          }
-          if (ready) {
-            for (const { kind } of initialPending) nextRuntime.preparedKinds.add(kind)
+        const useNativeWebGpuPath =
+          Boolean(options.webgpuActive?.value) && nextRuntime.native !== null
+
+        if (!useNativeWebGpuPath) {
+          const initialPending = syncLegacyItems(nextRuntime)
+          if (initialPending.length > 0) {
+            const stale = () => disposed || request !== generation || signal.aborted
+            const ready = await prepareSceneObject(nextRuntime.root, stale)
+            if (stale()) {
+              disposeRuntime(nextRuntime)
+              pendingRuntime = null
+              return
+            }
+            if (ready) {
+              for (const { kind } of initialPending) nextRuntime.preparedKinds.add(kind)
+            }
           }
         }
 
         runtime = nextRuntime
         pendingRuntime = null
 
-        if (itemsDirty) {
-          syncFadeRanges(nextRuntime)
-          const latePending = syncItems(nextRuntime)
-          if (active.value && latePending.length > 0) {
-            preparePendingMounds(nextRuntime, latePending)
-          }
-        }
-
         if (active.value) {
-          nextRuntime.root.visible = nextRuntime.hasActiveMounds
+          syncFadeRanges(nextRuntime)
+          // Start hidden so syncRuntimeState observes initial visibility transition and invalidates once.
+          nextRuntime.root.visible = false
+          syncRuntimeState(nextRuntime)
           grassObject.value = markRaw(nextRuntime.root)
-          if (nextRuntime.hasActiveMounds) options.invalidate()
         } else {
           nextRuntime.root.visible = false
           grassObject.value = null
+          webgpuGrassPayload.value = null
         }
       } catch (cause) {
-        if (pendingRuntime) disposeRuntime(pendingRuntime)
+        if (pendingRuntime) {
+          disposeRuntime(pendingRuntime)
+        } else {
+          disposeTexturesAndGeometries(ownedTextures, ownedGeometries, ownedMaterials)
+        }
         if (parsedGltf) disposeParsedGltf(parsedGltf)
         if (disposed || request !== generation || signal.aborted) return
         error.value = cause instanceof Error ? cause.message : String(cause)
@@ -1388,7 +3490,7 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
         moundPrepGeneration++
         if (pendingPrep) {
           pendingPrep = false
-          itemsDirty = true
+          legacyDirty = true
         }
         if (controller) {
           generation++
@@ -1399,22 +3501,25 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
         if (runtime) {
           runtime.root.visible = false
         }
+        let invalidated = false
+        if (webgpuGrassPayload.value !== null) {
+          webgpuGrassPayload.value = null
+          invalidated = true
+        }
         if (grassObject.value !== null) {
           grassObject.value = null
-          options.invalidate()
+          invalidated = true
         }
+        if (invalidated) options.invalidate()
         return
       }
 
       if (runtime) {
         syncFadeRanges(runtime)
-        const pending = itemsDirty ? syncItems(runtime) : []
-        if (pending.length > 0) preparePendingMounds(runtime, pending)
-        runtime.root.visible = runtime.hasActiveMounds
         if (grassObject.value !== runtime.root) {
           grassObject.value = markRaw(runtime.root)
         }
-        if (runtime.hasActiveMounds) options.invalidate()
+        syncRuntimeState(runtime)
         return
       }
 
@@ -1430,29 +3535,106 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
   watch(options.shadingQuality, () => {
     if (disposed || !runtime || !active.value) return
     syncFadeRanges(runtime)
-    if (runtime.hasActiveMounds) options.invalidate()
+    if (runtime.root.visible) options.invalidate()
   })
 
+  let lastItemsGeometrySignature: ItemGeometrySignature | null = captureItemGeometrySignature(
+    options.items.value
+  )
+
+  // Coalesce items + gizmo-drag suspension updates into a single post-flush sync so mouseUp
+  // (which commits items and clears suspended simultaneously) runs syncRuntimeState at most once.
   watch(
-    options.items,
-    () => {
+    [
+      options.items,
+      () => options.suspended?.value ?? false,
+      () => options.suspendedItemIds?.value ?? null,
+    ],
+    (
+      [nextItems, nextSuspended, nextSuspendedIds],
+      [prevItems, prevSuspended, prevSuspendedIds]
+    ) => {
       if (disposed) return
-      itemsDirty = true
+      const itemsChanged = nextItems !== prevItems
+      const suspendChanged =
+        nextSuspended !== prevSuspended || nextSuspendedIds !== prevSuspendedIds
+      let geometryChanged = false
+      if (itemsChanged) {
+        if (matchesItemGeometrySignature(lastItemsGeometrySignature, nextItems)) {
+          // Non-geometry edit (e.g. lamp state / ColorMap): keep clean caches synced without rebuilding.
+          if (!legacyDirty && legacySyncedItems !== null) legacySyncedItems = nextItems
+          if (!nativeFlowerDirty && nativeFlowerSyncedItems !== null) {
+            nativeFlowerSyncedItems = nextItems
+          }
+          if (!nativeGrassDirty && nativeGrassSyncedItems !== null) {
+            nativeGrassSyncedItems = nextItems
+          }
+        } else {
+          lastItemsGeometrySignature = captureItemGeometrySignature(nextItems)
+          geometryChanged = true
+          const unchangedLegacy = nextItems === legacySyncedItems && !legacyDirty
+          const unchangedNative =
+            nextItems === nativeFlowerSyncedItems &&
+            !nativeFlowerDirty &&
+            nextItems === nativeGrassSyncedItems &&
+            !nativeGrassDirty
+          if (!unchangedLegacy || !unchangedNative) {
+            legacyDirty = true
+            nativeFlowerDirty = true
+            nativeGrassDirty = true
+            terrainFlattenDirty = true
+          }
+        }
+      }
+      if (!geometryChanged && !suspendChanged) return
       if (!runtime || !active.value) return
-      const hadVisible = runtime.root.visible
-      const pending = syncItems(runtime)
-      if (pending.length > 0) preparePendingMounds(runtime, pending)
-      runtime.root.visible = runtime.hasActiveMounds
-      if (hadVisible || runtime.hasActiveMounds) options.invalidate()
+      syncRuntimeState(runtime)
     },
     { flush: 'post' }
   )
+
+  if (options.terrainEnabled) {
+    watch(options.terrainEnabled, () => {
+      if (disposed || !runtime || !active.value) return
+      syncRuntimeState(runtime)
+    })
+  }
+
+  if (options.grassDistance) {
+    watch(options.grassDistance, () => {
+      if (disposed || !runtime || !active.value) return
+      syncRuntimeState(runtime)
+    })
+  }
+
+  if (options.itemInfoRevision) {
+    watch(options.itemInfoRevision, () => {
+      if (disposed) return
+      legacyDirty = true
+      nativeFlowerDirty = true
+      nativeGrassDirty = true
+      terrainFlattenDirty = true
+      if (!runtime || !active.value) return
+      syncRuntimeState(runtime)
+    })
+  }
+
+  if (options.webgpuActive) {
+    watch(options.webgpuActive, () => {
+      if (disposed || !runtime || !active.value) return
+      syncRuntimeState(runtime)
+    })
+  }
 
   onScopeDispose(() => {
     disposed = true
     generation++
     moundPrepGeneration++
     pendingPrep = false
+    cancelDeferredTerrainFlatten()
+    legacySyncedItems = null
+    nativeFlowerSyncedItems = null
+    nativeGrassSyncedItems = null
     controller?.abort()
     controller = null
     if (runtime) {
@@ -1460,11 +3642,13 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
       runtime = null
     }
     grassObject.value = null
+    webgpuGrassPayload.value = null
     error.value = null
   })
 
   return {
     grassObject,
+    webgpuGrassPayload,
     error,
   }
 }

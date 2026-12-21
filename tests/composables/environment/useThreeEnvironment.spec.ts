@@ -17,8 +17,17 @@ import {
   type WebGLRenderer,
 } from 'three'
 import { createSceneEnvironment } from '@/composables/environment/useThreeEnvironment'
-import { resetHomeDistanceTint } from '@/composables/environment/homeOutput'
-import { HOME_LIGHT_UNIT_SCALE, homeNightLightLift } from '@/lib/environment/homeEnvironmentData'
+import {
+  computeHomeExposure,
+  homeOutputUniforms,
+  resetHomeDistanceTint,
+} from '@/composables/environment/homeOutput'
+import {
+  HOME_LIGHT_UNIT_SCALE,
+  HOME_PAPER_CHAR_INDIRECT_SCALE,
+  homeLumenSkyBoost,
+  homeSkyVisibility,
+} from '@/lib/environment/homeEnvironmentData'
 import { sampleHomeTod } from '@/lib/environment/homeTod'
 import { setEnvironmentDiffuseWeight, setEnvironmentReflection } from '@nuan5-pro/render'
 
@@ -63,10 +72,14 @@ vi.mock('three/addons/loaders/HDRLoader.js', () => ({
     }
   },
 }))
-vi.mock('@/composables/environment/homeOutput', () => ({
-  updateHomeOutput: vi.fn(),
-  resetHomeDistanceTint: vi.fn(),
-}))
+vi.mock('@/composables/environment/homeOutput', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/composables/environment/homeOutput')>()
+  return {
+    ...actual,
+    updateHomeOutput: vi.fn(),
+    resetHomeDistanceTint: vi.fn(),
+  }
+})
 vi.mock('@/composables/environment/preparePmrem', () => ({
   preparePmrem: async (
     _renderer: unknown,
@@ -167,29 +180,79 @@ it('updates terrain specular radiance, untinted upper SH, lower-hemisphere bounc
   expect(noon!.every((channel) => channel > 0)).toBe(true)
 
   const probe = scene.getObjectByName('editor-home-source-irradiance') as LightProbe
-  expect(HOME_LIGHT_UNIT_SCALE).toBe(2.4)
-  expect(sun.intensity).toBeCloseTo((7 * 4.2) / HOME_LIGHT_UNIT_SCALE, 6)
-  expect(probe.intensity).toBeCloseTo((3 * 1.72 * 1.0) / HOME_LIGHT_UNIT_SCALE, 6)
-  expect(scene.environmentIntensity).toBeCloseTo(3 * 0.9, 6)
-  const upIrrad = probe.sh
-    .getIrradianceAt(new Vector3(0, 0, 1), new Vector3())
-    .multiplyScalar(probe.intensity)
-  const downIrrad = probe.sh
-    .getIrradianceAt(new Vector3(0, 0, -1), new Vector3())
-    .multiplyScalar(probe.intensity)
-  // Upper hemisphere trims warm daytime surroundBounce to keep crisp cool sky-blue shadows (B/R > 2.4),
-  // while CLFS_BaseLightMuti keeps sunlit horizontal stone balanced neutral-warm.
+  expect(HOME_LIGHT_UNIT_SCALE).toBe(1)
+  // Environment pixels (GBufferB.a bit7 == 0) take unclamped CLFS_BaseLightMuti (7 * 4.2 = 29.4);
+  // PaperCharacter pixels (bit7 == 1) scale down via editorPaperCharSunScale to exact 7.0.
+  expect(sun.intensity).toBeCloseTo(29.4, 6)
+  const outputUniforms = homeOutputUniforms(renderer)
+  expect(outputUniforms.editorPaperCharSunScale.value).toBeCloseTo(1 / 4.2, 6)
+  expect(sun.intensity * outputUniforms.editorPaperCharSunScale.value).toBeCloseTo(7, 6)
+  expect(outputUniforms.editorPaperCharIndirectScale.value).toBe(HOME_PAPER_CHAR_INDIRECT_SCALE)
+  expect(outputUniforms.editorPaperCharFillScale.value).toBe(1.1)
+  expect(probe.intensity).toBeCloseTo(
+    (3 * homeLumenSkyBoost(1) * homeSkyVisibility(1)) / HOME_LIGHT_UNIT_SCALE,
+    6
+  )
+  expect(probe.intensity).toBeCloseTo(3.3, 6)
+  expect(scene.environmentIntensity).toBeCloseTo((3 * 0.9) / HOME_LIGHT_UNIT_SCALE, 6)
   const noonSample = sampleHomeTod(720)
+  const noonExposure = computeHomeExposure(noonSample)
+  expect(noonExposure).toBeGreaterThanOrEqual(0.65)
+  expect(noonExposure).toBeLessThanOrEqual(0.67)
+  expect(scene.environmentIntensity * noonExposure).toBeCloseTo(1.78, 1)
+
+  const evalShOverPi = (nx: number, ny: number, nz: number) =>
+    probe.sh
+      .getIrradianceAt(new Vector3(nx, ny, nz).normalize(), new Vector3())
+      .multiplyScalar(probe.intensity / Math.PI)
+
+  const upOverPi = evalShOverPi(0, 0, 1)
+  const negXOverPi = evalShOverPi(-1, 0, 0)
+  const posXOverPi = evalShOverPi(1, 0, 0)
+  const negYOverPi = evalShOverPi(0, -1, 0)
+  const posYOverPi = evalShOverPi(0, 1, 0)
+  const down45OverPi = evalShOverPi(-1, 0, -1)
+  const downOverPi = evalShOverPi(0, 0, -1)
+
+  // +Z upward irradiance stays locked to Live UE5 frame96039 Lawn_bg ([0.68..0.74, 0.89..0.96, 1.90..1.98]).
+  expect(upOverPi.x).toBeGreaterThanOrEqual(0.68)
+  expect(upOverPi.x).toBeLessThanOrEqual(0.74)
+  expect(upOverPi.y).toBeGreaterThanOrEqual(0.89)
+  expect(upOverPi.y).toBeLessThanOrEqual(0.96)
+  expect(upOverPi.z).toBeGreaterThanOrEqual(1.9)
+  expect(upOverPi.z).toBeLessThanOrEqual(1.98)
+  // Upper hemisphere keeps crisp cool sky-blue shadows (B/R > 2.4) while sunlit surfaces stay neutral-warm.
   const noonDirectR = sun.color.r * sun.intensity * noonSample.sunDirectionWorld[2]
   const noonDirectB = sun.color.b * sun.intensity * noonSample.sunDirectionWorld[2]
-  expect((noonDirectR + upIrrad.x) / (noonDirectB + upIrrad.z)).toBeGreaterThan(0.95)
-  expect(upIrrad.z / upIrrad.x).toBeGreaterThan(2.4)
-  expect(downIrrad.x).toBeGreaterThan(0.5)
-  expect(downIrrad.y).toBeGreaterThan(0.6)
-  expect(downIrrad.z).toBeGreaterThan(0.3)
-  expect(downIrrad.x).toBeLessThan(upIrrad.x * 0.65)
-  expect(downIrrad.y).toBeLessThan(upIrrad.y * 0.65)
-  expect(downIrrad.z).toBeLessThan(upIrrad.z * 0.25)
+  expect(
+    (noonDirectR + upOverPi.x * Math.PI) / (noonDirectB + upOverPi.z * Math.PI)
+  ).toBeGreaterThan(0.95)
+  expect(upOverPi.z / upOverPi.x).toBeGreaterThan(2.4)
+
+  // Horizontal sun-facing (-X, -Y) aligns with sun azimuth and matches frame96039 eid 11403 (~[0.85..0.98, 1.10..1.25, 1.95..2.20]).
+  expect(negXOverPi.x).toBeGreaterThan(posXOverPi.x)
+  expect(negYOverPi.x).toBeGreaterThan(posYOverPi.x)
+  for (const horiz of [negXOverPi, negYOverPi]) {
+    expect(horiz.x).toBeGreaterThanOrEqual(0.85)
+    expect(horiz.x).toBeLessThanOrEqual(0.98)
+    expect(horiz.y).toBeGreaterThanOrEqual(1.1)
+    expect(horiz.y).toBeLessThanOrEqual(1.25)
+    expect(horiz.z).toBeGreaterThanOrEqual(1.95)
+    expect(horiz.z).toBeLessThanOrEqual(2.2)
+  }
+  expect(posYOverPi.x).toBeGreaterThanOrEqual(0.8)
+  expect(posYOverPi.y).toBeGreaterThanOrEqual(1.02)
+  expect(posYOverPi.z).toBeGreaterThanOrEqual(1.95)
+
+  // Downward (-45 deg and -Z) reconstructs LumenSkylightLeaking + sunlit meadow bounce (~[0.80..0.92, 1.05..1.18, 1.90..2.15]).
+  for (const down of [down45OverPi, downOverPi]) {
+    expect(down.x).toBeGreaterThanOrEqual(0.8)
+    expect(down.x).toBeLessThanOrEqual(0.92)
+    expect(down.y).toBeGreaterThanOrEqual(1.05)
+    expect(down.y).toBeLessThanOrEqual(1.18)
+    expect(down.z).toBeGreaterThanOrEqual(1.9)
+    expect(down.z).toBeLessThanOrEqual(2.15)
+  }
 
   // Verify SLW water reflection receives waterReflectionTint directly (independent of generalReflectionTint).
   environment.update('home', 3.5 * 60)
@@ -200,36 +263,36 @@ it('updates terrain specular radiance, untinted upper SH, lower-hemisphere bounc
 
   environment.update('home', 21.5 * 60)
   expect(scene.userData.homeDayWeight).toBe(0)
-  const night2130Lift = homeNightLightLift(sampleHomeTod(21.5 * 60))
-  expect(sun.intensity).toBeCloseTo(((3.5 * 3.1) / HOME_LIGHT_UNIT_SCALE) * night2130Lift, 6)
+  expect(sun.intensity).toBeCloseTo(3.5 * 3.1, 6)
+  expect(outputUniforms.editorPaperCharSunScale.value).toBeCloseTo(1 / 3.1, 6)
+  expect(outputUniforms.editorPaperCharIndirectScale.value).toBe(HOME_PAPER_CHAR_INDIRECT_SCALE)
   expect(probe.intensity).toBeCloseTo(
-    ((4.5 * 1.4 * 0.94) / HOME_LIGHT_UNIT_SCALE) * night2130Lift,
+    (4.5 * homeLumenSkyBoost(0) * homeSkyVisibility(0)) / HOME_LIGHT_UNIT_SCALE,
     6
   )
-  expect(scene.environmentIntensity).toBeCloseTo(4.5 * 0.98 * night2130Lift, 6)
+  expect(scene.environmentIntensity).toBeCloseTo((4.5 * 0.98) / HOME_LIGHT_UNIT_SCALE, 6)
 
   environment.update('home', 0)
   expect(scene.userData.homeDayWeight).toBe(0)
-  const night0000Lift = homeNightLightLift(sampleHomeTod(0))
-  expect(sun.intensity).toBeCloseTo(((3.5 * 3.1) / HOME_LIGHT_UNIT_SCALE) * night0000Lift, 6)
+  expect(sun.intensity).toBeCloseTo(3.5 * 3.1, 6)
+  expect(outputUniforms.editorPaperCharSunScale.value).toBeCloseTo(1 / 3.1, 6)
+  expect(outputUniforms.editorPaperCharIndirectScale.value).toBe(HOME_PAPER_CHAR_INDIRECT_SCALE)
+  expect(outputUniforms.editorPaperCharFillScale.value).toBeCloseTo(0.165, 6)
   expect(probe.intensity).toBeCloseTo(
-    ((4.5 * 1.4 * 0.94) / HOME_LIGHT_UNIT_SCALE) * night0000Lift,
+    (4.5 * homeLumenSkyBoost(0) * homeSkyVisibility(0)) / HOME_LIGHT_UNIT_SCALE,
     6
   )
-  expect(scene.environmentIntensity).toBeCloseTo(4.5 * 0.98 * night0000Lift, 6)
+  expect(scene.environmentIntensity).toBeCloseTo((4.5 * 0.98) / HOME_LIGHT_UNIT_SCALE, 6)
   const nightCall = vi.mocked(setEnvironmentReflection).mock.lastCall
   expect(nightCall?.[1]).toEqual([1, 0.51, 0.3])
   const night = nightCall?.[4]
   expect(night).toHaveLength(3)
   expect(night!.every((channel, i) => channel < noon![i]!)).toBe(true)
-  // Night lower-hemisphere bounce must stay darker than the night sky on all channels.
-  const nightUp = probe.sh
-    .getIrradianceAt(new Vector3(0, 0, 1), new Vector3())
-    .multiplyScalar(probe.intensity)
-  const nightDown = probe.sh
-    .getIrradianceAt(new Vector3(0, 0, -1), new Vector3())
-    .multiplyScalar(probe.intensity)
+  // Night lower-hemisphere bounce stays dark and below the night sky on all channels.
+  const nightUp = evalShOverPi(0, 0, 1)
+  const nightDown = evalShOverPi(0, 0, -1)
   expect(nightUp.z / nightUp.x).toBeGreaterThan(2.3)
+  expect(nightUp.z).toBeLessThan(0.26)
   expect(nightDown.x).toBeLessThan(nightUp.x)
   expect(nightDown.y).toBeLessThan(nightUp.y)
   expect(nightDown.z).toBeLessThan(nightUp.z)
@@ -237,6 +300,9 @@ it('updates terrain specular radiance, untinted upper SH, lower-hemisphere bounc
   vi.mocked(resetHomeDistanceTint).mockClear()
   environment.update('studio', 0)
   expect(scene.userData.homeDayWeight).toBe(1)
+  expect(outputUniforms.editorPaperCharSunScale.value).toBe(1)
+  expect(outputUniforms.editorPaperCharIndirectScale.value).toBe(1)
+  expect(outputUniforms.editorPaperCharFillScale.value).toBe(0)
   expect(resetHomeDistanceTint).toHaveBeenCalledWith(renderer)
   expect(setEnvironmentReflection).toHaveBeenLastCalledWith(renderer, [1, 1, 1], [1, 1, 1])
 })
@@ -491,5 +557,32 @@ it('reports environment readiness across async home PMREM, sky preparation, and 
     fallbackEnv.dispose()
     warnSpy.mockRestore()
     skyState.hdrLoad.mockImplementation(async () => new Texture())
+  }
+})
+
+it('skips WebGL2 shadow-bounds scene traversal in beforeRender when WebGPU is active', () => {
+  const testScene = new Scene()
+  const terrain = new Mesh(new BoxGeometry(50000, 40000, 6000), new MeshBasicMaterial())
+  terrain.receiveShadow = true
+  testScene.add(terrain)
+
+  let webgpuActive = true
+  const env = createSceneEnvironment(renderer, testScene, invalidate, 'original', {
+    isWebGpuActive: () => webgpuActive,
+  })
+  try {
+    env.update('studio', 720)
+    const traverseSpy = vi.spyOn(testScene, 'traverseVisible')
+    renderer.shadowMap.needsUpdate = true
+    env.beforeRender()
+    expect(traverseSpy).not.toHaveBeenCalled()
+
+    webgpuActive = false
+    env.beforeRender()
+    expect(traverseSpy).toHaveBeenCalledTimes(1)
+  } finally {
+    env.dispose()
+    terrain.geometry.dispose()
+    ;(terrain.material as MeshBasicMaterial).dispose()
   }
 })

@@ -290,8 +290,8 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
       const next = new Float32Array(radiance.length)
       const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
       const nightWeight = 1 - dayWeight
-      const skyScale = 1 - 0.3 * dayWeight
-      const horizonScale = 1 - 0.48 * dayWeight
+      const moonElevation = Math.max(0, Math.min(1, sample.atmosphereSunDirectionWorld[2] / 0.57))
+      const nightGlowScale = 0.55 + 0.45 * moonElevation
       let start = performance.now()
       for (let y = 0; y < height; y++) {
         if (disposed || version !== atmosphereRevision) return
@@ -306,7 +306,8 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
           )
         )
         const horizon = t ** sample.skyGradientPower
-        const nightAirglow = nightWeight * (0.42 + 0.45 * (1 - y / (height - 1)) ** 1.6)
+        const nightAirglow =
+          nightWeight * nightGlowScale * (0.42 + 0.45 * (1 - y / (height - 1)) ** 1.6)
         for (let x = 0; x < width; x++) {
           const color = sampleAtmosphere(
             sample.atmosphere,
@@ -317,10 +318,7 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
           const offset = (y * width + x) * 4
           for (let c = 0; c < 3; c++) {
             const scattered =
-              color[c]! *
-              skyScale *
-              sample.skyZenith[c]! *
-              (1 + horizon * horizonScale * sample.skyHorizon[c]!)
+              color[c]! * sample.skyZenith[c]! * (1 + horizon * sample.skyHorizon[c]!)
             const airglow = nightAirglow * sample.atmosphere.fogColor[c]!
             next[offset + c] = scattered + airglow
           }
@@ -357,24 +355,33 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
       sky.uniforms.sunVisible!.value = sample.sunVisible
       const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
       const nightWeight = 1 - dayWeight
-      const dayCloudScale = 0.76
-      // Daytime keeps crisp shaded cumulus bellies + bright tops without fog washout;
+      const hour = sample.minute / 60
+      // home-sky.glb's 8-bit CA_CloudTODColor clamps Midday MPC_TOD.CloudTint [1.363, 1.610, 1.780]
+      // to [1, 1, 1]; restore the HDR boost over the Midday window while leaving sunrise/dusk/night untouched.
+      const middayCloudWeight =
+        dayWeight *
+        Math.max(0, Math.min(1, (hour - 6) * 2)) *
+        Math.max(0, Math.min(1, (20.5 - hour) * 2))
+      const cloudHdrR = 1 + 0.363 * middayCloudWeight
+      const cloudHdrG = 1 + 0.61 * middayCloudWeight
+      const cloudHdrB = 1 + 0.78 * middayCloudWeight
+      // Daytime keeps authored cumulus shading under native 1.0x exposure;
       // nighttime narrows the 50:1 shade-to-bloom spread to ~2.5:1 while homeCloudTODColor() owns overall night luminance.
       cloudUniforms.cloudShade.value.set(
-        sample.cloudShade[0] * dayCloudScale * dayWeight + 0.42 * nightWeight,
-        sample.cloudShade[1] * dayCloudScale * dayWeight + 0.52 * nightWeight,
-        sample.cloudShade[2] * dayCloudScale * dayWeight + 0.78 * nightWeight
+        (sample.cloudShade[0] * dayWeight + 0.42 * nightWeight) * cloudHdrR,
+        (sample.cloudShade[1] * dayWeight + 0.52 * nightWeight) * cloudHdrG,
+        (sample.cloudShade[2] * dayWeight + 0.78 * nightWeight) * cloudHdrB
       )
       cloudUniforms.cloudMid.value.set(
-        dayCloudScale * dayWeight + 0.68 * nightWeight,
-        dayCloudScale * dayWeight + 0.76 * nightWeight,
-        dayCloudScale * dayWeight + 0.96 * nightWeight
+        (dayWeight + 0.68 * nightWeight) * cloudHdrR,
+        (dayWeight + 0.76 * nightWeight) * cloudHdrG,
+        (dayWeight + 0.96 * nightWeight) * cloudHdrB
       )
       const nightLightScale = 0.32
       cloudUniforms.cloudLight.value.set(
-        sample.cloudLight[0] * (dayCloudScale * dayWeight + nightLightScale * nightWeight),
-        sample.cloudLight[1] * (dayCloudScale * dayWeight + nightLightScale * nightWeight),
-        sample.cloudLight[2] * (dayCloudScale * dayWeight + nightLightScale * nightWeight)
+        sample.cloudLight[0] * (dayWeight + nightLightScale * nightWeight) * cloudHdrR,
+        sample.cloudLight[1] * (dayWeight + nightLightScale * nightWeight) * cloudHdrG,
+        sample.cloudLight[2] * (dayWeight + nightLightScale * nightWeight) * cloudHdrB
       )
       mountains.update(sample)
 

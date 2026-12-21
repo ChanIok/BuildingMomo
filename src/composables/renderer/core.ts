@@ -2,12 +2,16 @@ import { useRenderItems } from '@/composables/renderer/shared/renderItems'
 import { retainInstances } from '@/composables/renderer/shared/retainInstances'
 import { ref, watch, onUnmounted, computed, type Ref } from 'vue'
 import {
-  Matrix4,
-  Vector3,
+  BoxGeometry,
   InstancedBufferAttribute,
+  InstancedMesh,
+  Matrix4,
+  MeshBasicMaterial,
+  Vector3,
+  WebGLRenderTarget,
   type Camera,
   type Raycaster,
-  type InstancedMesh,
+  type WebGLRenderer,
 } from 'three'
 import { ObjectBVH } from 'three-mesh-bvh'
 import { useEditorStore } from '@/stores/editorStore'
@@ -19,7 +23,8 @@ import type { ViewPreset } from '@/types/editor'
 import { useBoxMode } from '@/composables/renderer/modes/useBoxMode'
 import { useIconMode } from '@/composables/renderer/modes/useIconMode'
 import { useSimpleBoxMode } from '@/composables/renderer/modes/useSimpleBoxMode'
-import { useModelMode } from '@/composables/renderer/modes/useModelMode'
+import { useModelMode, type ModelStreamCameraPose } from '@/composables/renderer/modes/useModelMode'
+import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import { useInstanceColor } from '@/composables/renderer/shared/useInstanceColor'
 import { useInstanceMatrix } from '@/composables/renderer/shared/useInstanceMatrix'
 import { useSelectionOutline } from '@/composables/renderer/shared/useSelectionOutline'
@@ -38,14 +43,18 @@ import type {
 import { initBVH } from './bvh'
 import { initEulerMatrixCache } from '@nuan5-pro/render'
 import { requiredInstanceCount } from '@/lib/viewport/renderInstanceBudget'
-import { invalidateScene } from '@/composables/viewport/useSceneInvalidate'
+import { invalidateOverlay, invalidateScene } from '@/composables/viewport/useSceneInvalidate'
+import { beginPhase, endPhase } from '@/lib/perf/renderProfiler'
 import type { ScreenPoint } from '@/lib/geometry/screenGeometry'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
 
 // 全局 BVH 初始化标志（确保只初始化一次）
 let bvhInitialized = false
 
-export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
+export function useThreeInstancedRenderer(
+  isTransformDragging?: Ref<boolean>,
+  getCameraPose?: () => ModelStreamCameraPose | null
+) {
   const editorStore = useEditorStore()
   const gameDataStore = useGameDataStore()
   const settingsStore = useSettingsStore()
@@ -90,6 +99,46 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   let modelPickBVH: ObjectBVH | null = null
   let modelPickMeshMap: Map<string, InstancedMesh> | null = null
   let modelPickBoundsDirty = false
+  let idlePickWarmHandle: number | null = null
+  let idlePickWarmUsesRic = false
+  let outlinePrewarmed = false
+
+  function cancelIdlePickIndexWarm() {
+    if (idlePickWarmHandle === null) return
+    if (idlePickWarmUsesRic && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(idlePickWarmHandle)
+    } else {
+      clearTimeout(idlePickWarmHandle)
+    }
+    idlePickWarmHandle = null
+    idlePickWarmUsesRic = false
+  }
+
+  function invalidateModelPickIndex(scheduleIdleWarm = false) {
+    cancelIdlePickIndexWarm()
+    modelPickBVH = null
+    modelPickMeshMap = null
+    modelPickBoundsDirty = false
+    if (!scheduleIdleWarm || isDisposed) return
+    // When nuan5-render provides its own TLAS pick(), avoid building a redundant Three ObjectBVH over model batches.
+    if (typeof furnitureRender.value?.pick === 'function') return
+    const run = () => {
+      idlePickWarmHandle = null
+      idlePickWarmUsesRic = false
+      if (
+        isDisposed ||
+        !interactionReady.value ||
+        settingsStore.settings.threeDisplayMode !== 'model'
+      ) {
+        return
+      }
+      if (!modelPickBVH) rebuildModelPickIndex()
+    }
+    if (typeof requestIdleCallback === 'function') {
+      idlePickWarmUsesRic = true
+      idlePickWarmHandle = requestIdleCallback(run, { timeout: 600 })
+    }
+  }
 
   function isViewportCaptureReady() {
     const mode = settingsStore.settings.threeDisplayMode
@@ -141,6 +190,35 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       return new Set([colorManager.hoveredItemId.value])
     }
     return null
+  }
+
+  function updateHoverOutlineOnly() {
+    const hoveredIds = getEffectiveHoveredIds()
+    const outlineWithHover = selectionOutline as typeof selectionOutline & {
+      updateHover?: (
+        hoveredIds: Set<string> | null,
+        meshMap: Map<string, InstancedMesh>,
+        internalIdToMeshInfo: Map<string, { meshKey: string; localIndex: number }>,
+        fallbackMesh: InstancedMesh | null
+      ) => void
+    }
+    if (typeof outlineWithHover.updateHover === 'function') {
+      outlineWithHover.updateHover(
+        hoveredIds,
+        modelMode.meshMap.value,
+        modelMode.internalIdToMeshInfo.value,
+        modelMode.fallbackMesh.value
+      )
+      return
+    }
+    const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set<string>()
+    selectionOutline.updateMasks(
+      selectedItemIds,
+      hoveredIds,
+      modelMode.meshMap.value,
+      modelMode.internalIdToMeshInfo.value,
+      modelMode.fallbackMesh.value
+    )
   }
 
   async function rebuildLoop() {
@@ -252,6 +330,24 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
         const committed = await modelMode.rebuild({
           items,
           isStale,
+          getCameraPose,
+          onProgressiveCommit: () => {
+            if (isDisposed || isStale()) return
+            invalidateModelPickIndex(false)
+            const fallbackMesh = modelMode.fallbackMesh.value
+            const selectedIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
+            const hoveredIds = getEffectiveHoveredIds()
+            if (selectedIds.size > 0 || (hoveredIds && hoveredIds.size > 0)) {
+              selectionOutline.reconcileMaskMeshes(modelMode.meshMap.value, fallbackMesh)
+              selectionOutline.updateMasks(
+                selectedIds,
+                hoveredIds,
+                modelMode.meshMap.value,
+                modelMode.internalIdToMeshInfo.value,
+                fallbackMesh
+              )
+            }
+          },
         })
         if (!committed || isStale()) {
           return
@@ -267,13 +363,16 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
             modelMode.internalIdToMeshInfo.value,
             modelMode.fallbackMesh.value
           )
-          modelPickBoundsDirty = true
-          selectionOutline.updateMatrices(modelMode.meshMap.value, modelMode.fallbackMesh.value)
+          if (modelMode.matricesChanged) {
+            modelPickBoundsDirty = true
+            selectionOutline.updateMatrices(modelMode.meshMap.value, modelMode.fallbackMesh.value)
+          }
           invalidateScene()
           return
         }
 
-        rebuildModelPickIndex()
+        // Defer ObjectBVH construction until first hover/click or idle slice to keep load/commit unblocked.
+        invalidateModelPickIndex(true)
 
         const fallbackMesh = modelMode.fallbackMesh.value
 
@@ -436,29 +535,27 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       // 如果鼠标移到了其他物体或空处，解除抑制
       if (colorManager.suppressedHoverId.value && id !== colorManager.suppressedHoverId.value) {
         colorManager.suppressedHoverId.value = null
+        if (colorManager.hoveredItemId.value === id) return
       }
 
       colorManager.hoveredItemId.value = id
 
-      const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
-      selectionOutline.updateMasks(
-        selectedItemIds,
-        getEffectiveHoveredIds(),
-        modelMode.meshMap.value,
-        modelMode.internalIdToMeshInfo.value,
-        modelMode.fallbackMesh.value
-      )
-    } else {
-      // Box/Icon/SimpleBox 模式：使用颜色系统处理 hover 高亮
-      colorManager.setHoveredItemId(
-        id,
-        mode,
-        meshTarget,
-        iconMeshTarget,
-        simpleBoxMeshTarget,
-        currentIdToIndexMap
-      )
+      const outlineStart = beginPhase('hover.outlineUpdate')
+      updateHoverOutlineOnly()
+      endPhase('hover.outlineUpdate', outlineStart)
+      invalidateOverlay()
+      return
     }
+
+    // Box/Icon/SimpleBox 模式：使用颜色系统处理 hover 高亮
+    colorManager.setHoveredItemId(
+      id,
+      mode,
+      meshTarget,
+      iconMeshTarget,
+      simpleBoxMeshTarget,
+      currentIdToIndexMap
+    )
 
     invalidateScene()
   }
@@ -690,6 +787,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   }
 
   function rebuildModelPickIndex() {
+    const start = beginPhase('hover.pickBvhBuild')
     const meshes = getModelMeshesWithIndexMap()
       .filter(({ mesh }) => mesh.count > 0)
       .map(({ mesh }) => mesh)
@@ -697,21 +795,55 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     modelPickBVH = meshes.length > 0 ? new ObjectBVH(meshes) : null
     modelPickMeshMap = modelMode.meshMap.value
     modelPickBoundsDirty = false
+    endPhase('hover.pickBvhBuild', start)
   }
 
   function pickModel(raycaster: Raycaster): RaycastHit | null {
-    // Progressive loading also commits new mesh-map snapshots before the
-    // final rebuild completes; never pick against an older instance topology.
-    if (!modelPickBVH || modelPickMeshMap !== modelMode.meshMap.value) rebuildModelPickIndex()
-    if (!modelPickBVH) return null
-    if (modelPickBoundsDirty) {
-      modelPickBVH.refit()
-      modelPickBoundsDirty = false
-    }
-
+    const pickStart = beginPhase('hover.pickModel')
     const firstHitOnly = raycaster.firstHitOnly
     raycaster.firstHitOnly = true
     try {
+      const layer = furnitureRender.value
+      if (layer && typeof layer.pick === 'function') {
+        let best: RaycastHit | null = null
+        const layerHit = layer.pick(raycaster)[0]
+        if (layerHit && layerHit.instanceId !== undefined && layerHit.id) {
+          best = {
+            instanceId: layerHit.instanceId,
+            internalId: layerHit.id,
+            distance: layerHit.distance,
+          }
+        }
+        const fallbackMesh = modelMode.fallbackMesh.value
+        if (fallbackMesh && fallbackMesh.visible && fallbackMesh.count > 0) {
+          fallbackMesh.updateWorldMatrix(true, false)
+          const fbHit = raycaster.intersectObject(fallbackMesh, false)[0]
+          if (
+            fbHit &&
+            fbHit.instanceId !== undefined &&
+            (!best || fbHit.distance < best.distance)
+          ) {
+            const internalId = modelMode.meshToLocalIndexMap.value
+              .get(fallbackMesh)
+              ?.get(fbHit.instanceId)
+            if (internalId) {
+              best = { instanceId: fbHit.instanceId, internalId, distance: fbHit.distance }
+            }
+          }
+        }
+        return best
+      }
+
+      // Fallback when layer.pick is unavailable (e.g. mocked unit tests).
+      if (!modelPickBVH || modelPickMeshMap !== modelMode.meshMap.value) rebuildModelPickIndex()
+      if (!modelPickBVH) return null
+      if (modelPickBoundsDirty) {
+        const refitStart = beginPhase('hover.pickBvhRefit')
+        modelPickBVH.refit()
+        modelPickBoundsDirty = false
+        endPhase('hover.pickBvhRefit', refitStart)
+      }
+
       const hit = modelPickBVH.raycast(raycaster)[0]
       if (!hit || hit.instanceId === undefined) return null
       const internalId = modelMode.meshToLocalIndexMap.value
@@ -720,6 +852,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       return internalId ? { instanceId: hit.instanceId, internalId, distance: hit.distance } : null
     } finally {
       raycaster.firstHitOnly = firstHitOnly
+      endPhase('hover.pickModel', pickStart)
     }
   }
 
@@ -816,8 +949,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     interactionReady.value = false
     cancelTask(activeRaycastTask)
     activeRaycastTask = null
-    modelPickBVH = null
-    modelPickMeshMap = null
+    invalidateModelPickIndex(false)
     colorManager.hoveredItemId.value = null
     colorManager.suppressedHoverId.value = null
     colorManager.setSidebarHoveredItemIds(null)
@@ -990,19 +1122,14 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
 
       syncSidebarHoveredIds()
 
-      const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
       const mode = settingsStore.settings.threeDisplayMode
 
       if (mode === 'model') {
-        selectionOutline.updateMasks(
-          selectedItemIds,
-          getEffectiveHoveredIds(),
-          modelMode.meshMap.value,
-          modelMode.internalIdToMeshInfo.value,
-          modelMode.fallbackMesh.value
-        )
+        const outlineStart = beginPhase('hover.outlineUpdate')
+        updateHoverOutlineOnly()
+        endPhase('hover.outlineUpdate', outlineStart)
         // 模型模式的悬停反馈仅使用轮廓，不修改实例颜色。
-        invalidateScene()
+        invalidateOverlay()
         return
       }
 
@@ -1156,16 +1283,69 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     }
   )
 
+  function prewarmSelectionOutline(renderer: WebGLRenderer, camera: Camera) {
+    if (isDisposed || outlinePrewarmed) return
+    outlinePrewarmed = true
+
+    const optionalPrewarm = (
+      selectionOutline as { prewarm?: (renderer: WebGLRenderer, camera?: Camera) => void }
+    ).prewarm
+    if (typeof optionalPrewarm === 'function') {
+      optionalPrewarm(renderer, camera)
+      return
+    }
+
+    // Fallback prewarm when nuan5-render does not yet expose selectionOutline.prewarm():
+    // compile maskMaterial, horizShader, and outlineShader into a tiny 2x2 offscreen RT during idle.
+    const selectedCount = editorStore.activeScheme?.selectedItemIds.value.size ?? 0
+    if (selectedCount > 0 || getEffectiveHoveredIds()) return
+
+    const dummyGeo = new BoxGeometry(1, 1, 1)
+    const dummyMat = new MeshBasicMaterial()
+    const dummyMesh = new InstancedMesh(dummyGeo, dummyMat, 1)
+    dummyMesh.setMatrixAt(0, new Matrix4())
+    dummyMesh.count = 1
+    const dummyRT = new WebGLRenderTarget(2, 2)
+    const prevRT = renderer.getRenderTarget()
+    try {
+      const dummyId = '__bm_outline_prewarm__'
+      const tempMeshes = new Map<string, InstancedMesh>([[dummyId, dummyMesh]])
+      const tempInfo = new Map<string, { meshKey: string; localIndex: number }>([
+        [dummyId, { meshKey: dummyId, localIndex: 0 }],
+      ])
+      selectionOutline.updateMasks(new Set([dummyId]), null, tempMeshes, tempInfo, null)
+      selectionOutline.renderMaskPass(renderer, camera, 2, 2)
+      renderer.setRenderTarget(dummyRT)
+      selectionOutline.renderOverlay(renderer)
+    } catch {
+      // Ignore headless/mock renderer limitations during opportunistic prewarm.
+    } finally {
+      renderer.setRenderTarget(prevRT)
+      selectionOutline.updateMasks(
+        new Set(),
+        null,
+        modelMode.meshMap.value,
+        modelMode.internalIdToMeshInfo.value,
+        modelMode.fallbackMesh.value
+      )
+      selectionOutline.reconcileMaskMeshes(modelMode.meshMap.value, modelMode.fallbackMesh.value)
+      dummyRT.dispose()
+      dummyMesh.dispose()
+      dummyGeo.dispose()
+      dummyMat.dispose()
+    }
+  }
+
   // 资源清理
   onUnmounted(() => {
     isDisposed = true
+    cancelIdlePickIndexWarm()
     rebuildPending = false
     committedScheme = null
     committedSceneVersion = -1
     deferredRebuildAfterDrag = false
     modelPickBVH = null
     modelPickMeshMap = null
-    console.log('[ThreeInstancedRenderer] Disposing resources')
     boxMode.dispose()
     iconMode.dispose()
     simpleBoxMode.dispose()
@@ -1188,6 +1368,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     updateIconFacing,
     setupIconFacing,
     interactionAdapter,
+    prewarmSelectionOutline,
     renderSelectionOutlineMaskPass: selectionOutline.renderMaskPass,
     renderSelectionOutlineOverlay: selectionOutline.renderOverlay,
     syncOutlineSceneTransform: selectionOutline.syncSceneTransform,

@@ -390,6 +390,18 @@ function viewportCameraDetails(camera: Camera): ViewportCameraInfo {
   }
 }
 
+export interface SceneCaptureWebGpuOptions {
+  isActive: () => boolean
+  renderFrame: (camera: Camera) => void
+  captureCanvas: () => Promise<HTMLCanvasElement | null>
+  /** Temporarily hide 3D world roots so the WebGL pass renders overlays only. */
+  withOverlayPass?: <T>(draw: () => T) => T
+  /** Optional check to skip the WebGL overlay pass when overlays are hidden. */
+  hasOverlay?: () => boolean
+  /** Mark the live WebGL overlay canvas dirty after a fallback full-scene draw. */
+  markOverlayDirty?: () => void
+}
+
 export function createSceneCapture(options: {
   renderer: WebGLRenderer
   scene: Scene
@@ -403,6 +415,7 @@ export function createSceneCapture(options: {
   isViewportReady?: () => boolean
   waitUntilViewportReady?: (signal: AbortSignal) => Promise<void>
   waitUntilReady?: (signal: AbortSignal) => Promise<void>
+  webgpu?: SceneCaptureWebGpuOptions
 }): AnalysisCaptureProvider & { dispose(): void } {
   let disposed = false
   let queue = Promise.resolve()
@@ -549,62 +562,128 @@ export function createSceneCapture(options: {
         'unavailable',
         '3D viewport is not ready; wait for loading and end dragging before capturing'
       )
-    const camera = options.getViewportCamera?.()
-    if (!camera)
+    const sourceCamera = options.getViewportCamera?.()
+    if (!sourceCamera)
       throw new SceneAnalysisError('unavailable', 'The active model viewport camera is unavailable')
     const source = options.renderer.domElement
     const sourceWidth = source.width,
       sourceHeight = source.height
-    if (!sourceWidth || !sourceHeight)
+    const webgpu = options.webgpu
+    const webgpuActive = Boolean(webgpu?.isActive())
+    if (!webgpuActive && (!sourceWidth || !sourceHeight))
       throw new SceneAnalysisError('unavailable', 'The model viewport has no drawable pixels')
-    camera.updateMatrixWorld(true)
-    const scale = Math.min(1, maxViewportCaptureSize / Math.max(sourceWidth, sourceHeight))
-    const width = Math.max(1, Math.round(sourceWidth * scale))
-    const height = Math.max(1, Math.round(sourceHeight * scale))
-    const state = {
-      target: options.renderer.getRenderTarget(),
-      face: options.renderer.getActiveCubeFace(),
-      level: options.renderer.getActiveMipmapLevel(),
-      viewport: options.renderer.getViewport(new Vector4()),
-      scissor: options.renderer.getScissor(new Vector4()),
-      scissorTest: options.renderer.getScissorTest(),
-      clear: options.renderer.getClearColor(new Color()),
-      alpha: options.renderer.getClearAlpha(),
-      autoClear: options.renderer.autoClear,
+    sourceCamera.updateMatrixWorld(true)
+    const camera = typeof sourceCamera.clone === 'function' ? sourceCamera.clone() : sourceCamera
+    if (camera !== sourceCamera) {
+      sourceCamera.matrixWorld.decompose(camera.position, camera.quaternion, camera.scale)
+      camera.matrixWorld.copy(sourceCamera.matrixWorld)
+      camera.matrixWorldInverse.copy(sourceCamera.matrixWorldInverse)
+      camera.projectionMatrix.copy(sourceCamera.projectionMatrix)
+      camera.projectionMatrixInverse.copy(sourceCamera.projectionMatrixInverse)
     }
-    const pixelRatio = options.renderer.getPixelRatio?.() || 1
-    try {
-      options.renderer.setRenderTarget(null)
-      // Three.js scales setViewport() by pixelRatio; pass logical CSS dimensions.
-      options.renderer.setViewport(0, 0, sourceWidth / pixelRatio, sourceHeight / pixelRatio)
-      options.renderer.setScissorTest(false)
+
+    let webgpuCanvas: HTMLCanvasElement | null = null
+    if (webgpuActive && webgpu) {
       options.withCamera(camera, () => {
         options.beforeRender()
-        options.renderer.render(options.scene, camera)
+        webgpu.renderFrame(camera)
       })
-      assertImageTask(task)
-      const { canvas, context } = createAnalysisCanvas(width, height)
-      context.drawImage(source, 0, 0, width, height)
-      const blob = await canvasImage(canvas, 'image/webp')
+      webgpuCanvas = await webgpu.captureCanvas()
       assertImageTask(task)
       if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
-      return {
-        blob,
-        width,
-        height,
-        details: {
-          viewport: { width, height },
-          camera: viewportCameraDetails(camera),
-        },
+    }
+
+    const useWebGpuBase = Boolean(webgpuCanvas && webgpuCanvas.width > 0 && webgpuCanvas.height > 0)
+    const baseWidth = useWebGpuBase ? sourceWidth || webgpuCanvas!.width : sourceWidth
+    const baseHeight = useWebGpuBase ? sourceHeight || webgpuCanvas!.height : sourceHeight
+    if (!baseWidth || !baseHeight)
+      throw new SceneAnalysisError('unavailable', 'The model viewport has no drawable pixels')
+
+    const scale = Math.min(1, maxViewportCaptureSize / Math.max(baseWidth, baseHeight))
+    const width = Math.max(1, Math.round(baseWidth * scale))
+    const height = Math.max(1, Math.round(baseHeight * scale))
+    const { canvas, context } = createAnalysisCanvas(width, height)
+
+    if (useWebGpuBase && webgpuCanvas) {
+      context.drawImage(webgpuCanvas, 0, 0, width, height)
+    }
+
+    const shouldDrawWebGl =
+      !useWebGpuBase || ((webgpu?.hasOverlay?.() ?? true) && sourceWidth > 0 && sourceHeight > 0)
+    if (shouldDrawWebGl) {
+      const state = {
+        target: options.renderer.getRenderTarget(),
+        face: options.renderer.getActiveCubeFace(),
+        level: options.renderer.getActiveMipmapLevel(),
+        viewport: options.renderer.getViewport(new Vector4()),
+        scissor: options.renderer.getScissor(new Vector4()),
+        scissorTest: options.renderer.getScissorTest(),
+        clear: options.renderer.getClearColor(new Color()),
+        alpha: options.renderer.getClearAlpha(),
+        autoClear: options.renderer.autoClear,
+        shadows: options.renderer.shadowMap?.enabled,
       }
-    } finally {
-      options.renderer.setRenderTarget(state.target, state.face, state.level)
-      options.renderer.setViewport(state.viewport)
-      options.renderer.setScissor(state.scissor)
-      options.renderer.setScissorTest(state.scissorTest)
-      options.renderer.setClearColor(state.clear, state.alpha)
-      options.renderer.autoClear = state.autoClear
+      const pixelRatio = options.renderer.getPixelRatio?.() || 1
+      try {
+        options.renderer.setRenderTarget(null)
+        // Three.js scales setViewport() by pixelRatio; pass logical CSS dimensions.
+        options.renderer.setViewport(0, 0, sourceWidth / pixelRatio, sourceHeight / pixelRatio)
+        options.renderer.setScissorTest(false)
+        if (useWebGpuBase) {
+          options.renderer.setClearColor(0x000000, 0)
+          options.renderer.autoClear = true
+          if (options.renderer.shadowMap) options.renderer.shadowMap.enabled = false
+          options.withCamera(camera, () => {
+            const drawOverlay = () => options.renderer.render(options.scene, camera)
+            if (webgpu?.withOverlayPass) webgpu.withOverlayPass(drawOverlay)
+            else drawOverlay()
+          })
+        } else {
+          if (webgpuActive && state.alpha === 0) {
+            options.renderer.setClearColor(state.clear, 1)
+          }
+          options.withCamera(camera, () => {
+            options.beforeRender()
+            options.renderer.render(options.scene, camera)
+          })
+        }
+        assertImageTask(task)
+        context.drawImage(source, 0, 0, width, height)
+      } finally {
+        options.renderer.setRenderTarget(state.target, state.face, state.level)
+        options.renderer.setViewport(state.viewport)
+        options.renderer.setScissor(state.scissor)
+        options.renderer.setScissorTest(state.scissorTest)
+        options.renderer.setClearColor(state.clear, state.alpha)
+        options.renderer.autoClear = state.autoClear
+        if (options.renderer.shadowMap && state.shadows !== undefined) {
+          options.renderer.shadowMap.enabled = state.shadows
+        }
+        if (webgpuActive && !useWebGpuBase) {
+          options.renderer.setRenderTarget(null)
+          options.renderer.setClearColor(0x000000, 0)
+          options.renderer.clear?.()
+          options.renderer.setClearColor(state.clear, state.alpha)
+          options.renderer.setRenderTarget(state.target, state.face, state.level)
+          webgpu?.markOverlayDirty?.()
+        }
+        options.invalidate()
+      }
+    } else {
       options.invalidate()
+    }
+
+    const blob = await canvasImage(canvas, 'image/webp')
+    assertImageTask(task)
+    if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
+    return {
+      blob,
+      width,
+      height,
+      details: {
+        viewport: { width, height },
+        camera: viewportCameraDetails(camera),
+      },
     }
   }
   return {

@@ -10,12 +10,17 @@
  */
 
 let _invalidate: ((shadows: boolean) => void) | null = null
+let _invalidateOverlay: (() => void) | null = null
 
 /**
  * 设置 TresJS 的 invalidate 函数（由 ThreeEditor 在 TresCanvas ready 时调用）
  */
-export function setSceneInvalidate(fn: ((shadows: boolean) => void) | null) {
+export function setSceneInvalidate(
+  fn: ((shadows: boolean) => void) | null,
+  overlayFn?: (() => void) | null
+) {
   _invalidate = fn
+  _invalidateOverlay = overlayFn ?? null
 }
 
 /**
@@ -28,4 +33,15 @@ export function setSceneInvalidate(fn: ((shadows: boolean) => void) | null) {
  */
 export function invalidateScene(options?: { shadows: boolean }) {
   _invalidate?.(options?.shadows ?? false)
+}
+
+/**
+ * 仅刷新叠加层（如 WebGL2 选区/悬停轮廓），在 WebGPU 双画布模式下跳过未变化的 3D 世界重绘。
+ */
+export function invalidateOverlay() {
+  if (_invalidateOverlay) {
+    _invalidateOverlay()
+    return
+  }
+  _invalidate?.(false)
 }
