@@ -11,6 +11,7 @@ import {
   convertPositionGlobalToWorking,
 } from '@/lib/transform/coordinateTransform'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
+import { isLampStateOverrideMode, type LampStateOverrideMode } from '@/lib/scheme/lampState'
 
 // 位置类型定义
 interface Position {
@@ -25,6 +26,7 @@ export interface ActiveSlidePathPoint {
 }
 
 import { useSettingsStore } from './settingsStore'
+import { useEditorStore } from './editorStore'
 
 /**
  * UI状态管理Store
@@ -32,6 +34,7 @@ import { useSettingsStore } from './settingsStore'
  */
 export const useUIStore = defineStore('ui', () => {
   const settingsStore = useSettingsStore()
+  const editorStore = useEditorStore()
 
   // 视图模式状态
   const viewMode = ref<'2d' | '3d'>('3d')
@@ -86,6 +89,9 @@ export const useUIStore = defineStore('ui', () => {
   // 右侧边栏折叠状态（仅影响布局，不持久化）
   const sidebarCollapsed = ref(false)
 
+  // 灯具全局非破坏性预览状态（临时状态，不持久化）
+  const lampPreviewMode = ref<LampStateOverrideMode>('saved')
+
   // Gizmo 空间模式：代理到 settingsStore，自动持久化
   const gizmoSpace = computed({
     get: () => settingsStore.settings.gizmoSpace,
@@ -113,6 +119,21 @@ export const useUIStore = defineStore('ui', () => {
   const isSelectingAlignReference = ref(false)
   const alignReferenceItemId = ref<string | null>(null)
   const alignReferencePosition = ref<'min' | 'center' | 'max'>('max')
+
+  watch(
+    [
+      () => editorStore.activeSchemeId,
+      () => editorStore.sceneVersion,
+      () => editorStore.activeScheme?.items.value,
+    ],
+    ([schemeId], [prevSchemeId]) => {
+      if (!alignReferenceItemId.value) return
+      if (schemeId !== prevSchemeId || !editorStore.itemsMap.has(alignReferenceItemId.value)) {
+        alignReferenceItemId.value = null
+      }
+    },
+    { flush: 'sync' }
+  )
 
   // 快速对齐目标选择模式（临时状态，不持久化）
   const isSelectingQuickAlignTarget = ref(false)
@@ -300,12 +321,18 @@ export const useUIStore = defineStore('ui', () => {
     sidebarHoveredGameId.value = gameId
   }
 
+  function setLampPreviewMode(mode: LampStateOverrideMode) {
+    if (!isLampStateOverrideMode(mode)) return
+    lampPreviewMode.value = mode
+  }
+
   // ========== 定点旋转管理 ==========
 
   function setCustomPivotEnabled(enabled: boolean) {
     customPivotEnabled.value = enabled
     if (!enabled) {
       customPivotPosition.value = null
+      isSelectingPivotItem.value = false
     }
   }
 
@@ -467,6 +494,7 @@ export const useUIStore = defineStore('ui', () => {
     activeSlidePathPoint,
     statusBarCollapsed,
     sidebarCollapsed,
+    lampPreviewMode,
 
     // 视图模式
     toggleViewMode,
@@ -479,6 +507,7 @@ export const useUIStore = defineStore('ui', () => {
     // 侧边栏
     setSidebarView,
     setSidebarHoveredGameId,
+    setLampPreviewMode,
 
     // 状态栏
     setStatusBarCollapsed,

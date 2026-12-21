@@ -88,6 +88,10 @@ export function useThreeTransformGizmo(
   const dragCopyPending = ref(false)
   const dragCopyExecuted = ref(false)
   const gizmoStartPosition = markRaw(new Vector3())
+  let activeGizmoMode: 'translate' | 'rotate' | 'scale' | null = null
+  let isDragSessionActive = false
+  let dragSessionGeneration = 0
+  let activeDragSchemeId: string | null = null
   // 拖拽开始时记录的节点世界坐标，用于判断是否有实际移动
   const slidePathPointStartPosition = markRaw(new Vector3())
   // mouseDown 时缓存当前编辑的节点信息，整个拖拽周期内复用，避免 mouseMove 高频查询
@@ -100,6 +104,21 @@ export function useThreeTransformGizmo(
 
   const scratchDeltaMatrix = markRaw(new Matrix4())
   const scratchInverseStartMatrix = markRaw(new Matrix4())
+
+  // Leading+trailing rAF gate so 250–1000Hz pointermove bursts execute at most once per frame
+  // while preserving immediate first-event latency and synchronous mouseUp commit accuracy.
+  let changeRafId: number | null = null
+  let hasQueuedChange = false
+  let queuedChangeEvent: any = undefined
+
+  function cancelQueuedChange() {
+    if (changeRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(changeRafId)
+    }
+    changeRafId = null
+    hasQueuedChange = false
+    queuedChangeEvent = undefined
+  }
 
   const editorStore = useEditorStore()
   const uiStore = useUIStore()
@@ -136,6 +155,7 @@ export function useThreeTransformGizmo(
     pivotRef,
     transformRef,
     isSnapTemporarilyDisabled,
+    getActiveGizmoMode: () => activeGizmoMode ?? editorStore.gizmoMode,
   })
 
   const touchTranslateController = createGizmoTouchTranslateController({
@@ -148,6 +168,7 @@ export function useThreeTransformGizmo(
     itemStartWorldMatrices,
     isTransformDragging,
     isSnapTemporarilyDisabled,
+    getActiveGizmoMode: () => activeGizmoMode ?? editorStore.gizmoMode,
     onTranslate: previewTranslation,
   })
 
@@ -369,12 +390,16 @@ export function useThreeTransformGizmo(
     const pivot = pivotRef.value
     if (!pivot) return
 
+    dragSessionGeneration++
+    isDragSessionActive = true
     isTransformDragging.value = true
     hasStartedTransform.value = false
+    activeDragSchemeId = editorStore.activeSchemeId
 
     // 飞花道节点拖拽：只记录起始位置，不走常规物品的矩阵快照流程
     cachedSlidePathPoint = getActiveSlidePathPointTarget()
     if (cachedSlidePathPoint) {
+      activeGizmoMode = 'translate'
       dragCopyPending.value = false
       dragCopyExecuted.value = false
       isRotateMode.value = false
@@ -388,9 +413,11 @@ export function useThreeTransformGizmo(
       return
     }
 
+    activeGizmoMode = editorStore.gizmoMode
+
     const scheme = editorStore.activeScheme
     if (
-      editorStore.gizmoMode === 'translate' &&
+      activeGizmoMode === 'translate' &&
       input.active('transform.duplicate') &&
       scheme &&
       scheme.selectedItemIds.value.size > 0
@@ -413,7 +440,7 @@ export function useThreeTransformGizmo(
 
     touchTranslateController.beginSession(startEvent, gizmoStartPosition)
 
-    if (editorStore.gizmoMode === 'rotate' && transformRef?.value) {
+    if (activeGizmoMode === 'rotate' && transformRef?.value) {
       const controls = transformRef.value.instance || transformRef.value.value
       if (controls && controls.axis) {
         const axis = controls.axis.toUpperCase()
@@ -437,7 +464,7 @@ export function useThreeTransformGizmo(
         scheme.selectedItemIds.value.has(item.internalId)
       )
       // 碰撞吸附只属于平移，缩放和旋转无需准备静态碰撞数据。
-      if (editorStore.gizmoMode === 'translate') {
+      if (activeGizmoMode === 'translate') {
         snapEngine.prepareCollisionData(scheme, itemStartWorldMatrices.value)
       }
     }
@@ -446,6 +473,11 @@ export function useThreeTransformGizmo(
   }
 
   function endTransform() {
+    dragSessionGeneration++
+    isDragSessionActive = false
+    activeGizmoMode = null
+    activeDragSchemeId = null
+    cancelQueuedChange()
     touchTranslateController.resetSession()
 
     isTransformDragging.value = false
@@ -470,6 +502,32 @@ export function useThreeTransformGizmo(
     setOrbitControlsEnabled(true)
   }
 
+  function cancelTransform() {
+    if (!isDragSessionActive && !isTransformDragging.value) return
+    if (itemStartWorldMatrices.value.size > 0) {
+      updateSelectedInstancesMatrix(
+        buildDisplayWorldMatricesMap(itemStartWorldMatrices.value),
+        true
+      )
+    }
+    endTransform()
+    const controls =
+      transformRef?.value?.instance || transformRef?.value?.value || transformRef?.value
+    if (controls?.dragging && typeof controls.pointerUp === 'function') {
+      controls.pointerUp(null)
+    }
+  }
+
+  function handleWindowDragInterrupt() {
+    if (!isDragSessionActive && !isTransformDragging.value) return
+    cancelTransform()
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('blur', handleWindowDragInterrupt)
+    window.addEventListener('pointercancel', handleWindowDragInterrupt)
+  }
+
   watch(
     [() => editorStore.renderItemIds, () => editorStore.effectiveLockedGroupIds],
     () => {
@@ -478,6 +536,22 @@ export function useThreeTransformGizmo(
         buildDisplayWorldMatricesMap(itemStartWorldMatrices.value),
         true
       )
+      endTransform()
+    },
+    { flush: 'sync' }
+  )
+
+  watch(
+    [shouldShowGizmo, () => editorStore.activeSchemeId],
+    ([visible, schemeId], [, prevSchemeId]) => {
+      if (!isTransformDragging.value) return
+      if (visible && schemeId === prevSchemeId) return
+      if (schemeId === prevSchemeId && itemStartWorldMatrices.value.size > 0) {
+        updateSelectedInstancesMatrix(
+          buildDisplayWorldMatricesMap(itemStartWorldMatrices.value),
+          true
+        )
+      }
       endTransform()
     },
     { flush: 'sync' }
@@ -584,7 +658,7 @@ export function useThreeTransformGizmo(
     return displayMatrices
   }
 
-  async function handleGizmoChange(event?: any) {
+  async function applyGizmoChange(event?: any) {
     if (!isTransformDragging.value) return
 
     const pivot = pivotRef.value
@@ -605,7 +679,7 @@ export function useThreeTransformGizmo(
       return
     }
 
-    if (editorStore.gizmoMode === 'scale') {
+    if (activeGizmoMode === 'scale') {
       // 第一步：只接受极简 Gizmo 保留的 X/Y/Z 单轴手柄。
       const controls =
         transformRef?.value?.instance || transformRef?.value?.value || transformRef?.value
@@ -779,11 +853,22 @@ export function useThreeTransformGizmo(
           const clipboardData = buildClipboardDataFromSelection()
 
           if (clipboardData.items.length > 0) {
+            const sessionGen = dragSessionGeneration
+            const startSchemeId = activeDragSchemeId
             isTransformDragging.value = false
             pasteItems(clipboardData, 0, 0)
             dragCopyExecuted.value = true
 
             await new Promise((resolve) => requestAnimationFrame(resolve))
+
+            if (
+              sessionGen !== dragSessionGeneration ||
+              !isDragSessionActive ||
+              editorStore.activeSchemeId !== startSchemeId ||
+              editorStore.activeScheme !== scheme
+            ) {
+              return
+            }
 
             isTransformDragging.value = true
             itemStartWorldMatrices.value = buildItemWorldMatricesMap(
@@ -802,7 +887,7 @@ export function useThreeTransformGizmo(
     const newWorldMatrices = calculateCurrentTransforms()
     if (!newWorldMatrices) return
 
-    if (editorStore.gizmoMode === 'translate') {
+    if (activeGizmoMode === 'translate') {
       previewTranslation(newWorldMatrices)
       return
     }
@@ -815,7 +900,45 @@ export function useThreeTransformGizmo(
     slidePathBridge?.updateItemWorldMatrices(newWorldMatrices)
   }
 
+  function handleGizmoChange(event?: any): Promise<void> | void {
+    if (!isTransformDragging.value) return
+    if (typeof requestAnimationFrame !== 'function') {
+      return applyGizmoChange(event)
+    }
+    if (changeRafId !== null) {
+      hasQueuedChange = true
+      queuedChangeEvent = event
+      return
+    }
+    changeRafId = requestAnimationFrame(() => {
+      changeRafId = null
+      if (!hasQueuedChange) return
+      const nextEvent = queuedChangeEvent
+      hasQueuedChange = false
+      queuedChangeEvent = undefined
+      if (isTransformDragging.value) {
+        void applyGizmoChange(nextEvent)
+      }
+    })
+    return applyGizmoChange(event)
+  }
+
   function handleGizmoMouseUp() {
+    if (!isDragSessionActive) {
+      cancelQueuedChange()
+      return
+    }
+    if (!isTransformDragging.value) {
+      endTransform()
+      return
+    }
+    if (hasQueuedChange) {
+      const nextEvent = queuedChangeEvent
+      cancelQueuedChange()
+      void applyGizmoChange(nextEvent)
+    } else {
+      cancelQueuedChange()
+    }
     if (cachedSlidePathPoint) {
       // 无实际移动则直接结束，不记录 transaction
       if (!hasStartedTransform.value) {
@@ -860,7 +983,7 @@ export function useThreeTransformGizmo(
       return
     }
 
-    if (editorStore.gizmoMode === 'scale' && lastScalePreviewItems.value) {
+    if (activeGizmoMode === 'scale' && lastScalePreviewItems.value) {
       // 第一步：比较起始快照和最终预览，拖回原位时不产生空的撤销事务。
       const previewItems = lastScalePreviewItems.value
       const startItemsMap = new Map(scaleStartItems.value.map((item) => [item.internalId, item]))
@@ -914,7 +1037,7 @@ export function useThreeTransformGizmo(
     let newWorldMatrices: Map<string, Matrix4> | null = null
     if (isRotateMode.value && lastRotationMatrices.value) {
       newWorldMatrices = lastRotationMatrices.value
-    } else if (editorStore.gizmoMode === 'translate') {
+    } else if (activeGizmoMode === 'translate') {
       newWorldMatrices = lastTranslateMatrices.value
     } else {
       newWorldMatrices = calculateCurrentTransforms()
@@ -927,7 +1050,7 @@ export function useThreeTransformGizmo(
 
       const updates: Parameters<typeof commitBatchedTransform>[0] = []
       for (const [id, worldMatrix] of newWorldMatrices.entries()) {
-        if (editorStore.gizmoMode === 'translate') {
+        if (activeGizmoMode === 'translate') {
           // 平移只提交位置，避免矩阵分解改写未变化的旋转；拖回起点不产生空事务。
           const position = matrixTransform.worldPositionToData(
             new Vector3().setFromMatrixPosition(worldMatrix)
@@ -1005,6 +1128,13 @@ export function useThreeTransformGizmo(
   }
 
   onUnmounted(() => {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('blur', handleWindowDragInterrupt)
+      window.removeEventListener('pointercancel', handleWindowDragInterrupt)
+    }
+    if (isDragSessionActive || isTransformDragging.value) {
+      endTransform()
+    }
     touchTranslateController.cleanup()
     snapEngine.clearCollisionData()
   })

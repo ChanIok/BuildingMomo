@@ -8,6 +8,52 @@ import type { RenderQuality } from '@/lib/viewport/renderQuality'
 import type { Locale } from '@/composables/app/useI18n'
 import { readOverrides } from '@/lib/input/conflicts'
 import type { Overrides } from '@/lib/input/bindings'
+import {
+  LOCAL_LIGHTING_TIERS,
+  isLocalLightingTier,
+  type LocalLightingTier,
+} from '@/lib/scheme/lampState'
+
+export { LOCAL_LIGHTING_TIERS, isLocalLightingTier, type LocalLightingTier }
+
+export const RENDER_BACKENDS = ['auto', 'webgpu', 'webgl2'] as const
+export type RenderBackendPreference = (typeof RENDER_BACKENDS)[number]
+export type ActiveRenderBackend = 'webgpu' | 'webgl2'
+
+export function isRenderBackendPreference(value: unknown): value is RenderBackendPreference {
+  return value === 'auto' || value === 'webgpu' || value === 'webgl2'
+}
+
+export const ANTI_ALIASING_MODES = ['taa', 'fxaa', 'off'] as const
+export type AntiAliasingPreference = (typeof ANTI_ALIASING_MODES)[number]
+
+export function isAntiAliasingPreference(value: unknown): value is AntiAliasingPreference {
+  return value === 'taa' || value === 'fxaa' || value === 'off'
+}
+
+export const SHADOW_DISTANCE_TIERS = ['standard', 'far', 'ultra'] as const
+export type ShadowDistancePreference = (typeof SHADOW_DISTANCE_TIERS)[number]
+
+export function isShadowDistancePreference(value: unknown): value is ShadowDistancePreference {
+  return value === 'standard' || value === 'far' || value === 'ultra'
+}
+
+export const HOME_GRASS_DISTANCES = ['off', 'standard', 'far', 'ultra'] as const
+export type HomeGrassDistancePreference = (typeof HOME_GRASS_DISTANCES)[number]
+
+export function isHomeGrassDistancePreference(
+  value: unknown
+): value is HomeGrassDistancePreference {
+  return value === 'off' || value === 'standard' || value === 'far' || value === 'ultra'
+}
+
+export function isWebGpuSupported(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    'gpu' in navigator &&
+    Boolean((navigator as Navigator & { gpu?: unknown }).gpu)
+  )
+}
 
 export const HOME_DOCK_THEMES = ['default', 'journey', 'prismatic'] as const
 export type HomeDockTheme = (typeof HOME_DOCK_THEMES)[number]
@@ -73,11 +119,14 @@ export interface AppSettings {
   threeDisplayMode: 'box' | 'icon' | 'simple-box' | 'model' // 3D 显示模式：立方体、图标、简化方块或模型
   modelAssetProfile: ModelAssetProfile // Geometry quality; unavailable assets are never aliased.
   materialAssetProfile: ModelAssetProfile
+  renderBackend: RenderBackendPreference
+  antiAliasing: AntiAliasingPreference
   renderQuality: RenderQuality
   renderResolution: number // Integer percentage, 50–100.
   lightingMode: 'studio' | 'home'
   todMinute: number // Fixed game time, minutes since midnight.
   homeTerrainEnabled: boolean
+  homeGrassDistance: HomeGrassDistancePreference
   homeDockArch: HomeDockTheme
   homeDockGift: HomeDockTheme
   homeDockDeck: HomeDockTheme
@@ -86,6 +135,8 @@ export interface AppSettings {
   homeDockGround: HomeDockTheme
   showGrid: boolean // 地面网格线
   shadowsEnabled: boolean
+  shadowDistance: ShadowDistancePreference
+  furnitureLighting: LocalLightingTier
   modelGroupColorTint: boolean // 模型模式下用组合配色标记同组家具（关闭时保持贴图原色）
   threeSymbolScale: number // 图标/方块缩放比例 (1.0 = 100%)
   onDemandRendering: boolean
@@ -140,11 +191,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   threeDisplayMode: 'simple-box',
   modelAssetProfile: 'lite',
   materialAssetProfile: 'lite',
+  renderBackend: 'auto',
+  antiAliasing: 'taa',
   renderQuality: 'economy',
   renderResolution: 100,
   lightingMode: 'home',
   todMinute: 12 * 60,
   homeTerrainEnabled: false,
+  homeGrassDistance: 'far',
   homeDockArch: 'default',
   homeDockGift: 'default',
   homeDockDeck: 'default',
@@ -153,6 +207,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   homeDockGround: 'default',
   showGrid: true,
   shadowsEnabled: true,
+  shadowDistance: 'far',
+  furnitureLighting: 'standard',
   modelGroupColorTint: false,
   threeSymbolScale: 1.0,
   onDemandRendering: true,
@@ -186,9 +242,31 @@ export const useSettingsStore = defineStore('settings', () => {
     mergeDefaults: true, // 自动合并默认值
   })
   settings.value.inputBindings = readOverrides(settings.value.inputBindings)
+  settings.value.renderBackend = isRenderBackendPreference(settings.value.renderBackend)
+    ? settings.value.renderBackend
+    : DEFAULT_SETTINGS.renderBackend
+  settings.value.antiAliasing = isAntiAliasingPreference(settings.value.antiAliasing)
+    ? settings.value.antiAliasing
+    : DEFAULT_SETTINGS.antiAliasing
+  settings.value.shadowDistance = isShadowDistancePreference(settings.value.shadowDistance)
+    ? settings.value.shadowDistance
+    : DEFAULT_SETTINGS.shadowDistance
+  settings.value.furnitureLighting = isLocalLightingTier(settings.value.furnitureLighting)
+    ? settings.value.furnitureLighting
+    : DEFAULT_SETTINGS.furnitureLighting
+  settings.value.homeGrassDistance = isHomeGrassDistancePreference(settings.value.homeGrassDistance)
+    ? settings.value.homeGrassDistance
+    : DEFAULT_SETTINGS.homeGrassDistance
   settings.value.renderResolution = Number.isFinite(settings.value.renderResolution)
     ? Math.min(100, Math.max(50, Math.round(settings.value.renderResolution)))
     : DEFAULT_SETTINGS.renderResolution
+
+  // 当前运行中的渲染后端（非持久化状态，由 3D 视口同步）
+  const activeRenderBackend = ref<ActiveRenderBackend>('webgl2')
+
+  function setActiveRenderBackend(backend: ActiveRenderBackend): void {
+    activeRenderBackend.value = backend
+  }
 
   // AI 配置由统一 Store 持有，集中保存在单个持久化对象中
   const ai = useLocalStorage<AiSettings>(AI_STORAGE_KEY, structuredClone(DEFAULT_AI_SETTINGS), {
@@ -205,8 +283,23 @@ export const useSettingsStore = defineStore('settings', () => {
   // 无权限时直接关闭受限能力，不影响公共背景和普通显示模式。
   watchEffect(
     () => {
-      if (canUseExperimentalFeatures.value) return
       const s = settings.value
+      if (!isRenderBackendPreference(s.renderBackend)) {
+        s.renderBackend = DEFAULT_SETTINGS.renderBackend
+      }
+      if (!isAntiAliasingPreference(s.antiAliasing)) {
+        s.antiAliasing = DEFAULT_SETTINGS.antiAliasing
+      }
+      if (!isShadowDistancePreference(s.shadowDistance)) {
+        s.shadowDistance = DEFAULT_SETTINGS.shadowDistance
+      }
+      if (!isLocalLightingTier(s.furnitureLighting)) {
+        s.furnitureLighting = DEFAULT_SETTINGS.furnitureLighting
+      }
+      if (!isHomeGrassDistancePreference(s.homeGrassDistance)) {
+        s.homeGrassDistance = DEFAULT_SETTINGS.homeGrassDistance
+      }
+      if (canUseExperimentalFeatures.value) return
       if (s.threeDisplayMode === 'model') s.threeDisplayMode = 'simple-box'
       if (s.lightingMode === 'home') s.lightingMode = 'studio'
       if (s.homeTerrainEnabled) s.homeTerrainEnabled = false
@@ -321,6 +414,8 @@ export const useSettingsStore = defineStore('settings', () => {
   return {
     settings,
     ai,
+    activeRenderBackend,
+    setActiveRenderBackend,
     resetSettings,
     // 认证相关
     isAuthenticated,

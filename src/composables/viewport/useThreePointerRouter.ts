@@ -534,16 +534,7 @@ export function useThreePointerRouter(options: UseThreePointerRouterOptions) {
     const session = activePointerRoute.value
 
     if (session.route === 'selection' && session.pointerId === evt.pointerId) {
-      const isTouchSession = session.pointerType === 'touch' || evt.pointerType === 'touch'
-      if (isTouchSession) {
-        options.cancelSelectionSession()
-        clearPointerRoute(evt.pointerId)
-        options.hideTooltip()
-        options.isPointerOverGizmo.value = false
-        return
-      }
-
-      options.handleSelectionPointerUp(evt)
+      options.cancelSelectionSession()
       clearPointerRoute(evt.pointerId)
     } else if (session.route === 'navigation') {
       if (session.pointerType === 'touch') {

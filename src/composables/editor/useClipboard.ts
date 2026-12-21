@@ -18,7 +18,7 @@ import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useEditorHistory } from './useEditorHistory'
 import { useEditorRemoval } from './useEditorRemoval'
-import { cloneColorMap, remapColorMapGroupIds } from '@/lib/scheme/colorMap'
+import { cloneColorMap } from '@/lib/scheme/colorMap'
 import {
   applyRelativeSelectionTransform,
   createSelectionTransformFrame,
@@ -40,36 +40,6 @@ function generateUUID(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8
     return v.toString(16)
   })
-}
-
-/** 判断两份染色是否一样，给「要不要改 extra」时当比较用。 */
-function isColorMapEqual(
-  left: AppItem['extra']['ColorMap'] | undefined,
-  right: AppItem['extra']['ColorMap'] | undefined
-) {
-  if (left === right) {
-    return true
-  }
-
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
-      return false
-    }
-
-    return left.every((value, index) => value === right[index])
-  }
-
-  if (!left || !right) {
-    return left === right
-  }
-
-  const leftKeys = Object.keys(left)
-  const rightKeys = Object.keys(right)
-  if (leftKeys.length !== rightKeys.length) {
-    return false
-  }
-
-  return leftKeys.every((key) => left[key] === right[key])
 }
 
 /** 把 extra（缩放、临时信息、染色等）深拷贝一层，防止复制改到原物品。 */
@@ -328,8 +298,16 @@ export function useClipboard() {
 
         for (const item of clipboardData.items) {
           sourceInstanceIds.add(item.instanceId)
+          currentMaxInstanceId = Math.max(currentMaxInstanceId, item.instanceId)
           if (item.groupId > 0) {
             sourceGroupIds.add(item.groupId)
+            currentMaxGroupId = Math.max(currentMaxGroupId, item.groupId)
+          }
+        }
+        for (const item of existingItems) {
+          currentMaxInstanceId = Math.max(currentMaxInstanceId, item.instanceId)
+          if (item.groupId > 0) {
+            currentMaxGroupId = Math.max(currentMaxGroupId, item.groupId)
           }
         }
 
@@ -359,18 +337,8 @@ export function useClipboard() {
             const remappedInstanceId = existingInstanceRemap.get(item.instanceId)
             const remappedGroupId =
               item.groupId > 0 ? existingGroupRemap.get(item.groupId) : undefined
-            const nextColorMap =
-              existingGroupRemap.size > 0
-                ? remapColorMapGroupIds(item.extra.ColorMap, existingGroupRemap)
-                : item.extra.ColorMap
-            const colorMapChanged =
-              existingGroupRemap.size > 0 && !isColorMapEqual(item.extra.ColorMap, nextColorMap)
 
-            if (
-              remappedInstanceId === undefined &&
-              remappedGroupId === undefined &&
-              !colorMapChanged
-            ) {
+            if (remappedInstanceId === undefined && remappedGroupId === undefined) {
               return item
             }
 
@@ -378,12 +346,6 @@ export function useClipboard() {
               ...item,
               instanceId: remappedInstanceId ?? item.instanceId,
               groupId: remappedGroupId ?? item.groupId,
-              extra: colorMapChanged
-                ? {
-                    ...cloneItemExtra(item.extra),
-                    ColorMap: nextColorMap,
-                  }
-                : item.extra,
             }
           })
 
@@ -408,7 +370,7 @@ export function useClipboard() {
         }
       }
 
-      // 保留来源 ID 时，也可能需要重映射其他家具的染色引用。
+      // 保留来源 ID 时，不允许改写锁定或隐藏的已有家具编号。
       if (
         nextExistingItems.some(
           (item, index) => item !== existingItems[index] && !store.isItemEditable(item.internalId)

@@ -30,6 +30,8 @@ export interface TranslationSnapResult {
 interface TranslationSnapOptions {
   moving: readonly TranslationSnapBody[]
   targets: readonly TranslationSnapBody[]
+  /** Optional per-body spatial lookup returning only targets within `margin` of `bounds`. */
+  queryTargets?: (bounds: Box3, margin: number, out: TranslationSnapBody[]) => void
   /** 当前允许移动的世界空间正交单位向量；单轴一个，平面两个。 */
   movementAxes: readonly Vector3[]
   threshold: number
@@ -137,6 +139,7 @@ function getContactCandidates(
 export function solveTranslationSnap({
   moving,
   targets,
+  queryTargets,
   movementAxes,
   threshold,
   allowEdgeSnap = true,
@@ -146,40 +149,61 @@ export function solveTranslationSnap({
   if (moving.length === 0 || movementAxes.length === 0 || threshold <= 0) return null
 
   const searchDistance = preferredContact ? Math.max(threshold, releaseThreshold) : threshold
+  let best: TranslationSnapResult | null = null
+
+  const evaluatePair = (
+    body: TranslationSnapBody,
+    target: TranslationSnapBody
+  ): TranslationSnapResult | null => {
+    const candidates = getContactCandidates(body.obb, target.obb, movementAxes, searchDistance)
+    for (const { axis, side, offset } of candidates) {
+      const contact: TranslationSnapContact = {
+        movingId: body.id,
+        targetId: target.id,
+        axis,
+        side,
+      }
+      const preferred = sameContact(contact, preferredContact)
+      const limit = preferred ? searchDistance : threshold
+      const distance = offset.length()
+      if (distance > limit) continue
+      if (!preferred && best && distance >= best.distance - EPSILON) continue
+      if (!allowEdgeSnap && !hasOBBFaceContactAfterTranslation(body.obb, target.obb, offset))
+        continue
+
+      const result = { offset, contact, distance }
+      if (preferred) return result
+      best = result
+    }
+    return null
+  }
+
+  if (queryTargets) {
+    const localTargets: TranslationSnapBody[] = []
+    for (const body of moving) {
+      localTargets.length = 0
+      queryTargets(body.bounds, searchDistance, localTargets)
+      for (let i = 0; i < localTargets.length; i++) {
+        const preferred = evaluatePair(body, localTargets[i]!)
+        if (preferred) return preferred
+      }
+    }
+    return best
+  }
+
   const selectionBounds = new Box3()
   for (const body of moving) selectionBounds.union(body.bounds)
   selectionBounds.expandByScalar(searchDistance)
 
-  let best: TranslationSnapResult | null = null
   const pairBounds = new Box3()
-
   for (const target of targets) {
     if (!selectionBounds.intersectsBox(target.bounds)) continue
 
     for (const body of moving) {
       pairBounds.copy(body.bounds).expandByScalar(searchDistance)
       if (!pairBounds.intersectsBox(target.bounds)) continue
-
-      const candidates = getContactCandidates(body.obb, target.obb, movementAxes, searchDistance)
-      for (const { axis, side, offset } of candidates) {
-        const contact: TranslationSnapContact = {
-          movingId: body.id,
-          targetId: target.id,
-          axis,
-          side,
-        }
-        const preferred = sameContact(contact, preferredContact)
-        const limit = preferred ? searchDistance : threshold
-        const distance = offset.length()
-        if (distance > limit) continue
-        if (!preferred && best && distance >= best.distance - EPSILON) continue
-        if (!allowEdgeSnap && !hasOBBFaceContactAfterTranslation(body.obb, target.obb, offset))
-          continue
-
-        const result = { offset, contact, distance }
-        if (preferred) return result
-        best = result
-      }
+      const preferred = evaluatePair(body, target)
+      if (preferred) return preferred
     }
   }
 

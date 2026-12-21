@@ -511,6 +511,7 @@ export const zhLocale = {
       scaleUniformHint: '按住 {key} 拖动可等比缩放',
       toggleFurnitureLibrary: '家具背包',
       toggleDyePanel: '染色面板',
+      toggleLightingPanel: '光照',
       toggleGroupPanel: '组面板',
       quickAlign: '快速对齐',
       replaceFurniture: '替换家具',
@@ -592,6 +593,7 @@ export const zhLocale = {
       noData: '没有可保存的数据',
       noPermission: '没有文件写入权限',
       success: '保存成功！',
+      recordSyncFailed: '未能同步写入最新建造记录（BuildRecord），请检查文件写入权限',
       failed: '保存失败: {reason}',
     },
     watch: {
@@ -963,6 +965,42 @@ export const zhLocale = {
       label: '模型质量',
     },
     quality: { low: '轻量', medium: '常规' },
+    renderBackend: {
+      label: '渲染后端',
+      options: {
+        auto: '自动 (WebGPU 优先)',
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      short: {
+        auto: '自动',
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      active: {
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      hint: {
+        auto: '优先使用 WebGPU，不可用时自动回退 WebGL2',
+        unsupported: '当前浏览器不支持 WebGPU，已使用 WebGL2',
+        fallback: 'WebGPU 不可用，已自动回退 WebGL2',
+      },
+    },
+    antiAliasing: {
+      label: '抗锯齿',
+      options: {
+        taa: 'TAA 时域抗锯齿',
+        fxaa: 'FXAA 快速抗锯齿',
+        off: '关闭抗锯齿',
+      },
+      short: {
+        taa: 'TAA',
+        fxaa: 'FXAA',
+        off: '关闭',
+      },
+      webglHint: '抗锯齿切换仅在 WebGPU 后端下可用',
+    },
     renderQuality: {
       label: '画质',
       original: '原画',
@@ -978,6 +1016,63 @@ export const zhLocale = {
       veryBlurry: '很糊',
     },
     shadows: '阴影',
+    shadowDistance: {
+      label: '阴影距离',
+      options: {
+        standard: '标准阴影距离',
+        far: '远距离阴影',
+        ultra: '超远距离阴影',
+      },
+      short: {
+        standard: '标准',
+        far: '远',
+        ultra: '超远',
+      },
+      webglHint: '阴影距离调节仅在 WebGPU 后端下可用',
+    },
+    furnitureLighting: {
+      label: '家具灯光',
+      options: {
+        off: '关闭家具局部光照',
+        standard: '标准家具局部光照',
+        high: '增强家具局部光照',
+      },
+      short: {
+        off: '关闭',
+        standard: '标准',
+        high: '增强',
+      },
+      webglHint: '家具灯光仅在 WebGPU 后端下可用',
+    },
+    lampPreview: {
+      label: '灯具预览',
+      options: {
+        saved: '按存档灯具状态显示',
+        'all-on': '临时预览全部灯具开启',
+        'all-off': '临时预览全部灯具关闭',
+      },
+      short: {
+        saved: '按存档',
+        'all-on': '全开',
+        'all-off': '全关',
+      },
+    },
+    homeGrassDistance: {
+      label: '草地植被',
+      options: {
+        off: '关闭地形草地植被',
+        standard: '标准草地距离（125m）',
+        far: '远距离草地（220m）',
+        ultra: '超远全岛草地（480m）',
+      },
+      short: {
+        off: '关闭',
+        standard: '标准',
+        far: '远',
+        ultra: '超远',
+      },
+      webglHint: '草地植被仅在 WebGPU 后端下可用',
+    },
     resources: {
       label: '资源占用',
       materials: '材质',
@@ -1250,6 +1345,12 @@ export const zhLocale = {
     itemDefaultName: '物品 {id}',
     slidePathName: '飞花道',
     instanceId: '实例 ID',
+    lampState: {
+      label: '灯光状态',
+      off: '关',
+      on: '开',
+      effect: '动效',
+    },
     group: '成组',
     ungroup: '取消组合',
     groupOrigin: '组合原点',
@@ -1436,5 +1537,38 @@ export const zhLocale = {
     combinationPresets: '组合配色',
     combinationDefault: '默认配色',
     combinationPreset: '组合配色 {id}',
+  },
+
+  // 光照面板
+  lightingPanel: {
+    title: '光照',
+    time: {
+      label: '时间',
+    },
+    preview: {
+      label: '预览覆盖',
+      active: '预览中',
+      options: {
+        saved: '按存档灯具状态显示',
+        'all-on': '临时预览全部灯具开启',
+        'all-off': '临时预览全部灯具关闭',
+      },
+      short: {
+        saved: '按存档',
+        'all-on': '全开',
+        'all-off': '全关',
+      },
+    },
+    lamps: {
+      selectedScope: '已选灯具',
+      sceneScope: '场景灯具',
+      mixed: '混合',
+      toggleAll: '全部灯具开关',
+      noneInSelection: '当前选中项不含可开关灯具',
+      viewAllInScene: '查看场景全部灯具 ({count})',
+      emptyScene: '当前场景没有可开关灯具',
+      effect: '动效',
+      focus: '定位到此灯具',
+    },
   },
 }

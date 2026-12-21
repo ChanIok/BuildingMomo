@@ -14,6 +14,7 @@ import { useEditorOrganization } from '@/composables/editor/useEditorOrganizatio
 const state = vi.hoisted(() => ({
   disposers: [] as Array<() => void>,
   load: vi.fn(),
+  loadCandidates: vi.fn(),
   api: {
     initWorkspace: vi
       .fn<(snapshot: WorkspaceSnapshot) => Promise<void>>()
@@ -28,7 +29,16 @@ vi.mock('vue', async (original) => ({
 }))
 vi.mock('@/composables/app/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@/workers/client', () => ({ workerApi: state.api }))
-vi.mock('@/lib/persistence/workspaceSnapshotStore', () => ({ loadWorkspaceSnapshot: state.load }))
+vi.mock('@/lib/persistence/workspaceSnapshotStore', () => ({
+  loadWorkspaceSnapshot: state.load,
+  loadWorkspaceSnapshotCandidates: async () => {
+    if (state.loadCandidates.getMockImplementation()) {
+      return state.loadCandidates()
+    }
+    const loaded = await state.load()
+    return loaded ? [loaded] : []
+  },
+}))
 
 let scope: EffectScope
 beforeEach(() => {
@@ -38,6 +48,7 @@ beforeEach(() => {
   scope = effectScope()
   state.disposers = []
   vi.clearAllMocks()
+  state.loadCandidates.mockReset()
 })
 afterEach(() => {
   for (const dispose of state.disposers) dispose()
@@ -285,4 +296,85 @@ it('syncs a background organization before switching back and keeps unrelated fu
     state.api.updateState.mock.calls.at(-1)![0].schemeData?.find((s) => s.id === a.id)?.items[0]
       ?.groupId
   ).toBe(2)
+})
+
+it('falls back to older snapshot candidates when primary fails validation or hydration', async () => {
+  const store = useEditorStore()
+  store.createScheme('good-fallback')
+  const scheme = store.activeScheme!
+  scheme.items.value = [makeAppItem({ internalId: 'ok-1' })]
+  const workspace = scope.run(() => useWorkspaceWorker())!
+  await workspace.startMonitoring()
+  const validSnapshot = structuredClone(state.api.initWorkspace.mock.calls[0]![0])
+
+  store.schemes = []
+  useTabStore().tabs = []
+
+  const invalidVersionSnapshot = {
+    ...structuredClone(validSnapshot),
+    version: 999,
+    updatedAt: 3000,
+  }
+  const corruptItemsSnapshot = {
+    ...structuredClone(validSnapshot),
+    updatedAt: 2000,
+    editor: {
+      schemes: [
+        {
+          ...structuredClone(validSnapshot.editor.schemes[0]!),
+          items: [null as unknown as ReturnType<typeof makeAppItem>],
+        },
+      ],
+    },
+  }
+  validSnapshot.updatedAt = 1000
+
+  state.loadCandidates.mockResolvedValue([
+    { snapshot: invalidVersionSnapshot, source: 'primary' },
+    { snapshot: corruptItemsSnapshot, source: 'fallback' },
+    { snapshot: validSnapshot, source: 'legacy' },
+  ])
+
+  await workspace.restore()
+  expect(store.schemes).toHaveLength(1)
+  expect(store.schemes[0]!.name.value).toBe('good-fallback')
+  expect(store.schemes[0]!.items.value).toHaveLength(1)
+})
+
+it('preserves has_unsaved_session and blocks empty autosave overwrite when all candidates fail', async () => {
+  const storage = new Map<string, string>([['has_unsaved_session', 'true']])
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, val: string) => storage.set(key, val),
+    removeItem: (key: string) => storage.delete(key),
+  })
+
+  const settingsStore = useSettingsStore()
+  settingsStore.settings.enableAutoSave = true
+  const store = useEditorStore()
+  const workspace = scope.run(() => useWorkspaceWorker())!
+
+  state.loadCandidates.mockResolvedValue([
+    { snapshot: { version: 999, updatedAt: 2000, editor: {}, tab: {} }, source: 'primary' },
+  ])
+
+  await workspace.restore()
+  expect(storage.get('has_unsaved_session')).toBe('true')
+
+  await workspace.startMonitoring()
+  await vi.advanceTimersByTimeAsync(500)
+  // Worker must keep autosave disabled and receive no empty updateState overwrite.
+  expect(state.api.updateSettings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ enableAutoSave: false })
+  )
+  expect(state.api.updateState).not.toHaveBeenCalled()
+  expect(storage.get('has_unsaved_session')).toBe('true')
+
+  // Once the user creates new content, protection unlocks and autosave resumes.
+  store.createScheme('fresh')
+  await vi.advanceTimersByTimeAsync(500)
+  expect(state.api.updateState).toHaveBeenCalled()
+  expect(state.api.updateSettings).toHaveBeenLastCalledWith(
+    expect.objectContaining({ enableAutoSave: true })
+  )
 })

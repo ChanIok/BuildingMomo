@@ -13,6 +13,8 @@ import { useThreePointerRouter } from '@/composables/viewport/useThreePointerRou
 import { makeAppItem } from '../../fixtures/item'
 
 let lastRafCallback: ((args: { delta: number; timestamp: number }) => void) | null = null
+const rafPauseSpy = vi.fn()
+const rafResumeSpy = vi.fn()
 
 vi.mock('@/composables/app/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@vueuse/core', async (importOriginal) => {
@@ -21,7 +23,7 @@ vi.mock('@vueuse/core', async (importOriginal) => {
     ...actual,
     useRafFn: (cb: (args: { delta: number; timestamp: number }) => void) => {
       lastRafCallback = cb
-      return { pause: vi.fn(), resume: vi.fn(), isActive: ref(false) }
+      return { pause: rafPauseSpy, resume: rafResumeSpy, isActive: ref(false) }
     },
   }
 })
@@ -486,4 +488,100 @@ describe('middle-mouse camera rotation smoothness & pointer routing', () => {
 
     expect(containerCapture).not.toHaveBeenCalled()
   })
+
+  it('pauses the camera rAF loop when idle and resumes on navigation keys or pending orbit writes', async () => {
+    const editor = useEditorStore()
+    const input = useInputStore()
+    editor.createScheme('Idle Pause')
+    rafPauseSpy.mockClear()
+    rafResumeSpy.mockClear()
+
+    const camera = mountCamera({
+      writeOrbitRuntimePose: () => true,
+      readOrbitRuntimePose: () => ({ position: [0, 3000, 3000], target: [0, 0, 0], zoom: 1 }),
+    })
+
+    // Initial scheme fit schedules a pending orbit runtime write; after flushing, the loop pauses cleanly.
+    lastRafCallback?.({ delta: 16, timestamp: 16 })
+    expect(rafPauseSpy).toHaveBeenCalled()
+
+    rafPauseSpy.mockClear()
+    rafResumeSpy.mockClear()
+
+    // Holding a navigation key wakes the loop immediately; releasing pauses on the next tick.
+    input.press({ key: 'w', code: 'KeyW' } as KeyboardEvent)
+    expect(rafResumeSpy).toHaveBeenCalled()
+    input.release({ key: 'w', code: 'KeyW' } as KeyboardEvent)
+    lastRafCallback?.({ delta: 16, timestamp: 32 })
+    expect(rafPauseSpy).toHaveBeenCalled()
+    expect(camera.isCameraMoving.value).toBe(false)
+  })
+
+  it('clears isOrbitDragging immediately when switching from orbit to flight mode', async () => {
+    const editor = useEditorStore()
+    editor.createScheme('Orbit To Flight')
+    const camera = mountCamera()
+    camera.switchToViewPreset('perspective')
+    await nextTick()
+
+    expect(camera.controlMode.value).toBe('orbit')
+    camera.handleNavPointerDown({ button: 1, pointerType: 'mouse' } as PointerEvent)
+    expect(camera.isCameraMoving.value).toBe(true)
+
+    camera.toggleCameraMode()
+    await nextTick()
+    expect(camera.controlMode.value).toBe('flight')
+    expect(camera.isCameraMoving.value).toBe(false)
+  })
+
+  it.each(['mouse', 'pen', 'touch'] as const)(
+    'cancels selection session on pointercancel for %s pointers instead of committing',
+    (pointerType) => {
+      const cancelSelectionSession = vi.fn()
+      const handleSelectionPointerUp = vi.fn()
+      const routerScope = effectScope()
+      scopes.push(routerScope)
+      const router = routerScope.run(() =>
+        useThreePointerRouter({
+          controlMode: ref('orbit'),
+          isTransformDragging: ref(false),
+          isPointerOverGizmo: ref(false),
+          isSelectionDisabled: ref(false),
+          isPointerOnGizmoAxis: () => false,
+          handleSelectionPointerDown: vi.fn(),
+          handleSelectionPointerMove: vi.fn(),
+          handleSelectionPointerUp,
+          cancelSelectionSession,
+          handleNavPointerDown: vi.fn(),
+          handleNavPointerMove: vi.fn(),
+          handleNavPointerUp: vi.fn(),
+          handleFlightPinch: vi.fn(),
+          handlePointerMoveWithTooltip: vi.fn(),
+          hideTooltip: vi.fn(),
+        })
+      )!
+
+      const container = { setPointerCapture: vi.fn(), hasPointerCapture: () => false }
+      router.handleContainerPointerDown({
+        pointerId: 11,
+        pointerType,
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+        currentTarget: container,
+        target: container,
+        preventDefault: vi.fn(),
+      } as unknown as PointerEvent)
+
+      router.handleContainerPointerCancel({
+        pointerId: 11,
+        pointerType,
+        currentTarget: container,
+        target: container,
+      } as unknown as PointerEvent)
+
+      expect(cancelSelectionSession).toHaveBeenCalledTimes(1)
+      expect(handleSelectionPointerUp).not.toHaveBeenCalled()
+    }
+  )
 })

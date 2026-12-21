@@ -11,6 +11,7 @@ import {
   type Ref,
   toValue,
 } from 'vue'
+import { Vector3 } from 'three'
 import { useInputStore } from '@/stores/inputStore'
 import { movement, movementKeys } from '@/lib/input/bindings'
 import { useRafFn } from '@vueuse/core'
@@ -116,6 +117,7 @@ export interface CameraControllerResult {
   setZoom: (zoom: number) => void
   fitCameraToScene: () => void
   focusOnSelection: () => void
+  focusOnItem: (internalId: string) => void
   restoreSnapshot: (snapshot: {
     position: Vec3
     target: Vec3
@@ -226,10 +228,89 @@ export function useThreeCamera(
   }
 
   // 场景级 frame metrics：用于场景中心和正交视锥体基准距离。
+  // 小批量增量位移（如 Gizmo 拖拽提交）直接扩展已缓存包围盒，避免每次 sceneVersion++ 扫描全场景 2,000+ 物品。
+  let cachedBoundsSchemeId: string | null = null
+  let cachedBoundsVersion = -1
+  let cachedBoundsItemCount = -1
+  let cachedBoundsMode = ''
+  let cachedBoundsMetrics: WorldBoundsMetrics | null = null
+
+  function computeExactSceneFrameMetrics(): WorldBoundsMetrics | null {
+    const scheme = editorStore.activeScheme
+    const items = scheme?.items.value ?? []
+    const metrics = getItemsWorldBoundsMetrics(items, createWorldBoundsProvider())
+    cachedBoundsSchemeId = scheme?.id ?? null
+    cachedBoundsVersion = editorStore.sceneVersion
+    cachedBoundsItemCount = items.length
+    cachedBoundsMode = settingsStore.settings.threeDisplayMode
+    cachedBoundsMetrics = metrics
+    return metrics
+  }
+
   const sceneFrameMetrics = computed(() => {
-    void editorStore.sceneVersion
-    const items = editorStore.activeScheme?.items.value ?? []
-    return getItemsWorldBoundsMetrics(items, createWorldBoundsProvider())
+    const version = editorStore.sceneVersion
+    const mode = settingsStore.settings.threeDisplayMode
+    const scheme = editorStore.activeScheme
+    const schemeId = scheme?.id ?? null
+    const items = scheme?.items.value ?? []
+
+    if (items.length === 0) {
+      cachedBoundsSchemeId = schemeId
+      cachedBoundsVersion = version
+      cachedBoundsItemCount = 0
+      cachedBoundsMode = mode
+      cachedBoundsMetrics = null
+      return null
+    }
+
+    if (
+      cachedBoundsMetrics &&
+      cachedBoundsSchemeId === schemeId &&
+      cachedBoundsMode === mode &&
+      cachedBoundsItemCount === items.length &&
+      schemeId !== null
+    ) {
+      if (cachedBoundsVersion === version) {
+        return cachedBoundsMetrics
+      }
+      const changes =
+        typeof editorStore.getRenderChanges === 'function'
+          ? editorStore.getRenderChanges(schemeId, cachedBoundsVersion)
+          : null
+      if (
+        changes &&
+        changes.size > 0 &&
+        changes.size <= Math.max(64, Math.floor(items.length * 0.25))
+      ) {
+        const changedList = []
+        let allValid = true
+        for (const item of changes.values()) {
+          if (!item) {
+            allValid = false
+            break
+          }
+          changedList.push(item)
+        }
+        if (allValid && changedList.length > 0) {
+          const deltaMetrics = getItemsWorldBoundsMetrics(changedList, createWorldBoundsProvider())
+          if (deltaMetrics) {
+            const box = cachedBoundsMetrics.box.clone().union(deltaMetrics.box)
+            const center = box.getCenter(new Vector3())
+            const size = box.getSize(new Vector3())
+            cachedBoundsVersion = version
+            cachedBoundsMetrics = {
+              box,
+              center,
+              size,
+              maxDim: Math.max(size.x, size.y, size.z),
+            }
+            return cachedBoundsMetrics
+          }
+        }
+      }
+    }
+
+    return computeExactSceneFrameMetrics()
   })
 
   // === 场景中心与距离计算 ===
@@ -330,6 +411,7 @@ export function useThreeCamera(
   function markOrbitRuntimeWriteNeeded() {
     if (controlMode.value === 'orbit') {
       hasPendingOrbitRuntimeWrite.value = true
+      syncCameraLoopState()
     }
   }
 
@@ -337,6 +419,8 @@ export function useThreeCamera(
   watch(controlMode, (mode) => {
     if (mode === 'orbit') {
       hasPendingOrbitRuntimeWrite.value = true
+    } else {
+      isOrbitDragging.value = false
     }
   })
 
@@ -597,6 +681,7 @@ export function useThreeCamera(
     )
     if (deps.writeFlightRuntimePose) {
       flightLookDirty = true
+      syncCameraLoopState()
       const forward = getForwardVector(liveFlightYaw, liveFlightPitch)
       const target = addScaled(liveFlightPosition, forward, 2000)
       deps.writeFlightRuntimePose({
@@ -616,6 +701,7 @@ export function useThreeCamera(
     if (isOrthographic.value) return
 
     if (controlMode.value === 'orbit') {
+      isOrbitDragging.value = false
       orbitRuntimeDirty = false
       syncOrbitStateFromRuntime()
       syncLiveFlightFromState()
@@ -935,12 +1021,23 @@ export function useThreeCamera(
   }
 
   // ============================================================
-  // 🔁 Update Loop
+  // 🔁 Update Loop (idle-paused when no navigation / pending pose sync)
   // ============================================================
+
+  function needsCameraLoop(): boolean {
+    if (!isActive) return false
+    if (controlMode.value === 'flight') {
+      return hasNavKeys() || isMouseLookActive.value || flightLookDirty || flightRuntimeDirty
+    }
+    return hasPendingOrbitRuntimeWrite.value || hasNavKeys() || orbitRuntimeDirty
+  }
 
   const { pause, resume } = useRafFn(
     ({ delta }) => {
-      if (!isActive) return
+      if (!isActive) {
+        pause()
+        return
+      }
 
       // 1. Flight 模式下更新移动
       if (controlMode.value === 'flight') {
@@ -1012,8 +1109,34 @@ export function useThreeCamera(
           }
         }
       }
+
+      if (!needsCameraLoop()) {
+        pause()
+      }
     },
     { immediate: false }
+  )
+
+  function syncCameraLoopState() {
+    if (!isActive) return
+    if (needsCameraLoop()) {
+      resume()
+    } else {
+      pause()
+    }
+  }
+
+  watch(
+    [
+      controlMode,
+      isNavKeyPressed,
+      isOrbitDragging,
+      isMouseLookActive,
+      hasPendingOrbitRuntimeWrite,
+      () => hasNavKeys(),
+    ],
+    syncCameraLoopState,
+    { flush: 'sync' }
   )
 
   // ============================================================
@@ -1023,7 +1146,7 @@ export function useThreeCamera(
   function activate() {
     if (isActive) return
     isActive = true
-    resume()
+    syncCameraLoopState()
   }
 
   function deactivate() {
@@ -1058,19 +1181,28 @@ export function useThreeCamera(
   // ============================================================
 
   function fitCameraToScene() {
-    // 1. 更新基准距离以适配当前场景
-    updateCameraDistance()
+    // 1. 强制计算精确场景包围盒并更新基准距离
+    const exactMetrics = computeExactSceneFrameMetrics()
+    if ((editorStore.activeScheme?.items.value.length ?? 0) === 0) {
+      cameraDistance.value = 40000
+    } else if (!exactMetrics) {
+      cameraDistance.value = 3000
+    } else {
+      cameraDistance.value = Math.max(exactMetrics.maxDim, 3000)
+    }
 
     // 2. 确定目标参数（不依赖当前状态，确保重置行为一致）
     const preset = currentViewPreset.value
-    const targetCenter = sceneCenter.value
     const empty = (editorStore.activeScheme?.items.value.length ?? 0) === 0
+    const targetCenter: Vec3 = empty
+      ? (deps.defaultCenter?.value ?? [0, 0, 0])
+      : exactMetrics
+        ? toVec3Tuple(exactMetrics.center)
+        : [0, 0, 0]
 
     let distance = cameraDistance.value
     let zoom =
-      preset === 'perspective'
-        ? 1
-        : computeOrthographicFramingZoom(sceneFrameMetrics.value?.maxDim ?? 1000)
+      preset === 'perspective' ? 1 : computeOrthographicFramingZoom(exactMetrics?.maxDim ?? 1000)
 
     if (empty) {
       if (preset === 'perspective') {
@@ -1109,19 +1241,7 @@ export function useThreeCamera(
     markOrbitRuntimeWriteNeeded()
   }
 
-  function focusOnSelection() {
-    flushPendingFlightRuntime()
-    if (controlMode.value === 'orbit') {
-      orbitRuntimeDirty = false
-      syncOrbitStateFromRuntime()
-    }
-    const scheme = editorStore.activeScheme
-    if (!scheme) return
-
-    const selectedIds = scheme.selectedItemIds.value
-    if (selectedIds.size === 0) return
-
-    const frameMetrics = getSelectedItemsFrameMetrics()
+  function focusOnFrameMetrics(frameMetrics: WorldBoundsMetrics | null) {
     if (!frameMetrics) return
 
     // F 聚焦使用 frame center，而不是 Gizmo pivot，
@@ -1218,6 +1338,39 @@ export function useThreeCamera(
     }
   }
 
+  function focusOnSelection() {
+    flushPendingFlightRuntime()
+    if (controlMode.value === 'orbit') {
+      orbitRuntimeDirty = false
+      syncOrbitStateFromRuntime()
+    }
+    const scheme = editorStore.activeScheme
+    if (!scheme) return
+
+    const selectedIds = scheme.selectedItemIds.value
+    if (selectedIds.size === 0) return
+
+    focusOnFrameMetrics(getSelectedItemsFrameMetrics())
+  }
+
+  /** 将相机聚焦到单个物品，不改动当前选区（保留多选或整组选择）。 */
+  function focusOnItem(internalId: string) {
+    flushPendingFlightRuntime()
+    if (controlMode.value === 'orbit') {
+      orbitRuntimeDirty = false
+      syncOrbitStateFromRuntime()
+    }
+    const scheme = editorStore.activeScheme
+    if (!scheme) return
+
+    const targetItem =
+      editorStore.itemsMap.get(internalId) ??
+      scheme.items.value.find((item) => item.internalId === internalId)
+    if (!targetItem) return
+
+    focusOnFrameMetrics(getItemsWorldBoundsMetrics([targetItem], createWorldBoundsProvider()))
+  }
+
   // ============================================================
   // 📤 Return API
   // ============================================================
@@ -1257,5 +1410,6 @@ export function useThreeCamera(
     restoreSnapshot,
     fitCameraToScene,
     focusOnSelection,
+    focusOnItem,
   }
 }

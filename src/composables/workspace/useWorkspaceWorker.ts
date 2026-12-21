@@ -1,7 +1,7 @@
 import { createGroupState } from '@/lib/scheme/groupState'
 import { ref, shallowRef, toRaw, watch, onUnmounted, computed } from 'vue'
 import { useDebounceFn } from '@vueuse/core'
-import { loadWorkspaceSnapshot } from '@/lib/persistence/workspaceSnapshotStore'
+import { loadWorkspaceSnapshotCandidates } from '@/lib/persistence/workspaceSnapshotStore'
 import { storeToRefs } from 'pinia'
 import { useEditorStore } from '@/stores/editorStore'
 import { useTabStore } from '@/stores/tabStore'
@@ -32,10 +32,14 @@ export function useWorkspaceWorker() {
   const { buildableAreas, isBuildableAreaLoaded } = storeToRefs(gameDataStore)
 
   const isRestoring = ref(false)
+  let preserveCorruptSnapshot = false
+
+  const hasWorkspaceContent = () => tabStore.tabs.length > 0 || editorStore.schemes.length > 0
 
   // 辅助：更新会话标记 (Local Storage)
   // 启动时用于快路径：有标记才读取 IndexedDB，无标记则跳过以加快首屏。
   const updateSessionMarker = () => {
+    if (preserveCorruptSnapshot && !hasWorkspaceContent()) return
     const hasTabs = tabStore.tabs.length > 0
     if (hasTabs) {
       localStorage.setItem(SESSION_MARKER_KEY, 'true')
@@ -72,6 +76,11 @@ export function useWorkspaceWorker() {
   // 仅更新视图时不发送家具数据。
   const syncWorkspace = async () => {
     if (isRestoring.value || !isMonitoring.value) return
+    const unlockedCorruptGuard = preserveCorruptSnapshot && hasWorkspaceContent()
+    if (preserveCorruptSnapshot && !unlockedCorruptGuard) return
+    if (unlockedCorruptGuard) {
+      preserveCorruptSnapshot = false
+    }
     const includeContent = contentPending
     const immediate = immediatePending
     const collectionViewStates = [...pendingViewStates].flatMap<WorkspaceCollectionViewState>(
@@ -132,6 +141,10 @@ export function useWorkspaceWorker() {
       for (const id of syncedContent.keys())
         if (!editorStore.getSchemeById(id)) syncedContent.delete(id)
 
+      if (unlockedCorruptGuard) {
+        await syncSettings()
+      }
+
       // 4. 更新验证状态 (如果有)
       if (result.validation && editorStore.activeScheme?.id === activeSchemeId) {
         validationStore.setValidationResults(result.validation)
@@ -159,7 +172,7 @@ export function useWorkspaceWorker() {
       const result = await workerApi.updateSettings({
         enableDuplicateDetection: s.enableDuplicateDetection,
         enableLimitDetection: s.enableLimitDetection,
-        enableAutoSave: s.enableAutoSave,
+        enableAutoSave: preserveCorruptSnapshot ? false : s.enableAutoSave,
       })
 
       // 2. 更新 UI
@@ -325,7 +338,9 @@ export function useWorkspaceWorker() {
     cleanupFns.push(watch(() => gameDataStore.isInitialized, syncFurnitureConstraints))
 
     // 初始同步
-    scheduleSync()
+    if (!preserveCorruptSnapshot || hasWorkspaceContent()) {
+      scheduleSync()
+    }
   }
 
   // 统一监听 Worker 激活状态
@@ -350,12 +365,30 @@ export function useWorkspaceWorker() {
     stopMonitoring()
   })
 
+  const isValidSnapshot = (value: unknown): value is WorkspaceSnapshot => {
+    if (!value || typeof value !== 'object') return false
+    const snapshot = value as Partial<WorkspaceSnapshot>
+    if (snapshot.version !== 1 && snapshot.version !== CURRENT_VERSION) return false
+    if (!Array.isArray(snapshot.tab?.tabs) || !Array.isArray(snapshot.editor?.schemes)) return false
+    for (const scheme of snapshot.editor.schemes) {
+      if (!scheme || typeof scheme !== 'object') return false
+      if (typeof scheme.id !== 'string' || !Array.isArray(scheme.items)) return false
+      if (!(scheme.selectedItemIds instanceof Set) && !Array.isArray(scheme.selectedItemIds)) {
+        return false
+      }
+    }
+    return true
+  }
+
   const hydrate = (snapshot: WorkspaceSnapshot) => {
     const restoredSchemes: HomeScheme[] = snapshot.editor.schemes.map((s) => {
       // 计算最大的 InstanceID 和 GroupID
       let maxInstId = 999
       let maxGrpId = 0
       for (const item of s.items) {
+        if (!item || typeof item !== 'object') {
+          throw new Error(`Invalid item in scheme ${s.id}`)
+        }
         if (item.instanceId > maxInstId) maxInstId = item.instanceId
         if (item.groupId > maxGrpId) maxGrpId = item.groupId
       }
@@ -368,7 +401,7 @@ export function useWorkspaceWorker() {
         source: ref(s.source || 'local'),
         cloudRoomCode: ref(s.cloudRoomCode),
         items: shallowRef(s.items),
-        selectedItemIds: shallowRef(s.selectedItemIds),
+        selectedItemIds: shallowRef(new Set(s.selectedItemIds)),
         maxInstanceId: ref(maxInstId),
         maxGroupId: ref(maxGrpId),
         currentViewConfig: ref(s.currentViewConfig),
@@ -397,31 +430,72 @@ export function useWorkspaceWorker() {
    */
   async function restore() {
     isRestoring.value = true
+    preserveCorruptSnapshot = false
+    const hadSessionMarker = localStorage.getItem(SESSION_MARKER_KEY) === 'true'
 
     try {
-      // 经 workspaceSnapshotStore 读取：主库 latest → fallback 库 → legacy keyval-store
-      const loaded = await loadWorkspaceSnapshot()
-      const snapshot = loaded?.snapshot
+      // 经 workspaceSnapshotStore 读取候选列表（按 updatedAt 降序：primary / fallback / legacy）
+      const candidates = await loadWorkspaceSnapshotCandidates()
 
-      if (!snapshot) {
+      if (candidates.length === 0) {
         console.log('[Persistence] No snapshot found')
-      } else if (snapshot.version !== 1 && snapshot.version !== CURRENT_VERSION) {
-        console.warn('[Persistence] Version mismatch, skipping restore')
-      } else if (snapshot.tab.tabs.length === 0 && snapshot.editor.schemes.length === 0) {
-        // 空快照不 hydrate；restore 结束后会清除会话标记
-        console.log('[Persistence] Empty snapshot found')
-      } else {
-        hydrate(snapshot)
-        console.log(
-          '[Persistence] Workspace restored, last updated:',
-          new Date(snapshot.updatedAt).toLocaleString()
+        return
+      }
+
+      let restored = false
+      let foundValidEmpty = false
+
+      for (const candidate of candidates) {
+        const snapshot = candidate.snapshot
+        if (!isValidSnapshot(snapshot)) {
+          console.warn(
+            `[Persistence] Snapshot validation failed (${candidate.source}), trying next candidate`
+          )
+          continue
+        }
+
+        if (snapshot.tab.tabs.length === 0 && snapshot.editor.schemes.length === 0) {
+          console.log(`[Persistence] Empty snapshot found (${candidate.source})`)
+          foundValidEmpty = true
+          break
+        }
+
+        try {
+          hydrate(snapshot)
+          if (candidate.source !== 'primary') {
+            console.warn(
+              `[WorkspaceSnapshot] Restored from ${candidate.source}, last updated:`,
+              new Date(snapshot.updatedAt).toLocaleString()
+            )
+          }
+          console.log(
+            '[Persistence] Workspace restored, last updated:',
+            new Date(snapshot.updatedAt).toLocaleString()
+          )
+          restored = true
+          break
+        } catch (hydrateError) {
+          console.warn(
+            `[Persistence] Snapshot hydration failed (${candidate.source}), trying next candidate:`,
+            hydrateError
+          )
+        }
+      }
+
+      if (!restored && !foundValidEmpty && hadSessionMarker) {
+        preserveCorruptSnapshot = true
+        console.error(
+          '[Persistence] All workspace snapshot candidates failed; preserving existing storage until user edits'
         )
       }
     } catch (error) {
+      if (hadSessionMarker) {
+        preserveCorruptSnapshot = true
+      }
       console.error('[Persistence] Failed to restore workspace:', error)
     } finally {
       isRestoring.value = false
-      // 同步 marker：恢复后无 tab 则清除，避免下次仍阻塞首屏读 IDB
+      // 同步 marker：恢复后无 tab 则清除（损坏保护开启时保留 marker）
       updateSessionMarker()
     }
   }

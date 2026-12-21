@@ -40,6 +40,8 @@ export interface GameItem {
   AttachID: number
   ColorMap?: GameColorMap
   TempInfo?: Record<string, any>
+  state?: number
+  X6StateMachineID?: number
 }
 
 // 应用内部使用的物品数据结构 - 纯数据对象 (Plain Object)
@@ -256,6 +258,9 @@ export interface HistoryStack {
 // Recently closed scheme snapshot
 export interface ClosedSchemeHistory {
   collectionOriginItems?: Array<Pick<AppItem, 'internalId' | 'instanceId' | 'gameId' | 'groupId'>>
+  groupOriginItems?: Array<
+    { originGroupId: number } & Pick<AppItem, 'internalId' | 'instanceId' | 'gameId' | 'groupId'>
+  >
   id: string // Original scheme ID
   name: string // Scheme name
   fileName?: string // Original file name if available

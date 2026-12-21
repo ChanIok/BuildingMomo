@@ -97,15 +97,22 @@ export function createCodeImportOps(params: CreateCodeImportOpsParams) {
     return [0, 0, 0]
   }
 
-  function importCombinationIntoActiveScheme(gameItems: GameItem[]): {
+  function importCombinationIntoScheme(
+    gameItems: GameItem[],
+    targetSchemeId: string | null,
+    targetPosition: [number, number, number]
+  ): {
     success: boolean
     count: number
   } {
-    if (!editorStore.activeScheme) {
-      editorStore.createScheme()
+    let scheme = targetSchemeId ? editorStore.getSchemeById(targetSchemeId) : undefined
+    if (!scheme) {
+      if (!editorStore.activeScheme) {
+        editorStore.createScheme()
+      }
+      scheme = editorStore.activeScheme ?? undefined
     }
 
-    const scheme = editorStore.activeScheme
     if (!scheme) {
       return { success: false, count: 0 }
     }
@@ -114,8 +121,6 @@ export function createCodeImportOps(params: CreateCodeImportOpsParams) {
     if (sourceItems.length === 0) {
       return { success: true, count: 0 }
     }
-
-    const targetPosition = getCombinationImportPosition()
 
     // 锚点：中心 XY + 最低 Z
     let minX = Infinity
@@ -140,60 +145,64 @@ export function createCodeImportOps(params: CreateCodeImportOpsParams) {
 
     let insertedCount = 0
 
-    recordTransaction('code_import.combination', () => {
-      let currentMaxInstanceId = scheme.maxInstanceId.value
-      let currentMaxGroupId = scheme.maxGroupId.value
-      const groupIdMap = new Map<number, number>()
-      const newInternalIds: string[] = []
-      const insertedItems: AppItem[] = []
+    recordTransaction(
+      'code_import.combination',
+      () => {
+        let currentMaxInstanceId = scheme.maxInstanceId.value
+        let currentMaxGroupId = scheme.maxGroupId.value
+        const groupIdMap = new Map<number, number>()
+        const newInternalIds: string[] = []
+        const insertedItems: AppItem[] = []
 
-      for (const item of sourceItems) {
-        const oldGroupId = item.groupId
-        let newGroupId = 0
+        for (const item of sourceItems) {
+          const oldGroupId = item.groupId
+          let newGroupId = 0
 
-        if (oldGroupId > 0) {
-          if (!groupIdMap.has(oldGroupId)) {
-            currentMaxGroupId++
-            groupIdMap.set(oldGroupId, currentMaxGroupId)
+          if (oldGroupId > 0) {
+            if (!groupIdMap.has(oldGroupId)) {
+              currentMaxGroupId++
+              groupIdMap.set(oldGroupId, currentMaxGroupId)
+            }
+            newGroupId = groupIdMap.get(oldGroupId) ?? 0
           }
-          newGroupId = groupIdMap.get(oldGroupId) ?? 0
+
+          currentMaxInstanceId++
+          const newInternalId = generateUUID()
+          newInternalIds.push(newInternalId)
+
+          insertedItems.push({
+            ...item,
+            internalId: newInternalId,
+            instanceId: currentMaxInstanceId,
+            x: item.x + offsetX,
+            y: item.y + offsetY,
+            z: item.z + offsetZ,
+            groupId: newGroupId,
+            rotation: { ...item.rotation },
+            extra: {
+              ...item.extra,
+              Scale: item.extra.Scale ? { ...item.extra.Scale } : { X: 1, Y: 1, Z: 1 },
+              TempInfo:
+                item.extra.TempInfo && typeof item.extra.TempInfo === 'object'
+                  ? { ...item.extra.TempInfo }
+                  : {},
+              ColorMap: cloneColorMap(item.extra.ColorMap),
+            },
+          })
         }
 
-        currentMaxInstanceId++
-        const newInternalId = generateUUID()
-        newInternalIds.push(newInternalId)
+        scheme.items.value = [...scheme.items.value, ...insertedItems]
+        scheme.maxInstanceId.value = currentMaxInstanceId
+        scheme.maxGroupId.value = currentMaxGroupId
+        scheme.selectedEntries.value = null
+        scheme.selectedItemIds.value = new Set(newInternalIds)
 
-        insertedItems.push({
-          ...item,
-          internalId: newInternalId,
-          instanceId: currentMaxInstanceId,
-          x: item.x + offsetX,
-          y: item.y + offsetY,
-          z: item.z + offsetZ,
-          groupId: newGroupId,
-          rotation: { ...item.rotation },
-          extra: {
-            ...item.extra,
-            Scale: item.extra.Scale ? { ...item.extra.Scale } : { X: 1, Y: 1, Z: 1 },
-            TempInfo:
-              item.extra.TempInfo && typeof item.extra.TempInfo === 'object'
-                ? { ...item.extra.TempInfo }
-                : {},
-            ColorMap: cloneColorMap(item.extra.ColorMap),
-          },
-        })
-      }
-
-      scheme.items.value = [...scheme.items.value, ...insertedItems]
-      scheme.maxInstanceId.value = currentMaxInstanceId
-      scheme.maxGroupId.value = currentMaxGroupId
-      scheme.selectedEntries.value = null
-      scheme.selectedItemIds.value = new Set(newInternalIds)
-
-      editorStore.triggerSceneUpdate()
-      editorStore.triggerSelectionUpdate()
-      insertedCount = insertedItems.length
-    })
+        editorStore.triggerSceneUpdate(scheme)
+        editorStore.triggerSelectionUpdate()
+        insertedCount = insertedItems.length
+      },
+      scheme
+    )
 
     return { success: true, count: insertedCount }
   }
@@ -201,6 +210,8 @@ export function createCodeImportOps(params: CreateCodeImportOpsParams) {
   async function importFromCode(code: string): Promise<void> {
     try {
       ensureResourcesReady()
+      const targetSchemeId = editorStore.activeScheme?.id ?? null
+      const targetPosition = getCombinationImportPosition()
 
       const apiUrl = `https://nuan5.pro/api/home/code/${encodeURIComponent(code)}?export=save-data`
       const response = await fetch(apiUrl)
@@ -239,7 +250,7 @@ export function createCodeImportOps(params: CreateCodeImportOpsParams) {
           return
         }
 
-        const result = importCombinationIntoActiveScheme(gameItems)
+        const result = importCombinationIntoScheme(gameItems, targetSchemeId, targetPosition)
 
         if (result.success) {
           console.log(`[FileOps] Successfully imported combination from code: ${code}`, {

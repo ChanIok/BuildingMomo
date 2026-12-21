@@ -7,9 +7,12 @@ import type { AppItem } from '@/types/editor'
 
 const hoisted = vi.hoisted(() => ({
   commits: [] as Array<{ updates: unknown; options: unknown }>,
+  pasteCalls: 0,
   // 必须是单例：测试里要修改它，gizmo 内部读的也必须是同一份。
   editorStore: {
+    activeSchemeId: 'scheme-1' as string | null,
     activeScheme: {
+      id: 'scheme-1',
       items: { value: [] as AppItem[] },
       selectedItemIds: { value: new Set<string>() },
       groupOrigins: { value: new Map<number, string>() },
@@ -61,7 +64,16 @@ vi.mock('@/composables/renderer/useThreeModelManager', () => ({
 }))
 
 vi.mock('@/composables/editor/useClipboard', () => ({
-  useClipboard: () => ({}),
+  useClipboard: () => ({
+    buildClipboardDataFromSelection: () => ({
+      items: hoisted.editorStore.activeScheme.items.value.filter((i) =>
+        hoisted.editorStore.activeScheme.selectedItemIds.value.has(i.internalId)
+      ),
+    }),
+    pasteItems: () => {
+      hoisted.pasteCalls++
+    },
+  }),
 }))
 
 vi.mock('@/composables/editor/useEditorManipulation', () => ({
@@ -109,10 +121,12 @@ function item(id: string, x: number, y = 0, gameId = 1): AppItem {
 
 function gizmoFixture() {
   hoisted.commits.length = 0
+  hoisted.pasteCalls = 0
   setActivePinia(createPinia())
 
   const items = [item('m', -160), item('t', 0)]
   const editorStore = hoisted.editorStore
+  editorStore.activeSchemeId = 'scheme-1'
   editorStore.gizmoMode = 'translate'
   editorStore.activeScheme.items.value = items
   editorStore.activeScheme.selectedItemIds.value = new Set(['m'])
@@ -126,19 +140,20 @@ function gizmoFixture() {
   camera.lookAt(0, 0, 0)
   camera.updateMatrixWorld(true)
 
-  const controls = { axis: 'X' }
+  const controls = { axis: 'X', dragging: false, pointerUp: vi.fn() }
   const previews: Array<{ matrices: Map<string, Matrix4>; preview: boolean }> = []
+  const isTransformDragging = ref(false)
 
   const gizmo = useThreeTransformGizmo(
     { value: pivot } as any,
     (matrices, preview) => previews.push({ matrices, preview: preview ?? false }),
-    ref(false) as any,
+    isTransformDragging as any,
     undefined,
     { value: camera } as any,
     { value: { instance: controls } } as any
   )
 
-  return { gizmo, pivot, controls, items, previews, commits: hoisted.commits }
+  return { gizmo, pivot, controls, items, previews, isTransformDragging, commits: hoisted.commits }
 }
 
 function near(actual: number, expected: number) {
@@ -217,5 +232,115 @@ describe('useThreeTransformGizmo 拖拽提交', () => {
     fixture.gizmo.handleGizmoMouseUp()
 
     expect(fixture.commits).toHaveLength(0)
+  })
+
+  it('freezes activeGizmoMode at drag start even if gizmoMode switches mid-drag', async () => {
+    const fixture = gizmoFixture()
+    fixture.gizmo.handleGizmoMouseDown()
+
+    // Switch mode mid-drag (e.g. pressing R/S)
+    hoisted.editorStore.gizmoMode = 'rotate'
+    fixture.pivot.position.x = -110
+    await fixture.gizmo.handleGizmoChange()
+    fixture.gizmo.handleGizmoMouseUp()
+
+    expect(fixture.commits).toHaveLength(1)
+    expect(fixture.commits[0]).toEqual({
+      updates: [{ id: 'm', x: -100, y: -0, z: 0 }],
+      options: { recordHistory: true },
+    })
+  })
+
+  it('cancels active drag on window blur or pointercancel without committing', async () => {
+    const originalWindow = (globalThis as any).window
+    const listeners = new Map<string, Set<() => void>>()
+    ;(globalThis as any).window = {
+      matchMedia: () => ({ matches: false }),
+      addEventListener: (type: string, fn: () => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type)!.add(fn)
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn)
+      },
+    }
+
+    try {
+      for (const interruptEvent of ['blur', 'pointercancel'] as const) {
+        const fixture = gizmoFixture()
+        fixture.controls.dragging = true
+        fixture.gizmo.handleGizmoMouseDown()
+        fixture.pivot.position.x = -110
+        await fixture.gizmo.handleGizmoChange()
+        expect(fixture.isTransformDragging.value).toBe(true)
+
+        for (const fn of listeners.get(interruptEvent) ?? []) fn()
+        expect(fixture.isTransformDragging.value).toBe(false)
+        near(fixture.previews.at(-1)!.matrices.get('m')!.elements[12]!, -160)
+        expect(fixture.controls.pointerUp).toHaveBeenCalledWith(null)
+
+        fixture.gizmo.handleGizmoMouseUp()
+        expect(fixture.commits).toHaveLength(0)
+      }
+    } finally {
+      if (originalWindow === undefined) delete (globalThis as any).window
+      else (globalThis as any).window = originalWindow
+    }
+  })
+
+  it('aborts pending Alt-drag requestAnimationFrame when mouseUp ends drag early', async () => {
+    const rafQueue: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    })
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+
+    try {
+      const fixture = gizmoFixture()
+      useInputStore().held.add('Alt')
+      fixture.gizmo.handleGizmoMouseDown()
+      fixture.pivot.position.x = -120
+      const pendingChange = fixture.gizmo.handleGizmoChange()
+      expect(hoisted.pasteCalls).toBe(1)
+      expect(fixture.isTransformDragging.value).toBe(false)
+
+      // Release mouse BEFORE rAF resolves
+      fixture.gizmo.handleGizmoMouseUp()
+      while (rafQueue.length > 0) rafQueue.shift()!(16)
+      await pendingChange
+
+      expect(fixture.isTransformDragging.value).toBe(false)
+      expect(fixture.commits).toHaveLength(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('ignores non-touch pointer events in custom touch translate on coarse hybrid devices', async () => {
+    const originalWindow = (globalThis as any).window
+    ;(globalThis as any).window = { matchMedia: () => ({ matches: true }) }
+    try {
+      const fixture = gizmoFixture()
+      fixture.gizmo.handleGizmoMouseDown({
+        pointerType: 'mouse',
+        pointerId: 1,
+        clientX: 340,
+        clientY: 500,
+      })
+      fixture.pivot.position.x = -110
+      await fixture.gizmo.handleGizmoChange({
+        pointerType: 'mouse',
+        pointerId: 1,
+        clientX: 900,
+        clientY: 500,
+      })
+      // Uses standard pivot delta (-110 -> snapped -100), not custom touch ray projection.
+      near(fixture.previews.at(-1)!.matrices.get('m')!.elements[12]!, -100)
+      fixture.gizmo.handleGizmoMouseUp()
+    } finally {
+      if (originalWindow === undefined) delete (globalThis as any).window
+      else (globalThis as any).window = originalWindow
+    }
   })
 })

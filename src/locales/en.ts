@@ -548,6 +548,7 @@ export const enLocale = {
       scaleUniformHint: 'Hold {key} while dragging to scale uniformly',
       toggleFurnitureLibrary: 'Furniture Library',
       toggleDyePanel: 'Dye Panel',
+      toggleLightingPanel: 'Lighting',
       toggleGroupPanel: 'Groups',
       quickAlign: 'Quick Align',
       replaceFurniture: 'Replace',
@@ -630,6 +631,7 @@ export const enLocale = {
       noData: 'No data to save',
       noPermission: 'No write permission',
       success: 'Saved successfully!',
+      recordSyncFailed: 'Failed to sync the latest BuildRecord file; check write permission',
       failed: 'Save failed: {reason}',
     },
     watch: {
@@ -1014,6 +1016,42 @@ export const enLocale = {
       label: 'Model Quality',
     },
     quality: { low: 'Lite', medium: 'Standard' },
+    renderBackend: {
+      label: 'Render Backend',
+      options: {
+        auto: 'Auto (WebGPU preferred)',
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      short: {
+        auto: 'Auto',
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      active: {
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      hint: {
+        auto: 'Prefers WebGPU with automatic WebGL2 fallback.',
+        unsupported: 'WebGPU is unavailable in this browser; using WebGL2.',
+        fallback: 'WebGPU unavailable; fell back to WebGL2.',
+      },
+    },
+    antiAliasing: {
+      label: 'Anti-Aliasing',
+      options: {
+        taa: 'TAA (Temporal Anti-Aliasing)',
+        fxaa: 'FXAA (Fast Approximate Anti-Aliasing)',
+        off: 'Off',
+      },
+      short: {
+        taa: 'TAA',
+        fxaa: 'FXAA',
+        off: 'Off',
+      },
+      webglHint: 'Anti-aliasing mode applies when using the WebGPU backend.',
+    },
     renderQuality: {
       label: 'Quality',
       original: 'Original',
@@ -1029,6 +1067,63 @@ export const enLocale = {
       veryBlurry: 'Very blurry',
     },
     shadows: 'Shadows',
+    shadowDistance: {
+      label: 'Shadow Distance',
+      options: {
+        standard: 'Standard shadow distance',
+        far: 'Far shadow distance',
+        ultra: 'Ultra shadow distance',
+      },
+      short: {
+        standard: 'Standard',
+        far: 'Far',
+        ultra: 'Ultra',
+      },
+      webglHint: 'Shadow distance applies when using the WebGPU backend.',
+    },
+    furnitureLighting: {
+      label: 'Furniture Lights',
+      options: {
+        off: 'Disable furniture local lighting',
+        standard: 'Standard furniture local lighting',
+        high: 'High furniture local lighting',
+      },
+      short: {
+        off: 'Off',
+        standard: 'Standard',
+        high: 'High',
+      },
+      webglHint: 'Furniture lights apply when using the WebGPU backend.',
+    },
+    lampPreview: {
+      label: 'Lamp Preview',
+      options: {
+        saved: 'Show saved lamp states',
+        'all-on': 'Preview all lamps on',
+        'all-off': 'Preview all lamps off',
+      },
+      short: {
+        saved: 'Saved',
+        'all-on': 'All On',
+        'all-off': 'All Off',
+      },
+    },
+    homeGrassDistance: {
+      label: 'Lawn Grass',
+      options: {
+        off: 'Disable terrain lawn grass',
+        standard: 'Standard grass distance (125m)',
+        far: 'Far grass distance (220m)',
+        ultra: 'Ultra full-island grass (480m)',
+      },
+      short: {
+        off: 'Off',
+        standard: 'Standard',
+        far: 'Far',
+        ultra: 'Ultra',
+      },
+      webglHint: 'Terrain lawn grass applies when using the WebGPU backend.',
+    },
     resources: {
       label: 'Resources',
       materials: 'Materials',
@@ -1304,6 +1399,12 @@ export const enLocale = {
     itemDefaultName: 'Item {id}',
     slidePathName: 'Floral Path',
     instanceId: 'InstanceID',
+    lampState: {
+      label: 'Lamp State',
+      off: 'Off',
+      on: 'On',
+      effect: 'Effect',
+    },
     group: 'Group',
     ungroup: 'Ungroup',
     groupOrigin: 'Group Origin',
@@ -1496,5 +1597,38 @@ export const enLocale = {
     combinationPresets: 'Combination colors',
     combinationDefault: 'Default color',
     combinationPreset: 'Combination color {id}',
+  },
+
+  // Lighting Panel
+  lightingPanel: {
+    title: 'Lighting',
+    time: {
+      label: 'Time',
+    },
+    preview: {
+      label: 'Preview Override',
+      active: 'Previewing',
+      options: {
+        saved: 'Show saved lamp states',
+        'all-on': 'Force all lamps on for preview',
+        'all-off': 'Force all lamps off for preview',
+      },
+      short: {
+        saved: 'Saved',
+        'all-on': 'On',
+        'all-off': 'Off',
+      },
+    },
+    lamps: {
+      selectedScope: 'Selected Lamps',
+      sceneScope: 'Scene Lamps',
+      mixed: 'Mixed',
+      toggleAll: 'Toggle all lamps',
+      noneInSelection: 'Selected items contain no toggleable lamps',
+      viewAllInScene: 'View all scene lamps ({count})',
+      emptyScene: 'No toggleable lamps in this scene',
+      effect: 'Effect',
+      focus: 'Focus this lamp',
+    },
   },
 }

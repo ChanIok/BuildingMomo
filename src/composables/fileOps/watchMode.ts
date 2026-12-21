@@ -520,10 +520,12 @@ export function createWatchModeOps(params: CreateWatchModeOpsParams) {
               console.log(`[FileOps] Synced save to latest BuildRecord: ${latestRecord.file.name}`)
             } else {
               console.warn('[FileOps] No write permission for latest BuildRecord file')
+              notification.warning(t('fileOps.saveToGame.recordSyncFailed'))
             }
           }
         } catch (recordError) {
           console.warn('[FileOps] Failed to sync latest BuildRecord file:', recordError)
+          notification.warning(t('fileOps.saveToGame.recordSyncFailed'))
         }
       }
 

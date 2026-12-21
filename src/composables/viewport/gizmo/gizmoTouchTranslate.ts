@@ -48,6 +48,7 @@ interface CreateGizmoTouchTranslateControllerOptions {
   itemStartWorldMatrices: Ref<Map<string, Matrix4>>
   isTransformDragging: Ref<boolean>
   isSnapTemporarilyDisabled: () => boolean
+  getActiveGizmoMode?: () => 'translate' | 'rotate' | 'scale' | null
   onTranslate: (rawMatrices: Map<string, Matrix4>) => void
 }
 
@@ -61,8 +62,10 @@ export function createGizmoTouchTranslateController({
   itemStartWorldMatrices,
   isTransformDragging,
   isSnapTemporarilyDisabled,
+  getActiveGizmoMode,
   onTranslate,
 }: CreateGizmoTouchTranslateControllerOptions) {
+  const resolveGizmoMode = () => (getActiveGizmoMode ? getActiveGizmoMode() : editorStore.gizmoMode)
   const touchRaycaster = markRaw(new Raycaster())
   const touchPointerNdc = markRaw(new Vector2())
 
@@ -103,7 +106,7 @@ export function createGizmoTouchTranslateController({
   }
 
   function shouldUseCustomTouchTranslate(): boolean {
-    if (editorStore.gizmoMode !== 'translate') return false
+    if (resolveGizmoMode() !== 'translate') return false
     if (!isCoarsePointerDevice()) return false
     return getTouchTranslateAxis() !== null
   }
@@ -170,7 +173,7 @@ export function createGizmoTouchTranslateController({
   ): boolean {
     if (!touchTranslateState.value?.active) return false
     if (!isTransformDragging.value) return false
-    if (editorStore.gizmoMode !== 'translate') return false
+    if (resolveGizmoMode() !== 'translate') return false
     if (!controls?.dragging) return false
 
     const activeState = touchTranslateState.value
@@ -314,7 +317,7 @@ export function createGizmoTouchTranslateController({
   function applyCustomTouchTranslate(event: any, gizmoStartPosition: Vector3): boolean {
     const state = touchTranslateState.value
     if (!state?.active) return false
-    if (editorStore.gizmoMode !== 'translate') return false
+    if (resolveGizmoMode() !== 'translate') return false
     if (!isTransformDragging.value) return false
 
     const currentPoint = getTouchClientPoint(event)
@@ -377,6 +380,7 @@ export function createGizmoTouchTranslateController({
 
   function beginSession(startEvent: any, gizmoStartPosition: Vector3) {
     resetSession()
+    if (startEvent?.pointerType !== 'touch') return
     if (!shouldUseCustomTouchTranslate()) return
 
     const axis = getTouchTranslateAxis()
@@ -453,7 +457,7 @@ export function createGizmoTouchTranslateController({
   }
 
   function tryApply(event?: any, gizmoStartPosition?: Vector3): boolean {
-    if (!touchTranslateState.value?.active || editorStore.gizmoMode !== 'translate') return false
+    if (!touchTranslateState.value?.active || resolveGizmoMode() !== 'translate') return false
     if (!gizmoStartPosition) return false
     return applyCustomTouchTranslate(event, gizmoStartPosition)
   }

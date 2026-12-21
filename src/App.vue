@@ -4,6 +4,7 @@ import { useMediaQuery } from '@vueuse/core'
 import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useLoadingStore } from '@/stores/loadingStore'
 import { useTabStore } from '@/stores/tabStore'
 import Toolbar from '@/components/layout/Toolbar.vue'
 import StatusBar from '@/components/layout/StatusBar.vue'
@@ -25,6 +26,7 @@ import { useUIStore } from '@/stores/uiStore'
 import { useDesktopStore } from '@/stores/desktopStore'
 import { useCommandStore } from '@/stores/commandStore'
 import { removeLegacyDatabases } from '@/lib/persistence/legacyIdbCleanup'
+import { registerPerfDevBridge } from '@/lib/perf/renderProfiler'
 
 import {
   createAnalysisCaptureBridge,
@@ -41,6 +43,7 @@ const DocsViewer = useAsyncView(() => import('@/components/docs/DocsViewer.vue')
 const editorStore = useEditorStore()
 const gameDataStore = useGameDataStore()
 const settingsStore = useSettingsStore()
+const loadingStore = useLoadingStore()
 const captureBridge = createAnalysisCaptureBridge()
 const externalAiReady = ref(false)
 provide(analysisCaptureBridgeKey, captureBridge)
@@ -193,6 +196,31 @@ async function importStartupSchemeCode(schemeCode: string | null) {
 
 // 初始化
 onMounted(async () => {
+  if (import.meta.env.DEV) {
+    registerPerfDevBridge({
+      importJson: (content: string, name = 'profile-scene.json') =>
+        editorStore.importJSONAsScheme(content, name),
+      getState: () => ({
+        isAppReady: isAppReady.value,
+        activeSchemeId: editorStore.activeSchemeId,
+        itemCount: editorStore.activeScheme?.items.value.length ?? 0,
+        activeRenderBackend: settingsStore.activeRenderBackend,
+        renderBackend: settingsStore.settings.renderBackend,
+        threeDisplayMode: settingsStore.settings.threeDisplayMode,
+        renderQuality: settingsStore.settings.renderQuality,
+        homeTerrainEnabled: settingsStore.settings.homeTerrainEnabled,
+        homeGrassDistance: settingsStore.settings.homeGrassDistance,
+        canUseExperimentalFeatures: settingsStore.canUseExperimentalFeatures,
+        isLoading: loadingStore.isLoading,
+      }),
+      setViewportConfig: (patch: Record<string, unknown>) => {
+        if (!settingsStore.isAuthenticated) {
+          void settingsStore.verifyPassword('dev', false)
+        }
+        Object.assign(settingsStore.settings, patch)
+      },
+    })
+  }
   desktopStore.init()
   // 清理废弃的监控导入历史库和 AI 开发期数据库。
   void removeLegacyDatabases()
@@ -246,6 +274,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (import.meta.env.DEV) registerPerfDevBridge(undefined)
   document.removeEventListener('fullscreenchange', handleFullscreenChange)
 })
 </script>

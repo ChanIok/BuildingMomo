@@ -215,8 +215,13 @@ export function useEditorAlignment() {
     const scheme = activeScheme.value
     const selectedIds = scheme.selectedItemIds.value
 
-    // 检查是否有参照物
-    const referenceItemId = uiStore.alignReferenceItemId
+    // 检查是否有有效参照物（若已失效则先清理，避免落入空事务）
+    const rawReferenceItemId = uiStore.alignReferenceItemId
+    const referenceItemId =
+      rawReferenceItemId && store.itemsMap.has(rawReferenceItemId) ? rawReferenceItemId : null
+    if (rawReferenceItemId && !referenceItemId) {
+      uiStore.setAlignReferenceItem(null)
+    }
 
     if (referenceItemId) {
       // 对齐到参照物：单选也能用

@@ -405,9 +405,17 @@ it('round-trips named classifications and keeps personal flags out of shared dat
   expect(parseSchemeHistoryFile(JSON.parse(JSON.stringify(file)))!.collectionTree).toEqual(
     shared.collectionTree
   )
+  scheme.groupOrigins.value = new Map([[7, scheme.items.value[0]!.internalId]])
   store.closeScheme(scheme.id)
-  expect(JSON.stringify(store.closedSchemesHistory[0]!.gameData)).not.toContain('collection')
+  expect(store.closedSchemesHistory[0]!.gameData.Name).toBe('collections')
+  expect(JSON.stringify(store.closedSchemesHistory[0]!.gameData.PlaceInfo)).not.toContain(
+    'collection'
+  )
   expect((await store.reopenClosedScheme(0)).success).toBe(true)
+  expect(store.activeScheme!.name.value).toBe('collections')
+  expect(store.activeScheme!.groupOrigins.value.get(7)).toBe(
+    store.activeScheme!.items.value[0]!.internalId
+  )
   expect(
     store.activeScheme!.collectionTree.value.groups.find((group) => group.groupId === 7)
   ).toMatchObject({ name: 'Walls', collectionId: child })

@@ -60,8 +60,14 @@ watch(
   }
 )
 
-function closeDialog() {
+function closeDialog(force = false) {
+  if (!force && isSubmitting.value) return
   emit('update:open', false)
+}
+
+function handleOpenChange(nextOpen: boolean) {
+  if (!nextOpen && isSubmitting.value) return
+  emit('update:open', nextOpen)
 }
 
 async function handleConfirm() {
@@ -75,7 +81,7 @@ async function handleConfirm() {
         displayName: createDisplayName.value,
       })
       if (result) {
-        closeDialog()
+        closeDialog(true)
       }
       return
     }
@@ -85,7 +91,7 @@ async function handleConfirm() {
       displayName: joinDisplayName.value,
     })
     if (result) {
-      closeDialog()
+      closeDialog(true)
     }
   } finally {
     isSubmitting.value = false
@@ -94,8 +100,13 @@ async function handleConfirm() {
 </script>
 
 <template>
-  <Dialog :open="open" @update:open="emit('update:open', $event)">
-    <DialogContent class="sm:max-w-[460px]">
+  <Dialog :open="open" @update:open="handleOpenChange">
+    <DialogContent
+      class="sm:max-w-[460px]"
+      @escape-key-down="(event) => isSubmitting && event.preventDefault()"
+      @pointer-down-outside="(event) => isSubmitting && event.preventDefault()"
+      @interact-outside="(event) => isSubmitting && event.preventDefault()"
+    >
       <DialogHeader>
         <DialogTitle>{{ t('cloudScheme.dialogTitle') }}</DialogTitle>
         <DialogDescription>

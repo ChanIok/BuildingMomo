@@ -23,7 +23,8 @@ vi.mock('@/composables/renderer/useThreeModelManager', () => ({
 }))
 
 const { matrixTransform } = await import('@/lib/transform/matrixTransform')
-const { createGizmoSnapEngine } = await import('@/composables/viewport/gizmo/gizmoSnapEngine')
+const { createGizmoSnapEngine, SpatialSnapGrid } =
+  await import('@/composables/viewport/gizmo/gizmoSnapEngine')
 
 function item(id: string, x: number, y = 0, gameId = 1): AppItem {
   return {
@@ -204,5 +205,37 @@ describe('createGizmoSnapEngine', () => {
 
     fixture.engine.clearCollisionData()
     expect(fixture.engine.applyCollisionSnap(raw)).toBe(raw)
+  })
+
+  it('SpatialSnapGrid indexes multi-cell bodies, deduplicates queries, and rejects distant bounds in O(1)', () => {
+    const grid = new SpatialSnapGrid(400)
+    const makeBody = (id: string, x: number, y: number, half = 60) => {
+      const bounds = new Box3(
+        new Vector3(x - half, y - half, 0),
+        new Vector3(x + half, y + half, 100)
+      )
+      return { id, obb: null as any, bounds }
+    }
+
+    // Spanning cell boundary at x=400 inserts into multiple cells; query must deduplicate.
+    const straddler = makeBody('straddle', 400, 400, 120)
+    const farAway = makeBody('far', 10000, 10000, 50)
+    grid.insert(straddler)
+    grid.insert(farAway)
+    for (let i = 0; i < 400; i++) {
+      grid.insert(makeBody(`bg-${i}`, -8000 + (i % 20) * 300, -8000 + Math.floor(i / 20) * 300, 40))
+    }
+
+    const nearHits = grid.query(new Box3(new Vector3(320, 320, 0), new Vector3(480, 480, 100)), 20)
+    expect(nearHits.map((b) => b.id)).toEqual(['straddle'])
+
+    const emptyHits = grid.query(
+      new Box3(new Vector3(5000, 5000, 0), new Vector3(5100, 5100, 100)),
+      20
+    )
+    expect(emptyHits).toHaveLength(0)
+
+    grid.clear()
+    expect(grid.size).toBe(0)
   })
 })

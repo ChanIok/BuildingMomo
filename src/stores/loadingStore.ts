@@ -112,8 +112,6 @@ export const useLoadingStore = defineStore('loading', () => {
     phase.value = 'network' // 重置为网络阶段
     mode.value = loadingMode // 设置加载模式
 
-    console.log(`[LoadingStore] 开始加载 ${type}, 总数: ${totalCount}, 模式: ${loadingMode}`)
-
     if (showDelayMs === 0) {
       isVisible.value = true
       return sessionId
@@ -174,7 +172,6 @@ export const useLoadingStore = defineStore('loading', () => {
   function finishLoading(sessionId?: number) {
     if (sessionId !== undefined && sessionId !== loadingSessionId) return
     if (!isLoading.value) return
-    console.log(`[LoadingStore] 加载完成`)
     current.value = total.value
     if (mode.value === 'parallel') {
       stageCounts.value = { resources: total.value / 2, rendering: total.value / 2 }
@@ -202,7 +199,6 @@ export const useLoadingStore = defineStore('loading', () => {
 
   function cancelLoading(sessionId?: number) {
     if (sessionId !== undefined && sessionId !== loadingSessionId) return
-    if (isLoading.value) console.log(`[LoadingStore] 取消加载`)
     loadingSessionId++
     clearTimers()
     resetState()

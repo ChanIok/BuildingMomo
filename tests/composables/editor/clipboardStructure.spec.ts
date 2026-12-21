@@ -787,3 +787,75 @@ it.each([false, true])(
     expect(isCollectionTree(scheme.collectionTree.value)).toBe(true)
   }
 )
+
+it('preserves ColorMap dye areas and prevents InstanceID/GroupID collisions on preserve-source paste', () => {
+  const { store, scheme: source, clipboard } = setup()
+  source.items.value = [
+    makeAppItem({
+      internalId: 'src-1',
+      instanceId: 2000,
+      groupId: 10,
+      extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0, ColorMap: { '1': 12, '10': 102 } },
+    }),
+    makeAppItem({
+      internalId: 'src-2',
+      instanceId: 2001,
+      groupId: 11,
+      extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0, ColorMap: { '1': 13 } },
+    }),
+  ]
+  source.maxInstanceId.value = 2001
+  source.maxGroupId.value = 11
+  source.collectionTree.value = {
+    nodes: [{ id: 'col-src', name: 'Src', parentId: null, order: 0 }],
+    groups: [
+      { groupId: 10, collectionId: 'col-src', order: 0 },
+      { groupId: 11, collectionId: 'col-src', order: 1 },
+    ],
+  }
+  source.selectedItemIds.value = new Set(['src-1', 'src-2'])
+  clipboard.copy()
+
+  store.createScheme('target')
+  const target = store.activeScheme!
+  target.items.value = [
+    makeAppItem({
+      internalId: 'dst-collide',
+      instanceId: 2000,
+      groupId: 10,
+      extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0, ColorMap: { '10': 105 } },
+    }),
+    makeAppItem({
+      internalId: 'dst-other',
+      instanceId: 1500,
+      groupId: 1,
+      extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0, ColorMap: { '1': 11 } },
+    }),
+  ]
+  // Lower target max IDs than source IDs to exercise the collision reallocation edge case.
+  target.maxInstanceId.value = 2000
+  target.maxGroupId.value = 10
+  target.collectionTree.value = {
+    nodes: [{ id: 'col-dst', name: 'Dst', parentId: null, order: 0 }],
+    groups: [{ groupId: 10, collectionId: 'col-dst', order: 0 }],
+  }
+
+  clipboard.advancedPaste({ mode: 'preserveIds' })
+
+  const instanceIds = target.items.value.map((item) => item.instanceId)
+  expect(new Set(instanceIds).size).toBe(target.items.value.length)
+
+  const pasted1 = target.items.value.find((item) => item.instanceId === 2000)!
+  const pasted2 = target.items.value.find((item) => item.instanceId === 2001)!
+  const relocated = target.items.value.find((item) => item.internalId === 'dst-collide')!
+  expect(pasted1.groupId).toBe(10)
+  expect(pasted2.groupId).toBe(11)
+  expect(relocated.instanceId).toBeGreaterThan(2001)
+  expect(relocated.groupId).toBeGreaterThan(11)
+  // ColorMap encodes dye area rather than scene GroupID and must remain untouched.
+  expect(pasted1.extra.ColorMap).toEqual({ '1': 12, '10': 102 })
+  expect(relocated.extra.ColorMap).toEqual({ '10': 105 })
+
+  const treeGroupIds = target.collectionTree.value.groups.map((g) => g.groupId)
+  expect(new Set(treeGroupIds).size).toBe(treeGroupIds.length)
+})

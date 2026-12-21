@@ -167,28 +167,39 @@ export async function saveWorkspaceSnapshot(snapshot: WorkspaceSnapshot): Promis
 }
 
 /**
- * 加载工作台快照。
- *
- * 并行读取主库、fallback 库与 legacy 单 key，取 updatedAt 最新且可读的一份。
- * 若最终来源不是主库，输出 warn 便于排查断电 / 库损坏后的恢复路径。
+ * 按 updatedAt 降序加载所有可读的工作台快照候选（主库、fallback 库、legacy 单 key）。
+ * 调用方可在最新候选校验或水合失败时依次回退到下一份候选。
  */
-export async function loadWorkspaceSnapshot(): Promise<LoadedWorkspaceSnapshot | undefined> {
+export async function loadWorkspaceSnapshotCandidates(): Promise<LoadedWorkspaceSnapshot[]> {
   const [primary, fallback, legacy] = await Promise.all([
     loadFromPrimary(),
     loadFromFallback(),
     loadLegacy(),
   ])
 
-  const candidates: Array<{ snapshot: WorkspaceSnapshot; source: WorkspaceSnapshotSource }> = []
+  const candidates: LoadedWorkspaceSnapshot[] = []
   if (primary) candidates.push({ snapshot: primary, source: 'primary' })
   if (fallback) candidates.push({ snapshot: fallback, source: 'fallback' })
   if (legacy) candidates.push({ snapshot: legacy, source: 'legacy' })
 
-  if (candidates.length === 0) return undefined
+  const getUpdatedAt = (snapshot: WorkspaceSnapshot): number => {
+    const value = snapshot?.updatedAt
+    return typeof value === 'number' && Number.isFinite(value) ? value : -Infinity
+  }
 
-  const best = candidates.reduce((currentBest, candidate) =>
-    candidate.snapshot.updatedAt > currentBest.snapshot.updatedAt ? candidate : currentBest
-  )
+  candidates.sort((a, b) => getUpdatedAt(b.snapshot) - getUpdatedAt(a.snapshot))
+  return candidates
+}
+
+/**
+ * 加载工作台快照。
+ *
+ * 并行读取主库、fallback 库与 legacy 单 key，取 updatedAt 最新且可读的一份。
+ * 若最终来源不是主库，输出 warn 便于排查断电 / 库损坏后的恢复路径。
+ */
+export async function loadWorkspaceSnapshot(): Promise<LoadedWorkspaceSnapshot | undefined> {
+  const [best] = await loadWorkspaceSnapshotCandidates()
+  if (!best) return undefined
 
   if (best.source !== 'primary') {
     console.warn(

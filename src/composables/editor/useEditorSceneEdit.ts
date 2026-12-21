@@ -11,11 +11,7 @@ import {
 } from '@/lib/transform/selectionScaleTransform'
 import { createSelectionTransformFrame, translateItems } from '@/lib/transform/selectionTransform'
 import { rotateItemsInWorkingCoordinate } from '@/lib/transform/rotationTransform'
-import {
-  decodeColorMapToRecord,
-  encodeColorRecordToColorMap,
-  remapColorMapGroupIds,
-} from '@/lib/scheme/colorMap'
+import { decodeColorMapToRecord, encodeColorRecordToColorMap } from '@/lib/scheme/colorMap'
 import { SceneAnalysisError, type AnalysisVector3 } from '@/lib/sceneAnalysis/types'
 import {
   invalidInput,
@@ -601,7 +597,6 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
           clone.y += dataOffset.y
           clone.z += dataOffset.z
           clone.groupId = groupMap.get(item.groupId) ?? 0
-          clone.extra.ColorMap = remapColorMapGroupIds(clone.extra.ColorMap, groupMap)
           created.push(clone)
           copyIds.push(newId)
         }
@@ -655,6 +650,9 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
             !sameColorRecord(decodeColorMapToRecord(current.extra.ColorMap), patch.colors))
         )
           validateColors(gameId, patch.colors, furniture)
+        if (patch.groupId !== undefined && patch.groupId > maxGroupId) {
+          maxGroupId = patch.groupId
+        }
       }
       nextItems = previous.map((item) => {
         const patch = patches.get(item.internalId)
@@ -708,13 +706,15 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
     recordTransaction(
       `items.ai_${command.kind}`,
       () => {
-        if (structureChanged) setSchemeItems(scheme, nextItems)
-        else scheme.items.value = nextItems
         if (nextCollectionTree !== scheme.collectionTree.value)
           scheme.collectionTree.value = nextCollectionTree
+        if (structureChanged) setSchemeItems(scheme, nextItems)
+        else scheme.items.value = nextItems
         if (origins !== scheme.groupOrigins.value) scheme.groupOrigins.value = origins
-        if (command.kind === 'place' || command.kind === 'duplicate') {
+        if (maxInstanceId > scheme.maxInstanceId.value) {
           scheme.maxInstanceId.value = maxInstanceId
+        }
+        if (maxGroupId > scheme.maxGroupId.value) {
           scheme.maxGroupId.value = maxGroupId
         }
         editor.triggerSceneUpdate(scheme)

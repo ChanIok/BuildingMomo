@@ -1,6 +1,22 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
-import { HOME_DOCK_ZONES, isHomeDockTheme, useSettingsStore } from '@/stores/settingsStore'
+import {
+  ANTI_ALIASING_MODES,
+  HOME_DOCK_ZONES,
+  HOME_GRASS_DISTANCES,
+  LOCAL_LIGHTING_TIERS,
+  RENDER_BACKENDS,
+  SHADOW_DISTANCE_TIERS,
+  isAntiAliasingPreference,
+  isHomeDockTheme,
+  isHomeGrassDistancePreference,
+  isLocalLightingTier,
+  isRenderBackendPreference,
+  isShadowDistancePreference,
+  isWebGpuSupported,
+  useSettingsStore,
+} from '@/stores/settingsStore'
 
 vi.mock('@vueuse/core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@vueuse/core')>()
@@ -190,4 +206,184 @@ it('exposes dock zones in game ShowOrder', () => {
     ['like', 'group-6', 4],
     ['ground', 'group-2', 5],
   ])
+})
+
+it('persists, validates, and resets renderBackend while keeping activeRenderBackend transient', async () => {
+  expect(RENDER_BACKENDS).toEqual(['auto', 'webgpu', 'webgl2'])
+  expect(isRenderBackendPreference('auto')).toBe(true)
+  expect(isRenderBackendPreference('webgpu')).toBe(true)
+  expect(isRenderBackendPreference('webgl2')).toBe(true)
+  expect(isRenderBackendPreference('vulkan')).toBe(false)
+  expect(isRenderBackendPreference(null)).toBe(false)
+
+  localStorage.setItem('buildingmomo_settings', JSON.stringify({ renderBackend: 'invalid-api' }))
+  const store = useSettingsStore()
+  expect(store.settings.renderBackend).toBe('auto')
+  expect(store.activeRenderBackend).toBe('webgl2')
+
+  store.settings.renderBackend = 'webgl2'
+  await nextTick()
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    renderBackend: 'webgl2',
+  })
+
+  store.settings.renderBackend = 'webgpu'
+  await nextTick()
+  expect(store.settings.renderBackend).toBe('webgpu')
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    renderBackend: 'webgpu',
+  })
+
+  store.setActiveRenderBackend('webgpu')
+  await nextTick()
+  expect(store.activeRenderBackend).toBe('webgpu')
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).not.toHaveProperty(
+    'activeRenderBackend'
+  )
+
+  ;(store.settings as { renderBackend: string }).renderBackend = 'corrupted'
+  expect(store.settings.renderBackend).toBe('auto')
+
+  store.settings.renderBackend = 'webgl2'
+  store.resetSettings()
+  expect(store.settings.renderBackend).toBe('auto')
+})
+
+it('restores valid persisted renderBackend and detects navigator.gpu availability', () => {
+  localStorage.setItem('buildingmomo_settings', JSON.stringify({ renderBackend: 'webgpu' }))
+  const store = useSettingsStore()
+  expect(store.settings.renderBackend).toBe('webgpu')
+
+  vi.stubGlobal('navigator', {})
+  expect(isWebGpuSupported()).toBe(false)
+
+  vi.stubGlobal('navigator', { gpu: { requestAdapter: vi.fn() } })
+  expect(isWebGpuSupported()).toBe(true)
+})
+
+it('persists, validates, defaults to taa, and resets antiAliasing preference', async () => {
+  expect(ANTI_ALIASING_MODES).toEqual(['taa', 'fxaa', 'off'])
+  expect(isAntiAliasingPreference('taa')).toBe(true)
+  expect(isAntiAliasingPreference('fxaa')).toBe(true)
+  expect(isAntiAliasingPreference('off')).toBe(true)
+  expect(isAntiAliasingPreference('dlss')).toBe(false)
+  expect(isAntiAliasingPreference(undefined)).toBe(false)
+
+  localStorage.setItem('buildingmomo_settings', JSON.stringify({ antiAliasing: 'invalid-aa' }))
+  const store = useSettingsStore()
+  expect(store.settings.antiAliasing).toBe('taa')
+
+  store.settings.antiAliasing = 'fxaa'
+  await nextTick()
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    antiAliasing: 'fxaa',
+  })
+
+  store.settings.antiAliasing = 'off'
+  await nextTick()
+  expect(store.settings.antiAliasing).toBe('off')
+
+  ;(store.settings as { antiAliasing: string }).antiAliasing = 'corrupted'
+  expect(store.settings.antiAliasing).toBe('taa')
+
+  store.settings.antiAliasing = 'off'
+  store.resetSettings()
+  expect(store.settings.antiAliasing).toBe('taa')
+})
+
+it('persists, validates, defaults to far, and resets shadowDistance preference', async () => {
+  expect(SHADOW_DISTANCE_TIERS).toEqual(['standard', 'far', 'ultra'])
+  expect(isShadowDistancePreference('standard')).toBe(true)
+  expect(isShadowDistancePreference('far')).toBe(true)
+  expect(isShadowDistancePreference('ultra')).toBe(true)
+  expect(isShadowDistancePreference('extreme')).toBe(false)
+  expect(isShadowDistancePreference(null)).toBe(false)
+
+  localStorage.setItem('buildingmomo_settings', JSON.stringify({ shadowDistance: 'invalid-tier' }))
+  const store = useSettingsStore()
+  expect(store.settings.shadowDistance).toBe('far')
+
+  store.settings.shadowDistance = 'standard'
+  await nextTick()
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    shadowDistance: 'standard',
+  })
+
+  store.settings.shadowDistance = 'ultra'
+  await nextTick()
+  expect(store.settings.shadowDistance).toBe('ultra')
+
+  ;(store.settings as { shadowDistance: string }).shadowDistance = 'corrupted'
+  expect(store.settings.shadowDistance).toBe('far')
+
+  store.settings.shadowDistance = 'ultra'
+  store.resetSettings()
+  expect(store.settings.shadowDistance).toBe('far')
+})
+
+it('persists, validates, defaults to far, and resets homeGrassDistance preference', async () => {
+  expect(HOME_GRASS_DISTANCES).toEqual(['off', 'standard', 'far', 'ultra'])
+  expect(isHomeGrassDistancePreference('off')).toBe(true)
+  expect(isHomeGrassDistancePreference('standard')).toBe(true)
+  expect(isHomeGrassDistancePreference('far')).toBe(true)
+  expect(isHomeGrassDistancePreference('ultra')).toBe(true)
+  expect(isHomeGrassDistancePreference('infinite')).toBe(false)
+  expect(isHomeGrassDistancePreference(null)).toBe(false)
+
+  localStorage.setItem(
+    'buildingmomo_settings',
+    JSON.stringify({ homeGrassDistance: 'invalid-tier' })
+  )
+  const store = useSettingsStore()
+  expect(store.settings.homeGrassDistance).toBe('far')
+
+  store.settings.homeGrassDistance = 'off'
+  await nextTick()
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    homeGrassDistance: 'off',
+  })
+
+  store.settings.homeGrassDistance = 'ultra'
+  await nextTick()
+  expect(store.settings.homeGrassDistance).toBe('ultra')
+
+  ;(store.settings as { homeGrassDistance: string }).homeGrassDistance = 'corrupted'
+  expect(store.settings.homeGrassDistance).toBe('far')
+
+  store.settings.homeGrassDistance = 'standard'
+  store.resetSettings()
+  expect(store.settings.homeGrassDistance).toBe('far')
+})
+
+it('persists, validates, defaults to standard, and resets furnitureLighting preference', async () => {
+  expect(LOCAL_LIGHTING_TIERS).toEqual(['off', 'standard', 'high'])
+  expect(isLocalLightingTier('off')).toBe(true)
+  expect(isLocalLightingTier('standard')).toBe(true)
+  expect(isLocalLightingTier('high')).toBe(true)
+  expect(isLocalLightingTier('ultra')).toBe(false)
+  expect(isLocalLightingTier(null)).toBe(false)
+
+  localStorage.setItem(
+    'buildingmomo_settings',
+    JSON.stringify({ furnitureLighting: 'invalid-tier' })
+  )
+  const store = useSettingsStore()
+  expect(store.settings.furnitureLighting).toBe('standard')
+
+  store.settings.furnitureLighting = 'high'
+  await nextTick()
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    furnitureLighting: 'high',
+  })
+
+  store.settings.furnitureLighting = 'off'
+  await nextTick()
+  expect(store.settings.furnitureLighting).toBe('off')
+
+  ;(store.settings as { furnitureLighting: string }).furnitureLighting = 'corrupted'
+  expect(store.settings.furnitureLighting).toBe('standard')
+
+  store.settings.furnitureLighting = 'high'
+  store.resetSettings()
+  expect(store.settings.furnitureLighting).toBe('standard')
 })

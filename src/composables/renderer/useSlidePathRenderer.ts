@@ -385,7 +385,6 @@ export function useSlidePathRenderer() {
     indexMap: Map<number, SegmentEntry | PointEntry>,
     camera: Camera,
     viewport: { width: number; height: number },
-    seenIds: Set<string>,
     visitor: (candidate: RegionCenterCandidate) => void
   ) {
     if (!mesh || mesh.count === 0) return
@@ -393,10 +392,9 @@ export function useSlidePathRenderer() {
 
     for (let instanceId = 0; instanceId < mesh.count; instanceId++) {
       const entry = indexMap.get(instanceId)
-      if (!entry || seenIds.has(entry.internalId)) continue
+      if (!entry) continue
       if (!projectInstanceCenter(mesh, instanceId, camera, viewport)) continue
 
-      seenIds.add(entry.internalId)
       visitor({ internalId: entry.internalId, center: scratchScreenPoint })
     }
   }
@@ -406,9 +404,8 @@ export function useSlidePathRenderer() {
     pickAsync: async (raycaster) => pick(raycaster),
     cancelPick: () => {},
     forEachRegionCenterCandidate: (camera, viewport, visitor) => {
-      const seenIds = new Set<string>()
-      visitRegionCandidates(pointMesh.value, pointIndexMap, camera, viewport, seenIds, visitor)
-      visitRegionCandidates(segmentMesh.value, segmentIndexMap, camera, viewport, seenIds, visitor)
+      visitRegionCandidates(pointMesh.value, pointIndexMap, camera, viewport, visitor)
+      visitRegionCandidates(segmentMesh.value, segmentIndexMap, camera, viewport, visitor)
     },
   }))
 

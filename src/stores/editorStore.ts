@@ -29,6 +29,7 @@ import type { SelectionCategoryId } from '@/types/furniture'
 import type { SharedSchemeSnapshot } from '@/types/cloudScheme'
 import { createGroupState, setSchemeItems } from '@/lib/scheme/groupState'
 import { parseGameDataContent } from '@/lib/scheme/gameDataFormat'
+import { beginPhase, endPhase, markPendingFirstFrame, recordEvent } from '@/lib/perf/renderProfiler'
 import { groupMetadataInput, inheritGroupMetadata } from '@/lib/scheme/groupMetadataInheritance'
 import { useTabStore } from './tabStore'
 import { useI18n } from '@/composables/app/useI18n'
@@ -576,7 +577,10 @@ export const useEditorStore = defineStore('editor', () => {
     inheritedGroupCount?: number
   }> {
     try {
+      const importStart = beginPhase('scheme.import')
+      const parseStart = beginPhase('scheme.parse')
       const data = parseGameDataContent(fileContent)
+      endPhase('scheme.parse', parseStart)
 
       // 转换为内部数据格式（允许空数组，创建空白方案）
       const newItems: AppItem[] = data.items.map((gameItem: GameItem) => {
@@ -643,6 +647,9 @@ export const useEditorStore = defineStore('editor', () => {
 
       // 同步到 TabStore
       tabStore.openSchemeTab(newScheme.id, newScheme.name.value)
+      const importMs = endPhase('scheme.import', importStart)
+      recordEvent('scheme.import', importMs, { itemCount: newItems.length, name: schemeName })
+      markPendingFirstFrame('scheme.import')
 
       return {
         success: true,
@@ -895,6 +902,7 @@ export const useEditorStore = defineStore('editor', () => {
     // 📌 新增：导出方案数据并保存到历史
     try {
       const gameData: GameDataFile = {
+        Name: scheme.name.value,
         PlaceInfo: scheme.items.value.map((item) => ({
           ItemID: item.gameId,
           InstanceID: item.instanceId,
@@ -908,6 +916,26 @@ export const useEditorStore = defineStore('editor', () => {
           ...item.extra, // 其他字段（Scale, AttachID, ColorMap, TempInfo 等）
         })),
       }
+
+      const itemsById =
+        scheme.groupOrigins.value.size > 0
+          ? new Map(scheme.items.value.map((item) => [item.internalId, item]))
+          : null
+      const groupOriginItems = itemsById
+        ? [...scheme.groupOrigins.value.entries()]
+            .map(([originGroupId, originItemId]) => {
+              const item = itemsById.get(originItemId)
+              if (!item) return null
+              return {
+                originGroupId,
+                internalId: item.internalId,
+                instanceId: item.instanceId,
+                gameId: item.gameId,
+                groupId: item.groupId,
+              }
+            })
+            .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+        : []
 
       // 保存到历史记录
       closedSchemesHistory.value.unshift({
@@ -926,6 +954,7 @@ export const useEditorStore = defineStore('editor', () => {
             gameId,
             groupId,
           })),
+        groupOriginItems,
         collapsedCollectionIds: [...scheme.collapsedCollectionIds.value],
         hiddenCollectionIds: [...scheme.hiddenCollectionIds.value],
         lockedCollectionIds: [...scheme.lockedCollectionIds.value],
@@ -1013,15 +1042,23 @@ export const useEditorStore = defineStore('editor', () => {
 
       if (result.success && result.schemeId) {
         const restored = getSchemeById(result.schemeId)!
+        restored.name.value = history.name
+        tabStore.updateSchemeTabName(result.schemeId, history.name)
+
+        const restoredBySignature = new Map<string, AppItem[]>()
+        for (const item of restored.items.value) {
+          const key = `${item.instanceId}:${item.gameId}:${item.groupId}`
+          const bucket = restoredBySignature.get(key)
+          if (bucket) bucket.push(item)
+          else restoredBySignature.set(key, [item])
+        }
+
         const itemIds = new Map<string, string>()
         for (const origin of history.collectionOriginItems ?? []) {
-          const candidates = restored.items.value.filter(
-            (item) =>
-              item.instanceId === origin.instanceId &&
-              item.gameId === origin.gameId &&
-              item.groupId === origin.groupId
+          const candidates = restoredBySignature.get(
+            `${origin.instanceId}:${origin.gameId}:${origin.groupId}`
           )
-          if (candidates.length === 1) itemIds.set(origin.internalId, candidates[0]!.internalId)
+          if (candidates?.length === 1) itemIds.set(origin.internalId, candidates[0]!.internalId)
         }
         const tree = remapCollectionOrigins(readCollectionTree(history.collectionTree), itemIds)
         Object.assign(
@@ -1031,6 +1068,18 @@ export const useEditorStore = defineStore('editor', () => {
             history
           )
         )
+
+        const restoredGroupOrigins = new Map<number, string>()
+        for (const origin of history.groupOriginItems ?? []) {
+          const candidates = restoredBySignature.get(
+            `${origin.instanceId}:${origin.gameId}:${origin.groupId}`
+          )
+          if (candidates?.length === 1) {
+            restoredGroupOrigins.set(origin.originGroupId, candidates[0]!.internalId)
+          }
+        }
+        restored.groupOrigins.value = restoredGroupOrigins
+
         // 从历史记录中移除（避免重复恢复）
         closedSchemesHistory.value.splice(historyIndex, 1)
       }
@@ -1112,6 +1161,40 @@ export const useEditorStore = defineStore('editor', () => {
     })
 
     scheme.maxInstanceId.value = currentMaxInstanceId
+    triggerSceneUpdate()
+    return true
+  }
+
+  /**
+   * 批量更新物品的灯具状态机字段（state / X6StateMachineID），保留其余 extra 字段。
+   * 仅修改可编辑（未隐藏、未锁定）的物品。
+   */
+  function setItemsLampState(updates: ReadonlyMap<string, number>): boolean {
+    const scheme = activeScheme.value
+    if (!scheme || updates.size === 0) return false
+
+    let changed = false
+    const nextItems = scheme.items.value.map((item) => {
+      const targetState = updates.get(item.internalId)
+      if (targetState === undefined || !isItemEditable(item.internalId)) return item
+      const clampedState = Math.max(0, Math.trunc(targetState))
+      const nextX6State = clampedState > 0 ? 1 : 0
+      if (item.extra.state === clampedState && item.extra.X6StateMachineID === nextX6State) {
+        return item
+      }
+      changed = true
+      return {
+        ...item,
+        extra: {
+          ...item.extra,
+          state: clampedState,
+          X6StateMachineID: nextX6State,
+        },
+      }
+    })
+
+    if (!changed) return false
+    scheme.items.value = nextItems
     triggerSceneUpdate()
     return true
   }
@@ -1252,6 +1335,7 @@ export const useEditorStore = defineStore('editor', () => {
     acknowledgePendingTransaction,
     clearPendingTransactions,
     setItemInstanceId,
+    setItemsLampState,
 
     // 云协同状态
     cloudPendingCount,

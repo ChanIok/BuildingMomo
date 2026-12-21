@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { checkFurnitureColors, cleanFurnitureColors } from '@/lib/scheme/furnitureColorValidation'
+import { serializeBuildData } from '@/lib/scheme/gameDataFormat'
 
 describe('checkFurnitureColors', () => {
   it('accepts one configured scheme per area in arrays and objects', () => {
@@ -55,5 +56,36 @@ describe('checkFurnitureColors', () => {
     expect(colors).toEqual([11, 12, 13, 21, 0, null])
     expect(cleanFurnitureColors({ 0: 11, 1: 12, 2: 13 }, config)).toEqual({ 1: 12 })
     expect(cleanFurnitureColors([1], undefined)).toEqual({})
+  })
+
+  it('unifies relative-index and area-encoded object ColorMap forms across validation, cleaning and export', () => {
+    const entry = { idx: 1 }
+    const config = { 1: { 3: entry }, 2: { 4: entry } }
+    const makeGameItem = (ColorMap: Record<string, number>) => ({
+      ItemID: 1001,
+      InstanceID: 1,
+      Location: { X: 0, Y: 0, Z: 0 },
+      Rotation: { Roll: 0, Pitch: 0, Yaw: 0 },
+      GroupID: 0,
+      Scale: { X: 1, Y: 1, Z: 1 },
+      AttachID: 0,
+      ColorMap,
+    })
+    const exportedRelative = JSON.parse(serializeBuildData([makeGameItem({ '1': 3, '2': 4 })]))
+      .Snapshots[0].furnitureInfo.colors
+    const exportedEncoded = JSON.parse(serializeBuildData([makeGameItem({ '1': 13, '2': 24 })]))
+      .Snapshots[0].furnitureInfo.colors
+    expect(exportedRelative).toEqual(exportedEncoded)
+    expect(exportedRelative).toEqual([13, 24])
+    expect(checkFurnitureColors({ '1': 3 }, [13])).toEqual({
+      invalidColor: false,
+      conflictingColor: false,
+    })
+    expect(checkFurnitureColors({ '1': 3 }, [12])).toEqual({
+      invalidColor: true,
+      conflictingColor: false,
+    })
+    expect(cleanFurnitureColors({ '1': 3, '2': 4 }, config)).toEqual({ 1: 13, 2: 24 })
+    expect(cleanFurnitureColors({ '1': 13, '2': 24 }, config)).toEqual({ 1: 13, 2: 24 })
   })
 })
