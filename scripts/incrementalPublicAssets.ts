@@ -1,12 +1,32 @@
-import { copyFileSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import {
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { Plugin } from 'vite'
 
 // 只有内容寻址的资源可以按文件名复用，manifest.json 等可变文件每次覆盖。
 const immutableAsset =
-  /^assets\/furniture-v2\/(?:models-(?:full|lite)\/[^/]+-[a-f0-9]{16}\.glb|textures\/b-[a-f0-9]{16}\.bin)$/
+  /^assets\/furniture-v3\/(?:models-(?:full|lite)\/[^/]+-[a-f0-9]{16}\.glb|textures\/(?:[^/]+\/)?b-[a-f0-9]{16}\.bin)$/
 
-function syncDirectory(source: string, target: string, prefix = '') {
+function syncDirectory(
+  source: string,
+  target: string,
+  prefix = '',
+  ancestors: ReadonlySet<string> = new Set()
+) {
+  const realSource = realpathSync(source)
+  if (ancestors.has(realSource)) {
+    throw new Error(`Refusing to follow cyclic symlink in public assets: ${source}`)
+  }
+  const nextAncestors = new Set(ancestors)
+  nextAncestors.add(realSource)
+
   const entries = readdirSync(source, { withFileTypes: true })
   const names = new Set(entries.map((entry) => entry.name))
   mkdirSync(target, { recursive: true })
@@ -21,14 +41,26 @@ function syncDirectory(source: string, target: string, prefix = '') {
     const src = join(source, entry.name)
     const dest = join(target, entry.name)
     const path = prefix + entry.name
+    let sourceStat = null
+    let isDir = entry.isDirectory()
+    if (!isDir && !entry.isFile()) {
+      sourceStat = statSync(src)
+      isDir = sourceStat.isDirectory()
+    }
+
     const existing = lstatSync(dest, { throwIfNoEntry: false })
-    if (existing && (existing.isSymbolicLink() || existing.isDirectory() !== entry.isDirectory())) {
+    if (existing && (existing.isSymbolicLink() || existing.isDirectory() !== isDir)) {
       rmSync(dest, { recursive: true, force: true })
     }
-    if (entry.isDirectory()) {
-      syncDirectory(src, dest, path + '/')
+
+    if (isDir) {
+      syncDirectory(src, dest, path + '/', nextAncestors)
     } else {
-      if (existing?.isFile() && immutableAsset.test(path) && existing.size === statSync(src).size) {
+      if (
+        existing?.isFile() &&
+        immutableAsset.test(path) &&
+        existing.size === (sourceStat ?? statSync(src)).size
+      ) {
         continue
       }
       copyFileSync(src, dest)

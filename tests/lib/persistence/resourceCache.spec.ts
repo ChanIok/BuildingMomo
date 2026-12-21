@@ -3,17 +3,23 @@ import { clearResources, measureResources } from '@/lib/persistence/resourceCach
 import { pruneFurnitureCache } from '../../../scripts/pruneFurnitureCache'
 
 const origin = 'https://momo.test'
-const root = origin + '/assets/furniture-v2/'
+const root = origin + '/assets/furniture-v3/'
+const legacyRoot = origin + '/assets/furniture-v2/'
 const full = 'models-full/chair-1111111111111111.glb'
 const lite = 'models-lite/chair-2222222222222222.glb'
 const old = 'models-full/chair-0000000000000000.glb'
 const bundle = 'b-3333333333333333'
 const catalog = {
-  schemaVersion: 5,
+  schemaVersion: 6,
   defaults: { furniture: {}, mesh: {} },
   materials: {},
   rawResources: {},
-  textures: { wood: { full: { bundle }, lite: { bundle } } },
+  textures: {
+    wood: { full: { bundle }, lite: { bundle } },
+    fullOnly: { full: { bundle } },
+    arrayTex: { mimeType: 'image/webp', slices: ['wood', 'fullOnly'] },
+    slicedTier: { full: { slices: [{ bundle }] }, lite: { slices: [{ bundle }] } },
+  },
   furniture: [
     { meshes: [{ models: { full: { path: full, bytes: 10 }, lite: { path: lite, bytes: 5 } } }] },
   ],
@@ -25,8 +31,9 @@ function setup() {
     root + full,
     root + lite,
     root + old,
+    legacyRoot + old,
     origin + '/assets/terrain/home-sky.glb',
-    origin + '/other/assets/furniture-v2/' + old,
+    origin + '/other/assets/furniture-v3/' + old,
   ])
   const textures = new Set([
     root + 'textures/' + bundle + '.bin',
@@ -69,7 +76,18 @@ it('only prunes superseded furniture hashes when the catalog has complete refere
   const { models, textures, update } = setup()
   await update({ ...catalog, bundles: { 'b-4444444444444444': 30 } })
   await update({ ...catalog, furniture: [] })
-  expect(models.size).toBe(5)
+  await update({
+    ...catalog,
+    textures: { ...catalog.textures, brokenSlice: { mimeType: 'image/webp', slices: ['missing'] } },
+  })
+  await update({
+    ...catalog,
+    textures: {
+      ...catalog.textures,
+      brokenTierSlice: { full: { slices: [{ bundle: 'b-9999999999999999' }] } },
+    },
+  })
+  expect(models.size).toBe(6)
   expect(textures.size).toBe(2)
   await update(catalog)
   expect(models).toEqual(
@@ -77,7 +95,7 @@ it('only prunes superseded furniture hashes when the catalog has complete refere
       root + full,
       root + lite,
       origin + '/assets/terrain/home-sky.glb',
-      origin + '/other/assets/furniture-v2/' + old,
+      origin + '/other/assets/furniture-v3/' + old,
     ])
   )
   expect(textures).toEqual(new Set([root + 'textures/' + bundle + '.bin']))
@@ -90,10 +108,10 @@ it('separates manual cleanup groups and keeps game data and other deployments in
   const { models, textures, images, data } = setup()
   await clearResources('images')
   expect(images).toEqual(new Set([origin + '/other/icon.png']))
-  expect(models.size).toBe(5)
+  expect(models.size).toBe(6)
   await clearResources('models')
   expect(models).toEqual(
-    new Set([origin + '/assets/terrain/home-sky.glb', origin + '/other/assets/furniture-v2/' + old])
+    new Set([origin + '/assets/terrain/home-sky.glb', origin + '/other/assets/furniture-v3/' + old])
   )
   expect(textures.size).toBe(0)
   expect(data.size).toBe(1)

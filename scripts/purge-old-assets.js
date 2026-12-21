@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
-const DEFAULT_ROOT = path.resolve(__dirname, '../public/assets/furniture-v2')
+const DEFAULT_ROOT = path.resolve(__dirname, '../public/assets/furniture-v3')
 const ASSET_DIRS = ['models-full', 'models-lite', 'textures']
 
 function parseArgs(argv) {

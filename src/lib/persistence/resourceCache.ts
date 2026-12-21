@@ -18,7 +18,12 @@ async function entries(group: ResourceGroup) {
     const cache = await caches.open(name)
     for (const request of await cache.keys()) {
       if (!request.url.startsWith(assets)) continue
-      if (group === 'models' && !request.url.startsWith(assets + 'furniture-v2/')) continue
+      if (
+        group === 'models' &&
+        !request.url.startsWith(assets + 'furniture-v3/') &&
+        !request.url.startsWith(assets + 'furniture-v2/')
+      )
+        continue
       result.push({ cache, request })
     }
   }
@@ -27,7 +32,7 @@ async function entries(group: ResourceGroup) {
 
 // 直接按已缓存的目录统计大文件，避免逐个打开数千个 GLB 和材质包。
 async function furnitureSizes() {
-  const root = assetRoot() + 'furniture-v2/'
+  const root = assetRoot() + 'furniture-v3/'
   const sizes = new Map<string, number>()
   const response = await caches.match(root + 'manifest.json', { cacheName: 'furniture-catalog' })
   if (!response) return sizes

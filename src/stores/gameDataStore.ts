@@ -20,7 +20,7 @@ const FURNITURE_DATA_URL = import.meta.env.BASE_URL + 'assets/data/building-momo
 // 可建造区域数据
 const BUILDABLE_AREA_URL = import.meta.env.BASE_URL + 'assets/data/home-buildable-area.json'
 // 家具模型数据库
-const FURNITURE_ROOT_URL = import.meta.env.BASE_URL + 'assets/furniture-v2/'
+const FURNITURE_ROOT_URL = import.meta.env.BASE_URL + 'assets/furniture-v3/'
 // 本地图标路径
 const ICON_BASE_URL = import.meta.env.BASE_URL + 'assets/furniture-icon/'
 const CATEGORY_ICON_BASE_URL = import.meta.env.BASE_URL + 'assets/category-icon/'

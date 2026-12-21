@@ -11,14 +11,15 @@ export async function pruneFurnitureCache({
 }) {
   try {
     const root = new URL('./', request.url)
+    const legacyRoot = new URL('./assets/furniture-v2/', location.href)
     if (
-      root.href !== new URL('./assets/furniture-v2/', location.href).href ||
+      root.href !== new URL('./assets/furniture-v3/', location.href).href ||
       newResponse.status !== 200
     )
       return
     const catalog = await newResponse.json()
     if (
-      catalog.schemaVersion !== 5 ||
+      (catalog.schemaVersion !== 5 && catalog.schemaVersion !== 6) ||
       !Array.isArray(catalog.furniture) ||
       !catalog.furniture.length ||
       !catalog.defaults?.furniture ||
@@ -51,10 +52,44 @@ export async function pruneFurnitureCache({
       if (!bundlePath.test(path) || !(catalog.bundles[id] > 0)) return
       valid.add(path)
     }
-    // 目录缺少被纹理引用的包时，不能据此判断哪些旧文件已失效。
+    // 目录缺少被纹理引用的包或切片引用时，不能据此判断哪些旧文件已失效。
     for (const id of Object.keys(catalog.textures)) {
       const texture = catalog.textures[id]
-      if (!catalog.bundles[texture.full.bundle] || !catalog.bundles[texture.lite.bundle]) return
+      if (!texture || typeof texture !== 'object') return
+
+      let hasRef = false
+      for (const tier of [texture.full, texture.lite]) {
+        if (!tier) continue
+        if (tier.bundle !== undefined) {
+          if (!catalog.bundles[tier.bundle]) return
+          hasRef = true
+        }
+        if (Array.isArray(tier.slices)) {
+          if (!tier.slices.length) return
+          for (const slice of tier.slices) {
+            if (typeof slice === 'string') {
+              if (!catalog.textures[slice]) return
+            } else if (!slice?.bundle || !catalog.bundles[slice.bundle]) {
+              return
+            }
+            hasRef = true
+          }
+        }
+      }
+
+      if (Array.isArray(texture.slices)) {
+        if (!texture.slices.length) return
+        for (const slice of texture.slices) {
+          if (typeof slice === 'string') {
+            if (!catalog.textures[slice]) return
+          } else if (!slice?.bundle || !catalog.bundles[slice.bundle]) {
+            return
+          }
+          hasRef = true
+        }
+      }
+
+      if (!hasRef) return
     }
 
     for (const name of ['model-assets', 'model-textures']) {
@@ -62,6 +97,10 @@ export async function pruneFurnitureCache({
       const cache = await caches.open(name)
       const keys = await cache.keys()
       for (const key of keys) {
+        if (key.url.startsWith(legacyRoot.href)) {
+          await cache.delete(key)
+          continue
+        }
         if (!key.url.startsWith(root.href)) continue
         const path = decodeURIComponent(new URL(key.url).pathname.slice(root.pathname.length))
         if ((modelPath.test(path) || bundlePath.test(path)) && !valid.has(path)) {

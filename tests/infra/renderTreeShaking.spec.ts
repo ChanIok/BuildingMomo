@@ -33,8 +33,8 @@ describe('render entry tree shaking', () => {
     expect(rule(entryPath, false)).toBe(false)
     expect(rule(entryPath.replaceAll('/', '\\'), false)).toBe(false)
     for (const file of [
-      entryPath.replace('/furniture/index.ts', '/furniture/layer.ts'),
-      entryPath.replace('/furniture/index.ts', '/index.ts'),
+      entryPath.replace(/\/furniture\/index\.(ts|js)$/, '/furniture/layer.$1'),
+      entryPath.replace(/\/furniture\/index\.(ts|js)$/, '/index.$1'),
       entryPath.replace('/@nuan5-pro/render/', '/another-library/'),
       '/app/src/furniture/index.ts',
       '/app/src/App.vue',

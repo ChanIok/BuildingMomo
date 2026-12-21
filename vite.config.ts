@@ -100,7 +100,7 @@ export default defineConfig(({ mode }) => {
             },
             {
               // 带 Hash 的材质打包
-              urlPattern: ({ url }) => url.pathname.includes('/assets/furniture-v2/textures/'),
+              urlPattern: ({ url }) => url.pathname.includes('/assets/furniture-v3/textures/'),
               handler: 'CacheFirst',
               options: {
                 cacheName: 'model-textures',
@@ -111,7 +111,7 @@ export default defineConfig(({ mode }) => {
             },
             {
               // 先获取当前目录，避免版本更新后继续引用已下线的资源。
-              urlPattern: ({ url }) => url.pathname.endsWith('/assets/furniture-v2/manifest.json'),
+              urlPattern: ({ url }) => url.pathname.endsWith('/assets/furniture-v3/manifest.json'),
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'furniture-catalog',
@@ -186,8 +186,8 @@ export default defineConfig(({ mode }) => {
             const normalized = normalizePath(id)
             // This entry only re-exports functions/types. Let unused re-export
             // branches stay lazy; keep default side-effect handling everywhere else.
-            // tests/scripts/renderTreeShaking.spec.ts checks this on dependency upgrades.
-            if (isRenderModule(normalized) && normalized.endsWith('/furniture/index.ts')) {
+            // tests/infra/renderTreeShaking.spec.ts checks this on dependency upgrades.
+            if (isRenderModule(normalized) && /\/furniture\/index\.(?:ts|js)$/.test(normalized)) {
               return false
             }
           },
@@ -206,7 +206,9 @@ export default defineConfig(({ mode }) => {
               { name: 'three-bvh', test: /\/node_modules\/three-mesh-bvh\//, priority: 80 },
               {
                 name: 'furniture-catalog',
-                test: (id) => isRenderModule(id) && id.endsWith('/furniture/manifest.ts'),
+                test: (id) =>
+                  isRenderModule(normalizePath(id)) &&
+                  /\/furniture\/manifest\.(?:ts|js)$/.test(normalizePath(id)),
                 priority: 75,
               },
               { name: 'furniture-render', test: isRenderModule, priority: 70 },
@@ -230,7 +232,7 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       // Render assets publish in bulk; refresh explicitly after generation.
-      watch: { ignored: ['**/public/assets/furniture-v2/**'] },
+      watch: { ignored: ['**/public/assets/furniture-v3/**'] },
       ...(renderSource
         ? {
             fs: { allow: [searchForWorkspaceRoot(process.cwd()), renderSource] },
