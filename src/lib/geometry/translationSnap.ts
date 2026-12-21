@@ -41,6 +41,9 @@ interface TranslationSnapOptions {
 }
 
 const EPSILON = 1e-6
+const scratchCenterDelta = new Vector3()
+const scratchProjectedNormal = new Vector3()
+const scratchCandidateOffset = new Vector3()
 
 export function createTranslationSnapBody(id: string, obb: OBB): TranslationSnapBody {
   return { id, obb, bounds: obb.getAABB() }
@@ -68,64 +71,88 @@ function getContactCandidates(
   movementAxes: readonly Vector3[],
   limit: number
 ): ContactCandidate[] {
-  const centerDelta = target.center.clone().sub(moving.center)
-  const constraints = getOBBSeparatingAxes(moving, target).map((normal, axis) => ({
-    normal,
-    axis,
-    center: centerDelta.dot(normal),
-    radius: getOBBProjectionRadius(moving, normal) + getOBBProjectionRadius(target, normal),
-  }))
+  scratchCenterDelta.subVectors(target.center, moving.center)
+  const axes = getOBBSeparatingAxes(moving, target)
 
   if (movementAxes.length === 1) {
     const direction = movementAxes[0]!
     let enter = -Infinity
     let exit = Infinity
-    let enterContact: ContactCandidate | null = null
-    let exitContact: ContactCandidate | null = null
+    let enterAxis = -1
+    let enterSide: -1 | 1 = -1
+    let exitAxis = -1
+    let exitSide: -1 | 1 = 1
 
     // 每条 SAT 轴约束 t 的一个区间，取交集就是沿拖拽直线能够接触/相交的区间。
     // 只保留最终两个边界，避免遗漏移动物的面或边对边接触，也不会选择穿透位置。
-    for (const { normal, axis, center, radius } of constraints) {
+    for (let axis = 0; axis < axes.length; axis++) {
+      const normal = axes[axis]!
+      const center = scratchCenterDelta.dot(normal)
+      const radius = getOBBProjectionRadius(moving, normal) + getOBBProjectionRadius(target, normal)
       const speed = normal.dot(direction)
       if (Math.abs(speed) < EPSILON) {
         if (Math.abs(center) > radius + EPSILON) return []
         continue
       }
-      const lowerSide = speed > 0 ? -1 : 1
+      const lowerSide: -1 | 1 = speed > 0 ? -1 : 1
       const lower = (center + lowerSide * radius) / speed
       const upper = (center - lowerSide * radius) / speed
       if (lower > enter) {
         enter = lower
-        enterContact = { axis, side: lowerSide, offset: direction.clone().multiplyScalar(lower) }
+        enterAxis = axis
+        enterSide = lowerSide
       }
       if (upper < exit) {
         exit = upper
-        exitContact = {
-          axis,
-          side: lowerSide === -1 ? 1 : -1,
-          offset: direction.clone().multiplyScalar(upper),
-        }
+        exitAxis = axis
+        exitSide = lowerSide === -1 ? 1 : -1
       }
       if (enter > exit + EPSILON) return []
     }
-    return [enterContact, exitContact].filter(
-      (contact): contact is ContactCandidate => !!contact && contact.offset.length() <= limit
-    )
+
+    const dirLen = direction.length()
+    const candidates: ContactCandidate[] = []
+    if (enterAxis !== -1 && Math.abs(enter) * dirLen <= limit) {
+      candidates.push({
+        axis: enterAxis,
+        side: enterSide,
+        offset: direction.clone().multiplyScalar(enter),
+      })
+    }
+    if (exitAxis !== -1 && Math.abs(exit) * dirLen <= limit) {
+      candidates.push({
+        axis: exitAxis,
+        side: exitSide,
+        offset: direction.clone().multiplyScalar(exit),
+      })
+    }
+    return candidates
   }
 
   const candidates: ContactCandidate[] = []
-  for (const { normal, axis, center, radius } of constraints) {
-    const projectedNormal = new Vector3()
-    for (const direction of movementAxes) {
-      projectedNormal.addScaledVector(direction, normal.dot(direction))
+  for (let axis = 0; axis < axes.length; axis++) {
+    const normal = axes[axis]!
+    scratchProjectedNormal.set(0, 0, 0)
+    for (let i = 0; i < movementAxes.length; i++) {
+      const direction = movementAxes[i]!
+      scratchProjectedNormal.addScaledVector(direction, normal.dot(direction))
     }
-    const denominator = projectedNormal.lengthSq()
+    const denominator = scratchProjectedNormal.lengthSq()
     if (denominator < EPSILON * EPSILON) continue
-    for (const side of [-1, 1] as const) {
-      const offset = projectedNormal.clone().multiplyScalar((center + side * radius) / denominator)
-      if (offset.length() > limit) continue
-      if (intersectsOBBAfterTranslation(moving, target, offset)) {
-        candidates.push({ axis, side, offset })
+
+    const center = scratchCenterDelta.dot(normal)
+    const radius = getOBBProjectionRadius(moving, normal) + getOBBProjectionRadius(target, normal)
+    const invProjLen = 1 / Math.sqrt(denominator)
+    for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
+      const side: -1 | 1 = sideIdx === 0 ? -1 : 1
+      const signedNumerator = center + side * radius
+      if (Math.abs(signedNumerator) * invProjLen > limit) continue
+
+      scratchCandidateOffset
+        .copy(scratchProjectedNormal)
+        .multiplyScalar(signedNumerator / denominator)
+      if (intersectsOBBAfterTranslation(moving, target, scratchCandidateOffset)) {
+        candidates.push({ axis, side, offset: scratchCandidateOffset.clone() })
       }
     }
   }

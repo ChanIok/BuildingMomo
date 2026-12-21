@@ -137,12 +137,14 @@ export function useEditorSelection() {
   }
 
   function clearSelection() {
-    if (!activeScheme.value) return
+    const scheme = activeScheme.value
+    if (!scheme) return
+    if (scheme.selectedItemIds.value.size === 0 && scheme.selectedEntries.value === null) return
 
     // 在修改前保存选择快照，供选择撤销恢复。
     beginSelectionChange()
 
-    activeScheme.value.selectedItemIds.value.clear()
+    scheme.selectedItemIds.value.clear()
 
     store.triggerSelectionUpdate()
   }

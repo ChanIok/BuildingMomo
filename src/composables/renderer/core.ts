@@ -3,10 +3,12 @@ import { retainInstances } from '@/composables/renderer/shared/retainInstances'
 import { ref, watch, onUnmounted, computed, type Ref } from 'vue'
 import {
   BoxGeometry,
+  Frustum,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
   MeshBasicMaterial,
+  Sphere,
   Vector3,
   WebGLRenderTarget,
   type Camera,
@@ -102,6 +104,7 @@ export function useThreeInstancedRenderer(
   let idlePickWarmHandle: number | null = null
   let idlePickWarmUsesRic = false
   let outlinePrewarmed = false
+  let lastPaintedSelection: Set<string> | null = null
 
   function cancelIdlePickIndexWarm() {
     if (idlePickWarmHandle === null) return
@@ -365,7 +368,9 @@ export function useThreeInstancedRenderer(
           )
           if (modelMode.matricesChanged) {
             modelPickBoundsDirty = true
-            selectionOutline.updateMatrices(modelMode.meshMap.value, modelMode.fallbackMesh.value)
+            if (modelMode.matricesApplied) {
+              selectionOutline.updateMatrices(modelMode.meshMap.value, modelMode.fallbackMesh.value)
+            }
           }
           invalidateScene()
           return
@@ -439,6 +444,7 @@ export function useThreeInstancedRenderer(
       simpleBoxMode.mesh.value,
       map
     )
+    lastPaintedSelection = new Set(editorStore.activeScheme?.selectedItemIds.value ?? [])
 
     invalidateScene()
   }
@@ -463,30 +469,40 @@ export function useThreeInstancedRenderer(
 
     if (mode === 'model') modelMode.updateMatrices(idToWorldMatrixMap)
 
-    const directMatrices =
-      mode === 'model'
-        ? new Map(
-            [...idToWorldMatrixMap].filter(
-              ([id]) => modelMode.internalIdToMeshInfo.value.get(id)?.meshKey === '-1'
-            )
-          )
-        : idToWorldMatrixMap
-    matrixUpdater.updateSelectedInstancesMatrix(
-      directMatrices,
-      mode,
-      meshTarget,
-      iconMeshTarget,
-      simpleBoxMeshTarget,
-      currentIdToIndexMap,
-      iconMode.currentIconNormal.value,
-      iconMode.currentIconUp.value,
-      // Model 模式额外参数
-      modelMode.meshMap.value,
-      modelMode.internalIdToMeshInfo.value,
-      modelMode.fallbackMesh.value,
-      // 性能优化参数
-      skipBVHRefit
-    )
+    const fallbackMesh = modelMode.fallbackMesh.value
+    const hasFallback = Boolean(fallbackMesh && fallbackMesh.count > 0)
+    if (mode !== 'model' || hasFallback) {
+      let directMatrices: Map<string, Matrix4> | null = idToWorldMatrixMap
+      if (mode === 'model') {
+        directMatrices = null
+        const meshInfoMap = modelMode.internalIdToMeshInfo.value
+        for (const [id, matrix] of idToWorldMatrixMap) {
+          if (meshInfoMap.get(id)?.meshKey === '-1') {
+            if (!directMatrices) directMatrices = new Map()
+            directMatrices.set(id, matrix)
+          }
+        }
+      }
+
+      if (directMatrices && directMatrices.size > 0) {
+        matrixUpdater.updateSelectedInstancesMatrix(
+          directMatrices,
+          mode,
+          meshTarget,
+          iconMeshTarget,
+          simpleBoxMeshTarget,
+          currentIdToIndexMap,
+          iconMode.currentIconNormal.value,
+          iconMode.currentIconUp.value,
+          // Model 模式额外参数
+          modelMode.meshMap.value,
+          modelMode.internalIdToMeshInfo.value,
+          fallbackMesh,
+          // 性能优化参数
+          skipBVHRefit
+        )
+      }
+    }
 
     // Packed masks have their own matrices, so preview transforms must also
     // update their highlighted subset. Refit picking bounds on the next pick.
@@ -659,12 +675,11 @@ export function useThreeInstancedRenderer(
   // 当前活动的异步射线检测任务（用于取消）
   let activeRaycastTask: RaycastTask | null = null
   const geometryCenterCache = new WeakMap<object, Vector3>()
-  const scratchRegionInstanceMatrix = new Matrix4()
-  const scratchRegionWorldMatrix = new Matrix4()
-  const scratchRegionWorldPoint = new Vector3()
-  const scratchRegionCameraPoint = new Vector3()
-  /** projectionMatrix * matrixWorldInverse，每轮 mesh 遍历前更新 */
+  /** projectionMatrix * matrixWorldInverse，每轮区域选择开始时更新 */
   const scratchRegionProjView = new Matrix4()
+  /** 每轮区域选择开始时更新的视锥，用于按 batch 包围球整批剔除 */
+  const scratchRegionFrustum = new Frustum()
+  const scratchRegionSphere = new Sphere()
   /** 相机注视方向（世界空间），与 matrixWorldInverse 第三行约定一致，用于等价于「视图 z>=0」的前方剔除 */
   const scratchCameraForward = new Vector3()
   /** 区域选择 visitor 的 center：仅在 visitor 同步回调执行期间有效 */
@@ -695,69 +710,107 @@ export function useThreeInstancedRenderer(
     return cachedCenter
   }
 
-  /**
-   * 将实例几何中心投影到屏幕像素；成功时写入 scratchRegionCenterScreen。
-   * 依赖调用方已写入 scratchRegionProjView = P * V 及 scratchCameraForward（每轮 mesh 遍历前）。
-   * 与分步「V * world → z 剔除 → P * view」等价：对 world 只做一次 applyMatrix4(P*V)；
-   * 前方剔除用 (world - camera.position)·forward <= 0，与默认相机下「视图 z >= 0」同侧。
-   */
-  function projectMeshInstanceCenter(
-    mesh: InstancedMesh,
-    instanceId: number,
-    camera: Camera,
-    viewport: RegionViewport
-  ): boolean {
-    const localCenter = getGeometryLocalCenter(mesh)
-    if (!localCenter) return false
-
-    mesh.getMatrixAt(instanceId, scratchRegionInstanceMatrix)
-    scratchRegionWorldMatrix.multiplyMatrices(mesh.matrixWorld, scratchRegionInstanceMatrix)
-
-    scratchRegionWorldPoint.copy(localCenter).applyMatrix4(scratchRegionWorldMatrix)
-
-    scratchRegionCameraPoint.subVectors(scratchRegionWorldPoint, camera.position)
-    if (scratchRegionCameraPoint.dot(scratchCameraForward) <= 0) {
-      return false
-    }
-
-    scratchRegionWorldPoint.applyMatrix4(scratchRegionProjView)
-    if (
-      !Number.isFinite(scratchRegionWorldPoint.x) ||
-      !Number.isFinite(scratchRegionWorldPoint.y)
-    ) {
-      return false
-    }
-
-    // NDC [-1,1] 转换为像素坐标
-    scratchRegionCenterScreen.x = (scratchRegionWorldPoint.x + 1) * 0.5 * viewport.width
-    scratchRegionCenterScreen.y = (-scratchRegionWorldPoint.y + 1) * 0.5 * viewport.height
-    return true
-  }
-
   function forEachMeshRegionCenterCandidate(
     mesh: InstancedMesh | null,
     idMap: ReadonlyMap<number, string>,
     camera: Camera,
     viewport: RegionViewport,
-    seenIds: Set<string>,
     visitor: (candidate: RegionCenterCandidate) => void
   ) {
     if (!mesh || mesh.count === 0 || idMap.size === 0) return
 
     mesh.updateWorldMatrix(true, false)
 
-    scratchRegionProjView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-    camera.getWorldDirection(scratchCameraForward)
+    if (
+      mesh.frustumCulled &&
+      mesh.boundingSphere &&
+      !mesh.boundingSphere.isEmpty() &&
+      Number.isFinite(mesh.boundingSphere.radius)
+    ) {
+      scratchRegionSphere.copy(mesh.boundingSphere).applyMatrix4(mesh.matrixWorld)
+      if (!scratchRegionFrustum.intersectsSphere(scratchRegionSphere)) return
+    }
+
+    const localCenter = getGeometryLocalCenter(mesh)
+    if (!localCenter) return
+
+    const lx = localCenter.x
+    const ly = localCenter.y
+    const lz = localCenter.z
+
+    const matArr = mesh.instanceMatrix.array
+    const mw = mesh.matrixWorld.elements
+    const mw0 = mw[0]!
+    const mw1 = mw[1]!
+    const mw2 = mw[2]!
+    const mw4 = mw[4]!
+    const mw5 = mw[5]!
+    const mw6 = mw[6]!
+    const mw8 = mw[8]!
+    const mw9 = mw[9]!
+    const mw10 = mw[10]!
+    const mw12 = mw[12]!
+    const mw13 = mw[13]!
+    const mw14 = mw[14]!
+
+    const pv = scratchRegionProjView.elements
+    const pv0 = pv[0]!
+    const pv1 = pv[1]!
+    const pv3 = pv[3]!
+    const pv4 = pv[4]!
+    const pv5 = pv[5]!
+    const pv7 = pv[7]!
+    const pv8 = pv[8]!
+    const pv9 = pv[9]!
+    const pv11 = pv[11]!
+    const pv12 = pv[12]!
+    const pv13 = pv[13]!
+    const pv15 = pv[15]!
+
+    const camX = camera.position.x
+    const camY = camera.position.y
+    const camZ = camera.position.z
+    const fwdX = scratchCameraForward.x
+    const fwdY = scratchCameraForward.y
+    const fwdZ = scratchCameraForward.z
+    const halfW = viewport.width * 0.5
+    const halfH = viewport.height * 0.5
 
     for (let instanceId = 0; instanceId < mesh.count; instanceId++) {
       const internalId = idMap.get(instanceId)
       if (!internalId) continue
-      // seenIds 用于 model 模式：防止同一物品出现在多个 mesh 中时被重复计入
-      if (seenIds.has(internalId)) continue
 
-      if (!projectMeshInstanceCenter(mesh, instanceId, camera, viewport)) continue
+      const base = instanceId * 16
+      const ix =
+        matArr[base]! * lx + matArr[base + 4]! * ly + matArr[base + 8]! * lz + matArr[base + 12]!
+      const iy =
+        matArr[base + 1]! * lx +
+        matArr[base + 5]! * ly +
+        matArr[base + 9]! * lz +
+        matArr[base + 13]!
+      const iz =
+        matArr[base + 2]! * lx +
+        matArr[base + 6]! * ly +
+        matArr[base + 10]! * lz +
+        matArr[base + 14]!
 
-      seenIds.add(internalId)
+      const wx = mw0 * ix + mw4 * iy + mw8 * iz + mw12
+      const wy = mw1 * ix + mw5 * iy + mw9 * iz + mw13
+      const wz = mw2 * ix + mw6 * iy + mw10 * iz + mw14
+
+      if ((wx - camX) * fwdX + (wy - camY) * fwdY + (wz - camZ) * fwdZ <= 0) {
+        continue
+      }
+
+      const invW = 1 / (pv3 * wx + pv7 * wy + pv11 * wz + pv15)
+      const ndcX = (pv0 * wx + pv4 * wy + pv8 * wz + pv12) * invW
+      const ndcY = (pv1 * wx + pv5 * wy + pv9 * wz + pv13) * invW
+      if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY)) {
+        continue
+      }
+
+      scratchRegionCenterScreen.x = (ndcX + 1) * halfW
+      scratchRegionCenterScreen.y = (-ndcY + 1) * halfH
       visitor({ internalId, center: scratchRegionCenterScreen })
     }
   }
@@ -894,6 +947,52 @@ export function useThreeInstancedRenderer(
         activeRaycastTask = task
 
         if (mode === 'model') {
+          const layer = furnitureRender.value
+          const fallbackMesh = modelMode.fallbackMesh.value
+          if (
+            layer &&
+            typeof layer.pick === 'function' &&
+            fallbackMesh &&
+            fallbackMesh.visible &&
+            fallbackMesh.count > 256
+          ) {
+            const firstHitOnly = raycaster.firstHitOnly
+            raycaster.firstHitOnly = true
+            let best: RaycastHit | null = null
+            try {
+              const layerHit = layer.pick(raycaster)[0]
+              if (layerHit && layerHit.instanceId !== undefined && layerHit.id) {
+                best = {
+                  instanceId: layerHit.instanceId,
+                  internalId: layerHit.id,
+                  distance: layerHit.distance,
+                }
+              }
+            } finally {
+              raycaster.firstHitOnly = firstHitOnly
+            }
+
+            const fallbackIndexMap = modelMode.meshToLocalIndexMap.value.get(fallbackMesh)
+            if (fallbackIndexMap) {
+              fallbackMesh.updateWorldMatrix(true, false)
+              const fbHit = await raycastInstancedMeshAsync(
+                fallbackMesh,
+                raycaster,
+                task,
+                fallbackIndexMap,
+                256
+              )
+              if (task.cancelled) return null
+              if (fbHit && (!best || fbHit.distance < best.distance)) {
+                best = fbHit
+              }
+            } else {
+              await Promise.resolve()
+              if (task.cancelled) return null
+            }
+            return best
+          }
+
           const hit = pickModel(raycaster)
           // Preserve cancellation across the async adapter boundary.
           await Promise.resolve()
@@ -922,12 +1021,14 @@ export function useThreeInstancedRenderer(
       // 枚举当前模式下可参与区域选择的中心点候选（框选 / 套索的核心数据来源）
       forEachRegionCenterCandidate: (camera, viewport, visitor) => {
         if (!interactionReady.value) return
-        // seenIds 防止 model 模式下同一物品出现在多个 mesh 时被重复访问
-        const seenIds = new Set<string>()
+
+        scratchRegionProjView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+        scratchRegionFrustum.setFromProjectionMatrix(scratchRegionProjView)
+        camera.getWorldDirection(scratchCameraForward)
 
         if (mode === 'model') {
           for (const { mesh, indexMap } of getModelMeshesWithIndexMap()) {
-            forEachMeshRegionCenterCandidate(mesh, indexMap, camera, viewport, seenIds, visitor)
+            forEachMeshRegionCenterCandidate(mesh, indexMap, camera, viewport, visitor)
           }
           return
         }
@@ -937,7 +1038,6 @@ export function useThreeInstancedRenderer(
           indexToIdMap.value,
           camera,
           viewport,
-          seenIds,
           visitor
         )
       },
@@ -960,6 +1060,7 @@ export function useThreeInstancedRenderer(
     suspendInteraction()
     committedScheme = null
     committedSceneVersion = -1
+    lastPaintedSelection = null
     for (const mesh of [
       boxMode.mesh.value,
       iconMode.mesh.value,
@@ -976,6 +1077,7 @@ export function useThreeInstancedRenderer(
 
   function retainVisibleInstances() {
     suspendInteraction()
+    lastPaintedSelection = null
     const items = getRenderItems()
     const mode = settingsStore.settings.threeDisplayMode
     if (mode === 'model') {
@@ -1140,6 +1242,7 @@ export function useThreeInstancedRenderer(
         simpleBoxMode.mesh.value,
         indexToIdMap.value
       )
+      lastPaintedSelection = new Set(editorStore.activeScheme?.selectedItemIds.value ?? [])
 
       invalidateScene()
     }
@@ -1157,36 +1260,25 @@ export function useThreeInstancedRenderer(
       }
 
       const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
+      const prevHoveredId = colorManager.hoveredItemId.value
+      const prevSuppressedId = colorManager.suppressedHoverId.value
+      const prevSidebarHovered = colorManager.sidebarHoveredItemIds.value
 
       // 1. 处理刚刚被选中的情况：抑制 Hover，使其显示选中色
-      if (
-        colorManager.hoveredItemId.value &&
-        selectedItemIds.has(colorManager.hoveredItemId.value)
-      ) {
-        colorManager.suppressedHoverId.value = colorManager.hoveredItemId.value
+      if (prevHoveredId && selectedItemIds.has(prevHoveredId)) {
+        colorManager.suppressedHoverId.value = prevHoveredId
         colorManager.hoveredItemId.value = null
       }
 
       // 2. 处理被抑制的物品不再被选中的情况：解除抑制
-      if (
-        colorManager.suppressedHoverId.value &&
-        !selectedItemIds.has(colorManager.suppressedHoverId.value)
-      ) {
+      if (prevSuppressedId && !selectedItemIds.has(prevSuppressedId)) {
         colorManager.suppressedHoverId.value = null
       }
       syncSidebarHoveredIds()
 
       const mode = settingsStore.settings.threeDisplayMode
-      const meshTarget = boxMode.mesh.value
-      const iconMeshTarget = iconMode.mesh.value
-      const simpleBoxMeshTarget = simpleBoxMode.mesh.value
-
-      // Model 模式使用独立的索引映射
-      const currentIndexToIdMap =
-        mode === 'model' ? modelMode.indexToIdMap.value : indexToIdMap.value
-
       if (mode === 'model') {
-        // Model 模式：更新 mask
+        // Model 模式：选中只改变屏幕空间轮廓，不改变任何实例颜色或 3D 世界缓冲
         selectionOutline.updateMasks(
           selectedItemIds,
           getEffectiveHoveredIds(),
@@ -1194,6 +1286,52 @@ export function useThreeInstancedRenderer(
           modelMode.internalIdToMeshInfo.value,
           modelMode.fallbackMesh.value
         )
+        invalidateOverlay()
+        return
+      }
+
+      const meshTarget = boxMode.mesh.value
+      const iconMeshTarget = iconMode.mesh.value
+      const simpleBoxMeshTarget = simpleBoxMode.mesh.value
+      const totalInstances = indexToIdMap.value.size
+
+      if (lastPaintedSelection !== null && totalInstances > 0) {
+        const delta = new Set<string>()
+        for (const id of selectedItemIds) {
+          if (!lastPaintedSelection.has(id)) delta.add(id)
+        }
+        for (const id of lastPaintedSelection) {
+          if (!selectedItemIds.has(id)) delta.add(id)
+        }
+        if (prevHoveredId && colorManager.hoveredItemId.value !== prevHoveredId) {
+          delta.add(prevHoveredId)
+        }
+        if (prevSuppressedId && colorManager.suppressedHoverId.value !== prevSuppressedId) {
+          delta.add(prevSuppressedId)
+        }
+        const nextSidebarHovered = colorManager.sidebarHoveredItemIds.value
+        if (prevSidebarHovered) {
+          for (const id of prevSidebarHovered) delta.add(id)
+        }
+        if (nextSidebarHovered) {
+          for (const id of nextSidebarHovered) delta.add(id)
+        }
+
+        if (delta.size <= Math.floor(totalInstances / 4)) {
+          if (delta.size > 0) {
+            colorManager.updateInstancesColorByIds(
+              delta,
+              mode,
+              meshTarget,
+              iconMeshTarget,
+              simpleBoxMeshTarget,
+              idToIndexMap.value
+            )
+            lastPaintedSelection = new Set(selectedItemIds)
+            invalidateScene()
+          }
+          return
+        }
       }
 
       colorManager.updateInstancesColor(
@@ -1201,11 +1339,9 @@ export function useThreeInstancedRenderer(
         meshTarget,
         iconMeshTarget,
         simpleBoxMeshTarget,
-        currentIndexToIdMap,
-        mode === 'model' ? modelMode.meshMap.value : undefined,
-        mode === 'model' ? modelMode.internalIdToMeshInfo.value : undefined,
-        mode === 'model' ? modelMode.fallbackMesh.value : undefined
+        indexToIdMap.value
       )
+      lastPaintedSelection = new Set(selectedItemIds)
 
       invalidateScene()
     }

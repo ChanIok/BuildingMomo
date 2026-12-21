@@ -53,11 +53,14 @@ const rotationMode = computed({
 
 // 监听选择变化以重置输入
 watch(
-  () => editorStore.activeScheme?.selectedItemIds.value,
+  [
+    () => editorStore.activeSchemeId,
+    () => editorStore.activeScheme?.selectedItemIds.value,
+    () => editorStore.selectionVersion,
+  ],
   () => {
     rotationState.value = { x: 0, y: 0, z: 0 }
-  },
-  { deep: true }
+  }
 )
 
 // 监听定点旋转开关，同步到 uiStore

@@ -1,8 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { effectScope, markRaw, nextTick, reactive, ref, shallowRef } from 'vue'
-import { BoxGeometry, InstancedMesh, MeshBasicMaterial } from 'three'
+import {
+  BoxGeometry,
+  InstancedMesh,
+  Matrix4,
+  MeshBasicMaterial,
+  OrthographicCamera,
+  Raycaster,
+  Sphere,
+  Vector3,
+} from 'three'
 import { useThreeInstancedRenderer } from '@/composables/renderer/core'
+import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
+import {
+  convertColorToHex,
+  getGroupColorHex,
+} from '@/composables/renderer/shared/interactionColors'
 import { makeAppItem } from '../../fixtures/item'
 
 const mocks = vi.hoisted(() => ({
@@ -11,7 +25,10 @@ const mocks = vi.hoisted(() => ({
   outline: null as any,
   modelMeshMap: null as any,
   modelInfoMap: null as any,
+  modelIndexToIdMap: null as any,
+  modelMeshToLocalIndexMap: null as any,
   modelFallbackMesh: null as any,
+  boxMesh: null as any,
   editor: null as any,
   settings: null as any,
   ui: null as any,
@@ -27,11 +44,12 @@ vi.mock('@/composables/renderer/shared/useSelectionOutline', () => ({
 }))
 
 vi.mock('@/composables/renderer/modes/useModelMode', () => ({
+  MODEL_FALLBACK_MESH_KEY: '-1',
   useModelMode: () => ({
     meshMap: mocks.modelMeshMap,
-    indexToIdMap: shallowRef(new Map<number, string>()),
+    indexToIdMap: mocks.modelIndexToIdMap,
     idToIndexMap: shallowRef(new Map<string, number>()),
-    meshToLocalIndexMap: shallowRef(new Map()),
+    meshToLocalIndexMap: mocks.modelMeshToLocalIndexMap,
     internalIdToMeshInfo: mocks.modelInfoMap,
     fallbackMesh: mocks.modelFallbackMesh,
     structureChanged: true,
@@ -51,7 +69,7 @@ vi.mock('@/composables/renderer/modes/useModelMode', () => ({
 
 vi.mock('@/composables/renderer/modes/useBoxMode', () => ({
   useBoxMode: () => ({
-    mesh: shallowRef(null),
+    mesh: mocks.boxMesh,
     rebuild: vi.fn(),
     dispose: vi.fn(),
   }),
@@ -130,6 +148,13 @@ function setupSceneState(selectedCount = 100) {
 
   const mesh = new InstancedMesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial(), items.length)
   mesh.count = items.length
+  const localIndexMap = new Map<number, string>()
+  const globalIndexToIdMap = new Map<number, string>()
+  for (let i = 0; i < items.length; i++) {
+    mesh.setMatrixAt(i, new Matrix4().makeTranslation(i * 10, 0, 0))
+    localIndexMap.set(i, items[i]!.internalId)
+    globalIndexToIdMap.set(i, items[i]!.internalId)
+  }
   const meshMap = new Map<string, InstancedMesh>([['1001', mesh]])
   const infoMap = new Map(
     items.map((item, idx) => [item.internalId, { meshKey: '1001', localIndex: idx }])
@@ -137,7 +162,12 @@ function setupSceneState(selectedCount = 100) {
 
   mocks.modelMeshMap = shallowRef(meshMap)
   mocks.modelInfoMap = shallowRef(infoMap)
+  mocks.modelIndexToIdMap = shallowRef(globalIndexToIdMap)
+  mocks.modelMeshToLocalIndexMap = shallowRef(new Map([[mesh, localIndexMap]]))
   mocks.modelFallbackMesh = shallowRef(null)
+  const boxMesh = new InstancedMesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial(), items.length)
+  boxMesh.count = items.length
+  mocks.boxMesh = shallowRef(boxMesh)
 
   mocks.editor = reactive({
     activeScheme: markRaw({
@@ -318,5 +348,172 @@ describe('useThreeInstancedRenderer model-mode hover outline fast path', () => {
     )
 
     scope.stop()
+  })
+
+  it('skips full color repaint and invalidateScene on selection change in model mode', async () => {
+    const { mesh } = setupSceneState(50)
+    mocks.outline = createMockOutline(true)
+
+    const scope = effectScope()
+    const renderer = scope.run(() => useThreeInstancedRenderer())!
+    await vi.waitFor(() => expect(renderer.isInteractionReady.value).toBe(true))
+
+    const setColorSpy = vi.spyOn(mesh, 'setColorAt')
+    mocks.outline.updateMasks.mockClear()
+    mocks.invalidateScene.mockClear()
+    mocks.invalidateOverlay.mockClear()
+
+    mocks.editor.activeScheme.selectedItemIds.value = new Set(['item-0'])
+    mocks.editor.selectionVersion++
+    await nextTick()
+
+    expect(mocks.outline.updateMasks).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidateOverlay).toHaveBeenCalledTimes(1)
+    expect(mocks.invalidateScene).not.toHaveBeenCalled()
+    expect(setColorSpy).not.toHaveBeenCalled()
+
+    scope.stop()
+  })
+
+  it('updates only changed slots incrementally on small selection delta in box mode', async () => {
+    setupSceneState(20)
+    mocks.settings.threeDisplayMode = 'box'
+    mocks.outline = createMockOutline(true)
+
+    const scope = effectScope()
+    const renderer = scope.run(() => useThreeInstancedRenderer())!
+    await vi.waitFor(() => expect(renderer.isInteractionReady.value).toBe(true))
+
+    const boxMesh = mocks.boxMesh.value as InstancedMesh
+    const setColorSpy = vi.spyOn(boxMesh, 'setColorAt')
+    const addRangeSpy = vi.spyOn(boxMesh.instanceColor!, 'addUpdateRange')
+    mocks.invalidateScene.mockClear()
+
+    // Select 1 additional item out of 22 total (delta=1 <= floor(22/4)=5).
+    const nextSelected = new Set(mocks.editor.activeScheme.selectedItemIds.value)
+    nextSelected.add('item-20')
+    mocks.editor.activeScheme.selectedItemIds.value = nextSelected
+    mocks.editor.selectionVersion++
+    await nextTick()
+
+    expect(setColorSpy).toHaveBeenCalledTimes(1)
+    expect(addRangeSpy).toHaveBeenCalledWith(20 * 3, 3)
+    expect(mocks.invalidateScene).toHaveBeenCalledTimes(1)
+
+    scope.stop()
+  })
+
+  it('projects region candidates inline and frustum-culls offscreen batches', async () => {
+    const { mesh } = setupSceneState(3)
+    mesh.boundingSphere = new Sphere(new Vector3(10, 0, 0), 50)
+    mesh.frustumCulled = true
+
+    // Add an offscreen batch whose bounding sphere lies outside the camera frustum.
+    const offscreenMesh = new InstancedMesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial(), 1)
+    offscreenMesh.count = 1
+    offscreenMesh.setMatrixAt(0, new Matrix4().makeTranslation(5000, 0, 0))
+    offscreenMesh.boundingSphere = new Sphere(new Vector3(5000, 0, 0), 5)
+    offscreenMesh.frustumCulled = true
+    mocks.modelMeshMap.value.set('9999', offscreenMesh)
+    mocks.modelMeshToLocalIndexMap.value.set(offscreenMesh, new Map([[0, 'offscreen-item']]))
+    mocks.outline = createMockOutline(true)
+
+    const scope = effectScope()
+    const renderer = scope.run(() => useThreeInstancedRenderer())!
+    await vi.waitFor(() => expect(renderer.isInteractionReady.value).toBe(true))
+
+    const camera = new OrthographicCamera(-500, 500, 500, -500, 1, 2000)
+    camera.position.set(0, 0, 1000)
+    camera.lookAt(0, 0, 0)
+    camera.updateMatrixWorld(true)
+
+    const visited: Array<{ id: string; x: number; y: number }> = []
+    renderer.interactionAdapter.value.forEachRegionCenterCandidate(
+      camera,
+      { width: 1000, height: 1000 },
+      ({ internalId, center }) => {
+        visited.push({ id: internalId, x: center.x, y: center.y })
+      }
+    )
+
+    expect(visited.some((v) => v.id === 'offscreen-item')).toBe(false)
+    expect(visited.find((v) => v.id === 'item-0')).toEqual({ id: 'item-0', x: 500, y: 500 })
+    expect(visited.find((v) => v.id === 'item-1')).toEqual({ id: 'item-1', x: 510, y: 500 })
+
+    scope.stop()
+  })
+
+  it('computes cached numeric group colors matching useEditorGroups.getGroupColor', async () => {
+    const prevEditor = mocks.editor
+    const prevUi = mocks.ui
+    mocks.editor = reactive({
+      activeScheme: ref(null),
+      itemsMap: ref(new Map()),
+      groupsMap: ref(new Map()),
+    })
+    mocks.ui = reactive({})
+    try {
+      const { useEditorGroups } = await vi.importActual<
+        typeof import('@/composables/editor/useEditorGroups')
+      >('@/composables/editor/useEditorGroups')
+      const { getGroupColor } = useEditorGroups()
+
+      for (const groupId of [1, 2, 7, 42, 128, 520, 9999]) {
+        const expected = convertColorToHex(getGroupColor(groupId))
+        expect(getGroupColorHex(groupId)).toBe(expected)
+        // Second call hits cache identically.
+        expect(getGroupColorHex(groupId)).toBe(expected)
+      }
+    } finally {
+      mocks.editor = prevEditor
+      mocks.ui = prevUi
+    }
+  })
+
+  it('routes pickAsync fallbackMesh with count > 256 through async time-sliced picking and picks nearer hit', async () => {
+    setupSceneState(2)
+    mocks.outline = createMockOutline(true)
+
+    const fallbackCount = 260
+    const fallbackMesh = new InstancedMesh(
+      new BoxGeometry(20, 20, 20),
+      new MeshBasicMaterial(),
+      fallbackCount
+    )
+    fallbackMesh.count = fallbackCount
+    fallbackMesh.visible = true
+    const fbIndexMap = new Map<number, string>()
+    for (let i = 0; i < fallbackCount; i++) {
+      // Place instance 259 directly at origin along the ray; others off to the side.
+      const x = i === 259 ? 0 : 10000 + i * 30
+      fallbackMesh.setMatrixAt(i, new Matrix4().makeTranslation(x, 0, 0))
+      fbIndexMap.set(i, `fb-${i}`)
+    }
+    fallbackMesh.computeBoundingSphere()
+
+    mocks.modelFallbackMesh = shallowRef(fallbackMesh)
+    mocks.modelMeshToLocalIndexMap.value.set(fallbackMesh, fbIndexMap)
+
+    const prevRender = furnitureRender.value
+    furnitureRender.value = {
+      pick: vi.fn(() => [{ instanceId: 0, id: 'layer-far', distance: 500 }]),
+    } as any
+
+    const scope = effectScope()
+    try {
+      const renderer = scope.run(() => useThreeInstancedRenderer())!
+      await vi.waitFor(() => expect(renderer.isInteractionReady.value).toBe(true))
+
+      const raycaster = new Raycaster(new Vector3(0, 0, 100), new Vector3(0, 0, -1))
+      const hit = await renderer.interactionAdapter.value.pickAsync(raycaster)
+
+      expect(hit).not.toBeNull()
+      expect(hit!.internalId).toBe('fb-259')
+      expect(hit!.instanceId).toBe(259)
+      expect(hit!.distance).toBeLessThan(100)
+    } finally {
+      furnitureRender.value = prevRender
+      scope.stop()
+    }
   })
 })

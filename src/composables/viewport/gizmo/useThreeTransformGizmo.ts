@@ -104,6 +104,24 @@ export function useThreeTransformGizmo(
 
   const scratchDeltaMatrix = markRaw(new Matrix4())
   const scratchInverseStartMatrix = markRaw(new Matrix4())
+  const scratchMouseNdc = markRaw(new Vector2())
+  const scratchPlaneNormal = markRaw(new Vector3())
+  const scratchRotationEuler = markRaw(new Euler())
+  const scratchRotationMatrix = markRaw(new Matrix4())
+  const scratchPlane = markRaw(new Plane())
+  const scratchRaycaster = markRaw(new Raycaster())
+  const scratchIntersection = markRaw(new Vector3())
+  const scratchLocalPos = markRaw(new Vector3())
+  const scratchGizmoPos = markRaw(new Vector3())
+  const scratchLocalRotationMatrix = markRaw(new Matrix4())
+  const scratchGizmoRotationMatrix = markRaw(new Matrix4())
+  const scratchGizmoRotationInverse = markRaw(new Matrix4())
+  const scratchWorldRotationMatrix = markRaw(new Matrix4())
+  const scratchItemStartPos = markRaw(new Vector3())
+  const scratchItemRelativePos = markRaw(new Vector3())
+  const scratchItemNewPos = markRaw(new Vector3())
+  const scratchPivotDelta = markRaw(new Vector3())
+  const scratchStartPivotItemPos = markRaw(new Vector3())
 
   // Leading+trailing rAF gate so 250–1000Hz pointermove bursts execute at most once per frame
   // while preserving immediate first-event latency and synchronous mouseUp commit accuracy.
@@ -224,65 +242,56 @@ export function useThreeTransformGizmo(
     axis: 'X' | 'Y' | 'Z',
     containerRect: { left: number; top: number; width: number; height: number }
   ): number | null {
-    const mouseNDC = new Vector2(
+    scratchMouseNdc.set(
       ((mouseClientX - containerRect.left) / containerRect.width) * 2 - 1,
       -((mouseClientY - containerRect.top) / containerRect.height) * 2 + 1
     )
 
-    let planeNormal: Vector3
     if (axis === 'X') {
-      planeNormal = new Vector3(1, 0, 0)
+      scratchPlaneNormal.set(1, 0, 0)
     } else if (axis === 'Y') {
-      planeNormal = new Vector3(0, 1, 0)
+      scratchPlaneNormal.set(0, 1, 0)
     } else {
-      planeNormal = new Vector3(0, 0, 1)
+      scratchPlaneNormal.set(0, 0, 1)
     }
 
     const effectiveRotation = getEffectiveGizmoRotation()
     const hasRotation =
       effectiveRotation.x !== 0 || effectiveRotation.y !== 0 || effectiveRotation.z !== 0
-    if (hasRotation && pivotRef.value) {
-      const euler = new Euler(
+    if (hasRotation) {
+      scratchRotationEuler.set(
         (effectiveRotation.x * Math.PI) / 180,
         (effectiveRotation.y * Math.PI) / 180,
         -(effectiveRotation.z * Math.PI) / 180,
         'ZYX'
       )
-      const rotationMatrix = new Matrix4().makeRotationFromEuler(euler)
-      planeNormal.applyMatrix4(rotationMatrix)
+      scratchRotationMatrix.makeRotationFromEuler(scratchRotationEuler)
+      if (pivotRef.value) {
+        scratchPlaneNormal.applyMatrix4(scratchRotationMatrix)
+      }
     }
 
-    const plane = new Plane().setFromNormalAndCoplanarPoint(planeNormal, gizmoWorldPos)
-
-    const raycaster = new Raycaster()
-    raycaster.setFromCamera(mouseNDC, camera)
-    const intersection = new Vector3()
-    const hit = raycaster.ray.intersectPlane(plane, intersection)
+    scratchPlane.setFromNormalAndCoplanarPoint(scratchPlaneNormal, gizmoWorldPos)
+    scratchRaycaster.setFromCamera(scratchMouseNdc, camera)
+    const hit = scratchRaycaster.ray.intersectPlane(scratchPlane, scratchIntersection)
 
     if (!hit) {
       return null
     }
 
-    const localPos = intersection.clone().sub(gizmoWorldPos)
+    scratchLocalPos.subVectors(scratchIntersection, gizmoWorldPos)
     if (hasRotation) {
-      const euler = new Euler(
-        (effectiveRotation.x * Math.PI) / 180,
-        (effectiveRotation.y * Math.PI) / 180,
-        -(effectiveRotation.z * Math.PI) / 180,
-        'ZYX'
-      )
-      const rotationMatrix = new Matrix4().makeRotationFromEuler(euler)
-      rotationMatrix.invert()
-      localPos.applyMatrix4(rotationMatrix)
+      scratchRotationMatrix.invert()
+      scratchLocalPos.applyMatrix4(scratchRotationMatrix)
     }
 
     if (axis === 'X') {
-      return Math.atan2(localPos.z, localPos.y)
+      return Math.atan2(scratchLocalPos.z, scratchLocalPos.y)
     }
     if (axis === 'Y') {
-      return Math.atan2(localPos.x, localPos.z)
+      return Math.atan2(scratchLocalPos.x, scratchLocalPos.z)
     }
-    return Math.atan2(localPos.y, localPos.x)
+    return Math.atan2(scratchLocalPos.y, scratchLocalPos.x)
   }
 
   const shouldShowGizmo = computed(
@@ -348,13 +357,13 @@ export function useThreeTransformGizmo(
     pivot.position.set(center.x, -center.y, center.z)
 
     const effectiveRotation = getEffectiveGizmoRotation()
-    const euler = new Euler(
+    scratchRotationEuler.set(
       (effectiveRotation.x * Math.PI) / 180,
       (effectiveRotation.y * Math.PI) / 180,
       -(effectiveRotation.z * Math.PI) / 180,
       'ZYX'
     )
-    pivot.setRotationFromEuler(euler)
+    pivot.setRotationFromEuler(scratchRotationEuler)
   })
 
   function setOrbitControlsEnabled(enabled: boolean) {
@@ -458,11 +467,19 @@ export function useThreeTransformGizmo(
 
     if (scheme) {
       // 第三步：保存选中物品的世界矩阵，供原有移动/旋转预览使用。
-      itemStartWorldMatrices.value = buildItemWorldMatricesMap(scheme, scheme.selectedItemIds.value)
-      // 第四步：保存不可变物品快照，所有缩放帧都从相同起点重新计算。
-      scaleStartItems.value = scheme.items.value.filter((item: AppItem) =>
-        scheme.selectedItemIds.value.has(item.internalId)
-      )
+      itemStartWorldMatrices.value = buildItemWorldMatricesMap(scheme.selectedItemIds.value)
+      // 第四步：仅在缩放模式下保存不可变物品快照，所有缩放帧都从相同起点重新计算。
+      if (activeGizmoMode === 'scale') {
+        const startItems: AppItem[] = []
+        const itemsMap = editorStore.itemsMap
+        for (const id of scheme.selectedItemIds.value) {
+          const item = itemsMap.get(id)
+          if (item) startItems.push(item)
+        }
+        scaleStartItems.value = startItems
+      } else {
+        scaleStartItems.value = []
+      }
       // 碰撞吸附只属于平移，缩放和旋转无需准备静态碰撞数据。
       if (activeGizmoMode === 'translate') {
         snapEngine.prepareCollisionData(scheme, itemStartWorldMatrices.value)
@@ -601,10 +618,10 @@ export function useThreeTransformGizmo(
     const [id, startMatrix] = firstEntry.value
     const matrix = matrices.get(id)
     if (!matrix) return
-    const delta = new Vector3()
+    scratchPivotDelta
       .setFromMatrixPosition(matrix)
-      .sub(new Vector3().setFromMatrixPosition(startMatrix))
-    pivot.position.copy(gizmoStartPosition).add(delta)
+      .sub(scratchStartPivotItemPos.setFromMatrixPosition(startMatrix))
+    pivot.position.copy(gizmoStartPosition).add(scratchPivotDelta)
     pivot.updateMatrixWorld(true)
   }
 
@@ -761,10 +778,10 @@ export function useThreeTransformGizmo(
       if (mouseEvent && mouseEvent.clientX !== undefined && mouseEvent.clientY !== undefined) {
         const cameraComponent = activeCameraRef.value
         const camera = cameraComponent?.value || cameraComponent?.instance || cameraComponent
-        const gizmoPos = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
+        scratchGizmoPos.setFromMatrixPosition(pivot.matrixWorld)
 
         const currentAngle = calculateRotationAngle(
-          gizmoPos,
+          scratchGizmoPos,
           mouseEvent.clientX,
           mouseEvent.clientY,
           camera,
@@ -795,32 +812,34 @@ export function useThreeTransformGizmo(
             deltaAngle = Math.round(deltaAngle / snapRad) * snapRad
           }
 
-          const localRotationMatrix = new Matrix4()
           if (rotateAxis.value === 'X') {
-            localRotationMatrix.makeRotationX(deltaAngle)
+            scratchLocalRotationMatrix.makeRotationX(deltaAngle)
           } else if (rotateAxis.value === 'Y') {
-            localRotationMatrix.makeRotationY(deltaAngle)
+            scratchLocalRotationMatrix.makeRotationY(deltaAngle)
           } else {
-            localRotationMatrix.makeRotationZ(deltaAngle)
+            scratchLocalRotationMatrix.makeRotationZ(deltaAngle)
           }
 
-          const gizmoRotationMatrix = new Matrix4().makeRotationFromEuler(pivot.rotation)
-          const gizmoRotationInverse = gizmoRotationMatrix.clone().invert()
-          const worldRotationMatrix = new Matrix4()
-            .multiplyMatrices(gizmoRotationMatrix, localRotationMatrix)
-            .multiply(gizmoRotationInverse)
+          scratchGizmoRotationMatrix.makeRotationFromEuler(pivot.rotation)
+          scratchGizmoRotationInverse.copy(scratchGizmoRotationMatrix).invert()
+          scratchWorldRotationMatrix
+            .multiplyMatrices(scratchGizmoRotationMatrix, scratchLocalRotationMatrix)
+            .multiply(scratchGizmoRotationInverse)
 
           const newWorldMatrices = new Map<string, Matrix4>()
-          const gizmoWorldPos = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
 
           for (const [id, startMatrix] of itemStartWorldMatrices.value.entries()) {
-            const startPos = new Vector3().setFromMatrixPosition(startMatrix)
-            const relativePos = startPos.clone().sub(gizmoWorldPos)
-            relativePos.applyMatrix4(worldRotationMatrix)
-            const newPos = gizmoWorldPos.clone().add(relativePos)
+            scratchItemStartPos.setFromMatrixPosition(startMatrix)
+            scratchItemRelativePos
+              .subVectors(scratchItemStartPos, scratchGizmoPos)
+              .applyMatrix4(scratchWorldRotationMatrix)
+            scratchItemNewPos.addVectors(scratchGizmoPos, scratchItemRelativePos)
 
-            const newMatrix = worldRotationMatrix.clone().multiply(startMatrix)
-            newMatrix.setPosition(newPos)
+            const newMatrix = new Matrix4().multiplyMatrices(
+              scratchWorldRotationMatrix,
+              startMatrix
+            )
+            newMatrix.setPosition(scratchItemNewPos)
             newWorldMatrices.set(id, newMatrix)
           }
 
@@ -871,10 +890,7 @@ export function useThreeTransformGizmo(
             }
 
             isTransformDragging.value = true
-            itemStartWorldMatrices.value = buildItemWorldMatricesMap(
-              scheme,
-              scheme.selectedItemIds.value
-            )
+            itemStartWorldMatrices.value = buildItemWorldMatricesMap(scheme.selectedItemIds.value)
             // 复制后选择 ID 已改变，吸附会话必须以副本为移动对象、原件为静态目标。
             snapEngine.prepareCollisionData(scheme, itemStartWorldMatrices.value)
           }
@@ -900,6 +916,21 @@ export function useThreeTransformGizmo(
     slidePathBridge?.updateItemWorldMatrices(newWorldMatrices)
   }
 
+  function scheduleChangeCooldown() {
+    changeRafId = requestAnimationFrame(() => {
+      changeRafId = null
+      if (!hasQueuedChange) return
+      const nextEvent = queuedChangeEvent
+      hasQueuedChange = false
+      queuedChangeEvent = undefined
+      if (isTransformDragging.value) {
+        // Re-arm cooldown before running so pointermove bursts in this frame defer to the next frame.
+        scheduleChangeCooldown()
+        void applyGizmoChange(nextEvent)
+      }
+    })
+  }
+
   function handleGizmoChange(event?: any): Promise<void> | void {
     if (!isTransformDragging.value) return
     if (typeof requestAnimationFrame !== 'function') {
@@ -910,16 +941,7 @@ export function useThreeTransformGizmo(
       queuedChangeEvent = event
       return
     }
-    changeRafId = requestAnimationFrame(() => {
-      changeRafId = null
-      if (!hasQueuedChange) return
-      const nextEvent = queuedChangeEvent
-      hasQueuedChange = false
-      queuedChangeEvent = undefined
-      if (isTransformDragging.value) {
-        void applyGizmoChange(nextEvent)
-      }
-    })
+    scheduleChangeCooldown()
     return applyGizmoChange(event)
   }
 
@@ -1078,32 +1100,14 @@ export function useThreeTransformGizmo(
     endTransform()
   }
 
-  function buildItemWorldMatricesMap(scheme: any, selectedIds: Set<string>): Map<string, Matrix4> {
-    const map = new Map<string, Matrix4>()
-    const itemMap = new Map<string, AppItem>()
-
-    scheme.items.value.forEach((item: AppItem) => {
-      if (selectedIds.has(item.internalId)) {
-        itemMap.set(item.internalId, item)
-      }
-    })
-
+  function buildItemWorldMatricesMap(selectedIds: Set<string>): Map<string, Matrix4> {
+    const itemsMap = editorStore.itemsMap
+    const items: AppItem[] = []
     for (const id of selectedIds) {
-      const item = itemMap.get(id)
-      if (item) {
-        const currentMode = settingsStore.settings.threeDisplayMode
-        const modelConfig = gameDataStore.getFurnitureModelConfig(item.gameId)
-        const hasValidModel = modelConfig && modelConfig.meshes && modelConfig.meshes.length > 0
-        const useModelScale = !!(currentMode === 'model' && hasValidModel)
-        const furnitureSize = useModelScale
-          ? undefined
-          : (gameDataStore.getFurnitureSize(item.gameId) ?? undefined)
-        const matrix = matrixTransform.buildWorldMatrixFromItem(item, useModelScale, furnitureSize)
-        map.set(id, matrix)
-      }
+      const item = itemsMap.get(id)
+      if (item) items.push(item)
     }
-
-    return map
+    return buildWorldMatricesFromItems(items)
   }
 
   function buildWorldMatricesFromItems(items: AppItem[]): Map<string, Matrix4> {
@@ -1136,7 +1140,7 @@ export function useThreeTransformGizmo(
       endTransform()
     }
     touchTranslateController.cleanup()
-    snapEngine.clearCollisionData()
+    snapEngine.dispose()
   })
 
   return {

@@ -28,7 +28,7 @@ vars 是会话持久化普通对象，仅支持有限数值 JSON 数据与家具
 
 ## 通用约定
 - 坐标与字段：Vector3 = {x,y,z}；position/bounds 为世界厘米、Z 向上；rotation 为视觉角度（度）；scale 为视觉 x/y/z；colors 为 {区域号:色盘编号}（未染色为 {}，写 0 或 {} 恢复默认色）。
-- Furniture = {ref,instanceId,gameId,name,groupId,position,rotation,scale,colors,bounds:{min,max,source:'model-aabb'|'furniture-box'|'slide-path'}|null}。
+- Furniture = {ref,instanceId,gameId,name,groupId,position,rotation,scale,colors,bounds:{min,max,source:'model-aabb'|'furniture-box'|'slide-path'}|null,load,localLoad}；load 为该家具首件总负载（同种重复件单件为 Math.ceil(load/2)），localLoad 为局部区块负载（重复不折半）。
 - position 是家具轴点（未必在几何中心或底面），精确占空以 bounds 为准；bounds 为保守 AABB，接近不证明接触；ref 由宿主管理，须传读取到的家具对象或保留原 ref。
 - 方案目标：省略 schemeId 时使用本轮固定的默认方案（createScheme/switchScheme 不改变默认方案，操作新方案须显式传其 id）；api.camera() 与 kind:'viewport' 面板始终读取当前打开的 3D 视口。
 
@@ -42,9 +42,13 @@ api.structure(schemeId?) → {groups:[{...,originInstanceId}],collections}，现
 api.refresh(items) → 按原成员及顺序重读当前数据；成员缺失、隐藏或锁定时整次报错。
 api.camera() → 纯数据读取当前 3D 视口相机 {projection,position,forward,azimuth,elevation,fov?,viewMatrix,projectionMatrix}（无 3D 视口时返回 null）；不截图、不占图片预算。
 api.categories() → 背包家具分类树 [{id,name,parentId,itemCount}]（含子分类累计数量）。
-api.catalog({query?,categoryId?,gameIds?,offset?,limit?}) → 宿主端按关键词、分类（自动包含子分类）或精确 gameId 筛选；至少传三者之一，单次上限 100 条（超限时显式传 offset/limit 分页）。返回 {gameId,name,categoryId,sizeCm,scaleRange,rotationAllowed,colors,combination,combinationColorPresets?}；sizeCm 为 [长,宽,高]（cm），scaleRange 约束视觉 x/y/z 各轴，colors 为 {区域号:可选色盘编号数组} 或 null。
+api.catalog({query?,categoryId?,gameIds?,offset?,limit?}) → 宿主端按关键词、分类（自动包含子分类）或精确 gameId 筛选；至少传三者之一，单次上限 100 条（超限时显式传 offset/limit 分页）。返回 {gameId,name,categoryId,sizeCm,scaleRange,rotationAllowed,colors,load,localLoad,combination,combinationColorPresets?}；sizeCm 为 [长,宽,高]（cm），scaleRange 约束视觉 x/y/z 各轴，colors 为 {区域号:可选色盘编号数组} 或 null，组合预制（combination:true）的 load/localLoad 为其独立展开后的参考总值（实际增量取决于场景已有同种家具）。
 api.buildArea() → 世界空间可建造区域 {loaded,coordinateSystem,zRange,maxGroupSize,bounds,polygons}。
 api.validate(schemeIdOrOptions?,options?) → 实时校验越界、缩放、染色、重复家具，以及可选的旋转轴限制（checkRotation）与单组 50 件上限（checkGroupSize）。可传 schemeId、{schemeId?,checkRotation?,checkGroupSize?} 或 (schemeId,{checkRotation?,checkGroupSize?})；后两项默认随编辑器限制开关，也可显式覆盖。
+api.load(target?,options?) → 计算总负载与分层 5×5 局部负载，可传 ()、schemeId、(schemeId,options)、(items,options?) 或 ({schemeId?,items?,mode?,abilityLevel?,topCells?,topSpecies?})：
+  - 分析整套方案时计入全部家具（含隐藏/锁定组，与游戏保存校验一致）；items 也支持场景 Furniture[] 或候选 [{gameId,position?,count?}]（组合 gameId 自动按成员展开测算）。
+  - 公式：总负载按同 gameId 首件 load + (count-1)*Math.ceil(load/2) 累加，家园岛上限按建造等级 abilityLevel(1..10，默认10) 为 300k/350k/350k/400k/400k/450k/450k/500k/500k/500k，大世界(mode:'world')上限 100k；家园岛局部负载按 40×40 10m 区块与 4 个高度带（band 1..4: -3500~800 / 800~2000 / 2000~4000 / >=4000 cm），每格 areaLoad 为同层 5×5（50×50m）邻域 localLoad 之和（上限 3000，>=2700 预警）。
+  - 返回 {mode,scope,abilityLevel,totalFurniture,hiddenOrLockedFurniture,uniqueSpecies,totalLoad,maxTotalLoad,totalPercent,totalOverLimit,overLimit,local:{limit,warningThreshold,occupiedCells,peakAreaLoad,peakCell,overLimitCellCount,nearLimitCellCount,overLimit,bands,hotCells}|null,topSpecies}；hotCells 含世界空间 worldBounds 与 5×5 windowWorldBounds。
 
 ## 渲染（唯一出图入口）
 api.render(panels,layout?) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图。panels 为非空数组，所有场景/物品面板家具须来自同一方案：
@@ -72,6 +76,8 @@ api.math.dominantFrame(items) → {yaw,origin,support}，估计非空家具集�
 api.math.toFrame(pos,frame) / api.math.fromFrame(pos,frame) → 世界坐标与主轴局部坐标互转。
 api.math.gap(boundsA,boundsB) → 保守 AABB 最短距离（cm，任一为 null 返回 null，0 表示接触或重叠）。
 api.math.inBuildArea(point:{x,y,z?},buildArea) → 判断世界坐标点是否在 api.buildArea() 区域内。
+api.math.speciesLoad(unitLoad,count=1) → 同种家具 count 件总负载（首件 unitLoad，重复件 Math.ceil(unitLoad/2)）。
+api.math.homeLoadCell(point:{x,y,z?}) → 世界坐标点所属负载区块 {key,x,y,band,inGrid,zRangeCm,worldBounds,windowWorldBounds}（自动换算世界/存档 Y 轴；可用 c.band===hot.band && Math.abs(c.x-hot.x)<=2 && Math.abs(c.y-hot.y)<=2 筛出任一热点格 5×5 邻域内的贡献家具）。
 api.math.inViewport(items,camera,{margin?}?) → {item,screen:{x,y},distance}[]，按 api.camera() 视锥筛选视野内家具（screen.x 0左→1右、y 0上→1下，按 distance 升序）。
 
 ## 常用工作流与示例
@@ -183,6 +189,8 @@ const standardFurnitureFields = new Set([
   'scale',
   'colors',
   'bounds',
+  'load',
+  'localLoad',
 ])
 
 function collectReachableRefs(
@@ -291,6 +299,8 @@ export function createWorkbenchTools(
             ...item,
             ref,
             name: (language === 'en' ? info?.nameEn : info?.nameZh) ?? null,
+            load: info?.load ?? 0,
+            localLoad: info?.localLoad ?? 0,
           }
         })
       }
@@ -460,6 +470,138 @@ export function createWorkbenchTools(
               : {}),
           }
           return serializeData(host.validate(id, Object.keys(options).length ? options : undefined))
+        }
+        if (method === 'load') {
+          if (args.length > 2)
+            throw new AiError('invalid_input', 'load accepts at most (target, options)')
+          const allowedCandidateKeys = [...standardFurnitureFields, 'count']
+          const parseCandidates = (rawList: unknown) => {
+            if (!Array.isArray(rawList))
+              throw new AiError('invalid_input', 'load items must be an array')
+            return rawList.map((value, index) => {
+              try {
+                const entry = readObject(value, allowedCandidateKeys)
+                if (!Number.isSafeInteger(entry.gameId) || (entry.gameId as number) <= 0)
+                  throw new AiError('invalid_input', 'gameId must be a positive integer')
+                if (
+                  entry.count !== undefined &&
+                  (!Number.isSafeInteger(entry.count) || (entry.count as number) < 0)
+                )
+                  throw new AiError('invalid_input', 'count must be a nonnegative integer')
+                return {
+                  gameId: entry.gameId as number,
+                  ...(entry.position !== undefined ? { position: readVector(entry.position) } : {}),
+                  ...(entry.count !== undefined ? { count: entry.count as number } : {}),
+                }
+              } catch (error) {
+                throw new AiError(
+                  'invalid_input',
+                  `items[${index}]: ${error instanceof Error ? error.message : String(error)}`
+                )
+              }
+            })
+          }
+          let targetSchemeId: unknown
+          let rawItems: unknown
+          let rawOptions: unknown
+          if (Array.isArray(args[0])) {
+            rawItems = args[0]
+            rawOptions = args[1]
+          } else if (args[0] !== undefined && typeof args[0] === 'object' && args[0] !== null) {
+            if (args.length > 1 && args[1] !== undefined)
+              throw new AiError(
+                'invalid_input',
+                'Pass options as the single object argument or after (schemeId|items)'
+              )
+            rawOptions = args[0]
+          } else {
+            targetSchemeId = args[0]
+            rawOptions = args[1]
+          }
+          const parsedOptions =
+            rawOptions === undefined
+              ? {}
+              : readObject(rawOptions, [
+                  'schemeId',
+                  'items',
+                  'mode',
+                  'abilityLevel',
+                  'topCells',
+                  'topSpecies',
+                ])
+          if (parsedOptions.schemeId !== undefined) {
+            if (targetSchemeId !== undefined)
+              throw new AiError(
+                'invalid_input',
+                'Pass schemeId either as the first argument or inside options, not both'
+              )
+            targetSchemeId = parsedOptions.schemeId
+          }
+          if (parsedOptions.items !== undefined) {
+            if (rawItems !== undefined)
+              throw new AiError(
+                'invalid_input',
+                'Pass items either as the first argument or inside options, not both'
+              )
+            rawItems = parsedOptions.items
+          }
+          if (
+            parsedOptions.mode !== undefined &&
+            parsedOptions.mode !== 'island' &&
+            parsedOptions.mode !== 'world'
+          )
+            throw new AiError('invalid_input', 'load mode must be "island" or "world"')
+          if (
+            parsedOptions.abilityLevel !== undefined &&
+            (!Number.isSafeInteger(parsedOptions.abilityLevel) ||
+              (parsedOptions.abilityLevel as number) < 1 ||
+              (parsedOptions.abilityLevel as number) > 10)
+          )
+            throw new AiError('invalid_input', 'load abilityLevel must be an integer in 1..10')
+          for (const key of ['topCells', 'topSpecies'] as const) {
+            const n = parsedOptions[key]
+            if (
+              n !== undefined &&
+              (!Number.isSafeInteger(n) || (n as number) < 0 || (n as number) > 100)
+            )
+              throw new AiError('invalid_input', `load ${key} must be an integer in 0..100`)
+          }
+          const items = rawItems === undefined ? undefined : parseCandidates(rawItems)
+          let resolvedSchemeId: string | undefined
+          if (targetSchemeId !== undefined) {
+            resolvedSchemeId = readString(targetSchemeId, 'schemeId')
+          } else if (items === undefined) {
+            resolvedSchemeId = readString(
+              defaultSchemeId,
+              'schemeId (no default scheme; call api.schemes() or pass items)'
+            )
+          } else if (
+            defaultSchemeId &&
+            host.schemes().some((entry) => entry.id === defaultSchemeId)
+          ) {
+            resolvedSchemeId = defaultSchemeId
+          }
+          return serializeData(
+            host.load(
+              {
+                ...(resolvedSchemeId !== undefined ? { schemeId: resolvedSchemeId } : {}),
+                ...(items !== undefined ? { items } : {}),
+                ...(parsedOptions.mode !== undefined
+                  ? { mode: parsedOptions.mode as 'island' | 'world' }
+                  : {}),
+                ...(parsedOptions.abilityLevel !== undefined
+                  ? { abilityLevel: parsedOptions.abilityLevel as number }
+                  : {}),
+                ...(parsedOptions.topCells !== undefined
+                  ? { topCells: parsedOptions.topCells as number }
+                  : {}),
+                ...(parsedOptions.topSpecies !== undefined
+                  ? { topSpecies: parsedOptions.topSpecies as number }
+                  : {}),
+              },
+              language
+            )
+          )
         }
         if (method === 'items') return serializeData(read(schemeId()))
         if (method === 'selection') {
@@ -769,6 +911,8 @@ export function createWorkbenchTools(
               scaleRange: entry.scaleRange,
               rotationAllowed: entry.rotationAllowed,
               colors: entry.colors,
+              load: entry.load,
+              localLoad: entry.localLoad,
               combination: entry.combination,
               ...(entry.combinationColorPresets
                 ? { combinationColorPresets: entry.combinationColorPresets }

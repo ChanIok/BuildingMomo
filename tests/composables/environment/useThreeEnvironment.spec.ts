@@ -586,3 +586,40 @@ it('skips WebGL2 shadow-bounds scene traversal in beforeRender when WebGPU is ac
     ;(terrain.material as MeshBasicMaterial).dispose()
   }
 })
+
+it('skips WebGL2 PMREM allocation when WebGPU is preferred and upgrades cleanly on WebGL2 fallback without pinning equirectSource', async () => {
+  const hdrTex = new Texture()
+  hdrTex.image = { width: 4, height: 2, data: new Float32Array(32) }
+  skyState.hdrLoad.mockReset().mockResolvedValue(hdrTex)
+
+  let preferWebGpu = true
+  const testScene = new Scene()
+  const env = createSceneEnvironment(renderer, testScene, invalidate, 'original', {
+    isWebGpuActive: () => preferWebGpu,
+    isWebGpuPreferred: () => preferWebGpu,
+  })
+  try {
+    // WebGPU home mode attaches raw HDR texture directly (no PMREM target).
+    await env.prepare('home', 720)
+    env.update('home', 720)
+    expect(testScene.environment).toBe(hdrTex)
+    expect(hdrTex.generateMipmaps).toBe(true)
+
+    // Switching to WebGL2 replaces raw HDR with a WebGL2 PMREM target and does not retain equirectSource.
+    const webglHdr = new Texture()
+    webglHdr.image = { width: 4, height: 2, data: new Float32Array(32) }
+    skyState.hdrLoad.mockResolvedValueOnce(webglHdr)
+
+    preferWebGpu = false
+    await env.prepare('home', 720)
+    env.update('home', 720)
+    expect(testScene.environment).toBeInstanceOf(Texture)
+    expect(testScene.environment).not.toBe(hdrTex)
+    expect(testScene.environment).not.toBe(webglHdr)
+    expect(testScene.environment!.userData.equirectSource).toBeUndefined()
+    expect((webglHdr.image as { data: unknown }).data).toBeNull()
+  } finally {
+    env.dispose()
+    skyState.hdrLoad.mockImplementation(async () => new Texture())
+  }
+})

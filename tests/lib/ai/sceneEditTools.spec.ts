@@ -294,3 +294,57 @@ it('retains prior logged refs even when future tool calls are already queued in 
   expect(out1.ok).toBe(true)
   expect(out1.variables?.references.map((r) => r.ref)).toContain(loggedRef)
 })
+
+it('exposes load values on catalog/items and computes scheme & candidate load reports with math helpers', async () => {
+  const f = await setup()
+  const { output } = await f.run(`
+    const cat = await api.catalog({ gameIds: [1, 2] })
+    const items = await api.items()
+    const schemeLoad = await api.load({ abilityLevel: 2 })
+    const peak = schemeLoad.local.peakCell
+    const contributors = items.filter((item) => {
+      const c = api.math.homeLoadCell(item.position)
+      return c.band === peak.band && Math.abs(c.x - peak.x) <= 2 && Math.abs(c.y - peak.y) <= 2
+    })
+    const whatIf = await api.load([
+      ...items,
+      { gameId: 2, position: { x: 0, y: -20, z: 102 }, count: 2 },
+    ])
+    console.log(
+      cat.map((c) => [c.gameId, c.load, c.localLoad]),
+      items[0].load,
+      items[0].localLoad,
+      schemeLoad.totalLoad,
+      schemeLoad.maxTotalLoad,
+      peak.areaLoad,
+      contributors.length,
+      whatIf.totalLoad,
+      api.math.speciesLoad(65, 3)
+    )
+  `)
+  expect(output.ok).toBe(true)
+  // Scheme has two 1170000010 (65 + 33 = 98, localLoad 2 + 2 = 4) and one unknown 999 (0).
+  // Adding two gameId=2 (120 + 60 = 180) raises totalLoad to 98 + 180 = 278.
+  expect(output.data).toMatchObject({
+    logs: [
+      [
+        [
+          [1, 50, 3],
+          [2, 120, 6],
+        ],
+        65,
+        2,
+        98,
+        350000,
+        4,
+        3,
+        278,
+        65 + 2 * 33,
+      ],
+    ],
+  })
+
+  const bad = await f.run('await api.load({ abilityLevel: 11 })')
+  expect(bad.output.ok).toBe(false)
+  expect(bad.output.error?.code).toBe('invalid_input')
+})

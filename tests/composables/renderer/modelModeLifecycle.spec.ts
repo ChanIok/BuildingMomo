@@ -703,7 +703,7 @@ it('ignores hidden edits and updates membership through the normal incremental s
   const hiddenChange = { ...outside, x: 300 }
   state.editor.activeScheme.items.value = [hiddenChange, inside, peer]
   state.editor.sceneVersion++
-  state.editor.getRenderChanges.mockReturnValue(new Map([['outside', hiddenChange]]))
+  state.editor.getRenderChanges.mockReturnValueOnce(new Map([['outside', hiddenChange]]))
   await mode.rebuild()
   expect(state.layer.load).not.toHaveBeenCalled()
   expect(state.layer.upsert).not.toHaveBeenCalled()
@@ -711,6 +711,7 @@ it('ignores hidden edits and updates membership through the normal incremental s
   const moved = { ...inside, x: 42 }
   state.editor.activeScheme.items.value = [hiddenChange, moved, peer]
   state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValueOnce(new Map([['inside', moved]]))
   await mode.rebuild()
   expect(state.layer.updateMatrices.mock.calls.at(-1)[0][0].matrix.elements[12]).toBe(42)
   const incoming = { ...hiddenChange, groupId: 7 }
@@ -1072,5 +1073,56 @@ it('passes resolved lamp state on replaceAll and updates incrementally via setIn
     [expect.objectContaining({ id: 'lamp-a', state: 1 })],
     expect.any(Object)
   )
+  mode.dispose()
+})
+
+it('calls layer.clearUnused on scheme replacement, filters getRenderChanges under unchanged renderItemIds scope, and tracks matricesApplied', async () => {
+  const clearUnused = vi.fn()
+  state.layer.clearUnused = clearUnused
+
+  const itemA = item('a', 1, 1)
+  const itemB = item('b', 2, 2)
+  state.editor.activeScheme.items.value = [itemA, itemB]
+  state.editor.renderItemIds = new Set(['a'])
+
+  const mode = useModelMode()
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).toHaveBeenCalledTimes(1)
+  expect(mode.matricesApplied).toBe(true)
+
+  // With unchanged non-null renderItemIds scope, incremental move uses getRenderChanges instead of full diff.
+  state.layer.root.updateMatrixWorld(true)
+  state.layer.updateMatrices.mockClear()
+  const movedA = { ...itemA, x: 50 }
+  const movedHiddenB = { ...itemB, x: 99 }
+  mode.updateMatrices(new Map([['a', new Matrix4().makeTranslation(50, 0, 0)]]))
+  state.layer.updateMatrices.mockClear()
+
+  state.editor.activeScheme.items.value = [movedA, movedHiddenB]
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(
+    new Map([
+      ['a', movedA],
+      ['b', movedHiddenB],
+    ])
+  )
+
+  expect(await mode.rebuild()).toBe(true)
+  expect(state.editor.getRenderChanges).toHaveBeenCalled()
+  expect(mode.structureChanged).toBe(false)
+  expect(mode.matricesChanged).toBe(true)
+  // Preview already pushed movedA's matrix, so matricesApplied is false and no redundant outline/layer upload runs.
+  expect(mode.matricesApplied).toBe(false)
+  expect(state.layer.updateMatrices).not.toHaveBeenCalled()
+  expect(mode.changedItems.map((entry) => entry.internalId)).toEqual(['a'])
+
+  // Switching to another scheme triggers clearUnused to evict unused previous-scheme assets.
+  clearUnused.mockClear()
+  state.editor.activeScheme = { id: 'scheme-b', items: { value: [item('c', 3)] } }
+  state.editor.renderItemIds = null
+  state.editor.sceneVersion++
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).toHaveBeenCalledTimes(1)
+
   mode.dispose()
 })

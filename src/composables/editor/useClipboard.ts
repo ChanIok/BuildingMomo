@@ -5,7 +5,7 @@ import {
   restoreClipboardStructure,
 } from '@/lib/scheme/clipboardStructure'
 import {
-  hasOperationTargets,
+  hasEditorOperationTargets,
   resolveEditorOperationTargets,
   type EditorOperationTargets,
 } from '@/lib/scheme/collectionTargets'
@@ -172,7 +172,12 @@ export function useClipboard() {
   function buildClipboardDataFromSelection(entries?: readonly CollectionEntry[]): ClipboardData {
     const scheme = activeScheme.value
     if (!scheme) return createEmptyClipboardData()
-    const target = resolveEditorOperationTargets(scheme, store.isItemEditable, entries)
+    const target = resolveEditorOperationTargets(
+      scheme,
+      store.isItemEditable,
+      entries,
+      store.collectionIndices
+    )
     return target ? buildClipboardData(scheme, target) : createEmptyClipboardData()
   }
 
@@ -204,11 +209,15 @@ export function useClipboard() {
 
     return {
       sourceSchemeId: scheme.id,
-      referenceItemId: resolveSelectionReference({
-        ...scheme,
-        selectedEntries: shallowRef(entries ?? null),
-        selectedItemIds: shallowRef(new Set(copiedItems.map((item) => item.internalId))),
-      })?.item.internalId,
+      referenceItemId: resolveSelectionReference(
+        {
+          ...scheme,
+          selectedEntries: shallowRef(entries ?? null),
+          selectedItemIds: shallowRef(new Set(copiedItems.map((item) => item.internalId))),
+        },
+        undefined,
+        store.collectionIndices
+      )?.item.internalId,
       items: copiedItems,
       groupOrigins: copiedGroupOrigins,
       structure: captureClipboardStructure(scheme, involvedGroupIds, target.collectionIds),
@@ -219,7 +228,7 @@ export function useClipboard() {
     const scheme = activeScheme.value
     return (
       !!scheme &&
-      hasOperationTargets(resolveEditorOperationTargets(scheme, store.isItemEditable, entries))
+      hasEditorOperationTargets(scheme, store.isItemEditable, entries, store.collectionIndices)
     )
   }
 

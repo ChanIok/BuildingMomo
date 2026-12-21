@@ -109,15 +109,10 @@ watch(
   }
 )
 
-const selectedItems = computed(() => {
-  const scheme = editorStore.activeScheme
-  if (!scheme) return []
-  const ids = scheme.selectedItemIds.value
-  if (ids.size === 0) return []
-  return scheme.items.value.filter((item) => ids.has(item.internalId))
-})
+const selectedItems = computed(() => (isVisible.value ? editorStore.selectedItems : []))
 
 const visibleSceneItems = computed(() => {
+  if (!isVisible.value) return []
   const scheme = editorStore.activeScheme
   if (!scheme) return []
   return selectRenderItems(scheme.items.value, editorStore.renderItemIds ?? null)
@@ -129,13 +124,21 @@ function resolveLampSpec(assetId: number) {
   return layer.getLampSpec(assetId)
 }
 
-const selectedSummary = computed(() => summarizeLampSelection(selectedItems.value, resolveLampSpec))
-const sceneSummary = computed(() =>
-  summarizeLampSelection(visibleSceneItems.value, resolveLampSpec)
+const selectedSummary = computed(() =>
+  isVisible.value ? summarizeLampSelection(selectedItems.value, resolveLampSpec) : null
 )
 
 const usingSelectionScope = computed(() => Boolean(selectedSummary.value) && !forceSceneScope.value)
+
+const sceneSummary = computed(() => {
+  if (!isVisible.value || usingSelectionScope.value) return null
+  const layer = furnitureRender.value as LampCapableFurnitureLayer | null
+  if (!layer || typeof layer.getLampSpec !== 'function') return null
+  return summarizeLampSelection(visibleSceneItems.value, resolveLampSpec)
+})
+
 const activeSummary = computed(() => {
+  if (!isVisible.value) return null
   if (usingSelectionScope.value) return selectedSummary.value
   if (selectedItems.value.length === 0 || forceSceneScope.value) return sceneSummary.value
   return null

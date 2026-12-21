@@ -26,6 +26,7 @@ export function useGroupPanelSelection(
   const { updateSelection, resolveSelectionTargets, clearSelection } = useEditorSelection()
   const anchor = shallowRef<CollectionEntry | null>(null)
   const indices = computed(() => new Map(rows.value.map((row, index) => [groupRowKey(row), index])))
+  const groupsById = computed(() => new Map(groups.value.map((group) => [group.id, group])))
   // 目录选择只记录节点，不另存一份家具选择。
   // null 表示跟随画布选择；显式选择的节点可包含空集合。
   const explicit = computed({
@@ -43,16 +44,23 @@ export function useGroupPanelSelection(
   let applying = false
   const entries = computed<CollectionEntry[]>(() => {
     if (explicit.value === null) {
-      const entries: CollectionEntry[] = groups.value
-        .filter((group) => group.count > 0 && group.selectedCount === group.count)
-        .map((group) => ({ kind: 'group', id: group.id }))
-      const selected = store.activeScheme?.selectedItemIds.value
-      if (
-        store.ungroupedItemIds.size &&
-        [...store.ungroupedItemIds].every((id) => selected?.has(id))
-      )
-        entries.push({ kind: 'ungrouped', id: 0 })
-      return entries
+      const counts = store.selectedCountByGroup
+      if (counts.size === 0) return []
+      const fullGroupIds: number[] = []
+      for (const [groupId, selectedCount] of counts) {
+        if (groupId <= 0) continue
+        const group = groupsById.value.get(groupId)
+        if (group && group.count > 0 && selectedCount === group.count) {
+          fullGroupIds.push(groupId)
+        }
+      }
+      fullGroupIds.sort((a, b) => a - b)
+      const result: CollectionEntry[] = fullGroupIds.map((id) => ({ kind: 'group', id }))
+      const ungroupedSize = store.ungroupedItemIds.size
+      if (ungroupedSize > 0 && (counts.get(0) ?? 0) === ungroupedSize) {
+        result.push({ kind: 'ungrouped', id: 0 })
+      }
+      return result
     }
     const folders = new Set(store.activeScheme?.collectionTree.value.nodes.map((node) => node.id))
     return [...explicit.value.values()].filter((entry) =>
@@ -93,31 +101,56 @@ export function useGroupPanelSelection(
     return resolveSelectionTargets([...items], selectionOptions)
   }
 
-  // 家具选中情况始终根据实际画布选择计算。
-  const coverage = computed(() => {
-    const byGroup = new Map(groups.value.map((group) => [group.id, group]))
-    const result = new Map<string, { selected: number; total: number }>()
-    for (const row of rows.value) {
-      if (row.kind === 'ungrouped') {
-        result.set(groupRowKey(row), {
-          selected: row.group.selectedSelectableCount,
-          total: row.group.selectableCount,
-        })
-        continue
+  // 目录可选总数仅随结构与保护状态变化；已选数量按 O(|selectedGroups| * depth) 增量归集。
+  const collectionSelectableTotals = computed(() => {
+    const totals = new Map<string, number>()
+    for (const group of groups.value) {
+      if (group.selectableCount <= 0) continue
+      for (const ancestorId of ancestorIdsForEntry({ kind: 'group', id: group.id })) {
+        totals.set(ancestorId, (totals.get(ancestorId) ?? 0) + group.selectableCount)
       }
-      let total = 0,
-        selected = 0
-      for (const id of groupsForEntry(row)) {
-        const group = byGroup.get(id)
-        total += group?.selectableCount ?? 0
-        selected += group?.selectedSelectableCount ?? 0
-      }
-      result.set(groupRowKey(row), { selected, total })
     }
-    return result
+    return totals
   })
+
+  const collectionSelectedCounts = computed(() => {
+    const selectedTotals = new Map<string, number>()
+    const counts = store.selectedCountByGroup
+    if (counts.size === 0) return selectedTotals
+    const byId = groupsById.value
+    for (const [groupId, selectedCount] of counts) {
+      if (groupId <= 0 || selectedCount <= 0) continue
+      const group = byId.get(groupId)
+      if (!group || group.selectableCount <= 0) continue
+      for (const ancestorId of ancestorIdsForEntry({ kind: 'group', id: groupId })) {
+        selectedTotals.set(ancestorId, (selectedTotals.get(ancestorId) ?? 0) + selectedCount)
+      }
+    }
+    return selectedTotals
+  })
+
   function selectionCoverage(entry: CollectionEntry) {
-    return coverage.value.get(groupRowKey(entry)) ?? { selected: 0, total: 0 }
+    if (entry.kind === 'ungrouped') {
+      const editable =
+        !store.effectiveHiddenGroupIds.has(0) && !store.effectiveLockedGroupIds.has(0)
+      return editable
+        ? {
+            selected: store.selectedCountByGroup.get(0) ?? 0,
+            total: store.ungroupedItemIds.size,
+          }
+        : { selected: 0, total: 0 }
+    }
+    if (entry.kind === 'group') {
+      const total = groupsById.value.get(entry.id)?.selectableCount ?? 0
+      return {
+        selected: total > 0 ? (store.selectedCountByGroup.get(entry.id) ?? 0) : 0,
+        total,
+      }
+    }
+    return {
+      selected: collectionSelectedCounts.value.get(entry.id) ?? 0,
+      total: collectionSelectableTotals.value.get(entry.id) ?? 0,
+    }
   }
   function selectionState(entry: CollectionEntry): GroupSelectionState {
     const { selected, total } = selectionCoverage(entry)
@@ -143,9 +176,9 @@ export function useGroupPanelSelection(
   // 删除节点后不应残留不可见的目录选择目标；已有家具选择
   // 仍可映射到从已删除集合中移出的组。
   watch(
-    entries,
+    () => (explicit.value ? entries.value : null),
     (current) => {
-      if (explicit.value && current.length !== explicit.value.size) followCanvas()
+      if (explicit.value && current && current.length !== explicit.value.size) followCanvas()
     },
     { flush: 'sync' }
   )

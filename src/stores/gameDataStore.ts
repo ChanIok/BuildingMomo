@@ -6,6 +6,7 @@ import {
   type ModelAssetProfile,
 } from '@nuan5-pro/render/furniture'
 import { getSafeScaleRange } from '@/lib/transform/scaleLimits'
+import { normalizeLoadNumber, repeatFurnitureLoad } from '@/lib/scheme/homeLoad'
 import type {
   FurnitureItem,
   FurnitureCategory,
@@ -166,6 +167,8 @@ export const useGameDataStore = defineStore('gameData', () => {
         colors,
         rawCombination,
         rawCombinationColors,
+        rawLoad,
+        rawLocalLoad,
       ],
     ] of json.d) {
       const size: [number, number, number] =
@@ -189,6 +192,8 @@ export const useGameDataStore = defineStore('gameData', () => {
         rotation,
         scale,
       }))
+      const load = normalizeLoadNumber(rawLoad)
+      const localLoad = normalizeLoadNumber(rawLocalLoad)
       furniture[itemId.toString()] = {
         name_cn: String(nameZh ?? ''),
         name_en: String(nameEn ?? ''),
@@ -206,7 +211,27 @@ export const useGameDataStore = defineStore('gameData', () => {
         combinationColorPresets: combination
           ? normalizeCombinationColorPresets(combination.length, rawCombinationColors)
           : undefined,
+        load,
+        localLoad,
       }
+    }
+
+    // Fallback for legacy payloads where combination load/localLoad were omitted or 0.
+    for (const item of Object.values(furniture)) {
+      if (!item.combination?.length || (item.load && item.localLoad)) continue
+      let comboLoad = 0
+      let comboLocalLoad = 0
+      const seen = new Set<number>()
+      for (const member of item.combination) {
+        const target = furniture[member.itemId.toString()]
+        if (!target) continue
+        const unitLoad = target.load ?? 0
+        comboLoad += seen.has(member.itemId) ? repeatFurnitureLoad(unitLoad) : unitLoad
+        comboLocalLoad += target.localLoad ?? 0
+        seen.add(member.itemId)
+      }
+      if (!item.load) item.load = comboLoad
+      if (!item.localLoad) item.localLoad = comboLocalLoad
     }
 
     return { furniture, categories }
@@ -297,6 +322,14 @@ export const useGameDataStore = defineStore('gameData', () => {
     return furniture?.size ?? null
   }
 
+  function getFurnitureLoad(itemId: number): { load: number; localLoad: number } {
+    const furniture = getFurniture(itemId)
+    return {
+      load: furniture?.load ?? 0,
+      localLoad: furniture?.localLoad ?? 0,
+    }
+  }
+
   // 获取图标 URL（导出为 webp 格式）
   function getIconUrl(itemId: number): string {
     const furniture = getFurniture(itemId)
@@ -384,6 +417,7 @@ export const useGameDataStore = defineStore('gameData', () => {
     getFurnitureSelectionCategoryId,
     getFurnitureScaleRange,
     getFurnitureSize,
+    getFurnitureLoad,
     getIconUrl,
     getCategoryIconUrl,
     getFurnitureModelConfig,

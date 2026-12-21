@@ -200,6 +200,8 @@ export interface ScriptItem {
   scale: import('@/lib/sceneAnalysis/types').AnalysisVector3
   colors: Record<string, number>
   bounds: import('@/lib/sceneAnalysis/types').AnalysisBounds | null
+  load: number
+  localLoad: number
 }
 export interface CatalogCategory {
   id: number
@@ -221,6 +223,8 @@ export interface CatalogEntry {
   scaleRange: readonly [number, number] | null
   rotationAllowed: { x: boolean; y: boolean; z: boolean }
   colors: Record<string, number[]> | null
+  load: number
+  localLoad: number
   combination: boolean
   combinationColorPresets: number[] | null
 }
@@ -274,6 +278,20 @@ export interface SchemeValidationReport {
   conflictingColor: { instanceId: number; gameId: number }[]
   duplicates: number[][]
 }
+export interface LoadCandidateInput {
+  gameId: number
+  /** 世界空间坐标（world-z-up，cm）；省略时仅计入总负载，不计入局部区块网格。 */
+  position?: import('@/lib/sceneAnalysis/types').AnalysisVector3
+  count?: number
+}
+export interface SchemeLoadOptions {
+  schemeId?: string
+  items?: readonly LoadCandidateInput[]
+  mode?: import('@/lib/scheme/homeLoad').HomeLoadMode
+  abilityLevel?: number
+  topCells?: number
+  topSpecies?: number
+}
 export interface RenderPanel {
   label: string
   members?: string[]
@@ -315,6 +333,10 @@ export interface EditorHost {
   catalog(): CatalogEntry[]
   buildArea(): BuildAreaInfo
   validate(schemeId: string, options?: SchemeValidationOptions): SchemeValidationReport
+  load(
+    options?: SchemeLoadOptions,
+    language?: string
+  ): import('@/lib/scheme/homeLoad').HomeLoadReport
   /** Read the live 3D viewport camera without capturing an image or changing scene state. */
   camera(): import('@/lib/sceneAnalysis/images').ViewportCameraInfo | null
   render(

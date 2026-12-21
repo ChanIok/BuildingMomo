@@ -17,7 +17,6 @@ import {
 } from 'three'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
-import { useEditorGroups } from '@/composables/editor/useEditorGroups'
 import { invalidateScene } from '@/composables/viewport/useSceneInvalidate'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
 import {
@@ -27,8 +26,8 @@ import {
 import { createBoxMaterial } from '@nuan5-pro/render'
 import {
   ALIGN_REFERENCE_ITEM_COLOR,
-  convertColorToHex,
   DEFAULT_ITEM_COLOR,
+  getGroupColorHex,
   HOVER_ITEM_COLOR,
   SELECTED_ITEM_COLOR,
 } from '@/composables/renderer/shared/interactionColors'
@@ -80,7 +79,6 @@ function initializeInstanceColors(mesh: InstancedMesh, capacity: number) {
 export function useSlidePathRenderer() {
   const editorStore = useEditorStore()
   const uiStore = useUIStore()
-  const { getGroupColor } = useEditorGroups()
 
   const segmentGeometry = markRaw(new BoxGeometry(1, 1, 1))
   const pointGeometry = markRaw(new SphereGeometry(1, 16, 12))
@@ -100,6 +98,15 @@ export function useSlidePathRenderer() {
 
   let segmentIndexMap = new Map<number, SegmentEntry>()
   let pointIndexMap = new Map<number, PointEntry>()
+  let activeSlidePathIds = new Set<string>()
+  let lastSceneVersion = -1
+  let lastSchemeId: string | null = null
+  let lastRenderItemIds: ReadonlySet<string> | null = null
+  let lastSelectedSlidePathIds = new Set<string>()
+  let lastActivePointItemId: string | null = null
+  let lastActivePointIndex = -1
+  let lastSidebarHoveredSlidePath = false
+  let lastAlignRefSlidePathId: string | null = null
   let itemPreviewMatrices = new Map<string, Matrix4>()
   let pointPreview: PointPreview | null = null
   let hoveredHit: RaycastHit | null = null
@@ -186,8 +193,64 @@ export function useSlidePathRenderer() {
       return HOVER_ITEM_COLOR
     }
     if (selectedIds.has(item.internalId)) return SELECTED_ITEM_COLOR
-    if (item.groupId > 0) return convertColorToHex(getGroupColor(item.groupId))
+    if (item.groupId > 0) return getGroupColorHex(item.groupId)
     return DEFAULT_ITEM_COLOR
+  }
+
+  function snapshotColorState() {
+    const selectedIds = editorStore.activeScheme?.selectedItemIds.value
+    const nextSelected = new Set<string>()
+    if (selectedIds && selectedIds.size > 0 && activeSlidePathIds.size > 0) {
+      for (const id of activeSlidePathIds) {
+        if (selectedIds.has(id)) nextSelected.add(id)
+      }
+    }
+    lastSelectedSlidePathIds = nextSelected
+
+    const activePoint = uiStore.activeSlidePathPoint
+    if (activePoint && activeSlidePathIds.has(activePoint.itemId)) {
+      lastActivePointItemId = activePoint.itemId
+      lastActivePointIndex = activePoint.pointIndex
+    } else {
+      lastActivePointItemId = null
+      lastActivePointIndex = -1
+    }
+
+    lastSidebarHoveredSlidePath =
+      uiStore.sidebarHoveredGameId === SLIDE_PATH_GAME_ID && nextSelected.size > 0
+
+    const alignRefId = uiStore.alignReferenceItemId
+    lastAlignRefSlidePathId = alignRefId && activeSlidePathIds.has(alignRefId) ? alignRefId : null
+  }
+
+  function hasColorStateChanged(): boolean {
+    const selectedIds = editorStore.activeScheme?.selectedItemIds.value
+    let selectedCount = 0
+    if (selectedIds && selectedIds.size > 0) {
+      for (const id of activeSlidePathIds) {
+        if (selectedIds.has(id)) {
+          if (!lastSelectedSlidePathIds.has(id)) return true
+          selectedCount++
+        }
+      }
+    }
+    if (selectedCount !== lastSelectedSlidePathIds.size) return true
+
+    const activePoint = uiStore.activeSlidePathPoint
+    const nextPointItemId =
+      activePoint && activeSlidePathIds.has(activePoint.itemId) ? activePoint.itemId : null
+    const nextPointIndex = nextPointItemId ? activePoint!.pointIndex : -1
+    if (nextPointItemId !== lastActivePointItemId || nextPointIndex !== lastActivePointIndex) {
+      return true
+    }
+
+    const nextSidebarHovered =
+      uiStore.sidebarHoveredGameId === SLIDE_PATH_GAME_ID && selectedCount > 0
+    if (nextSidebarHovered !== lastSidebarHoveredSlidePath) return true
+
+    const alignRefId = uiStore.alignReferenceItemId
+    const nextAlignRefId = alignRefId && activeSlidePathIds.has(alignRefId) ? alignRefId : null
+    return nextAlignRefId !== lastAlignRefSlidePathId
   }
 
   // 节点颜色：正在编辑的节点用橙色，否则继承 segment 颜色或用默认浅灰
@@ -205,6 +268,7 @@ export function useSlidePathRenderer() {
   function rebuild() {
     if (isDisposed) return
 
+    const hadInstances = segmentIndexMap.size > 0 || pointIndexMap.size > 0
     const items = selectRenderItems(
       editorStore.activeScheme?.items.value ?? [],
       editorStore.renderItemIds ?? null
@@ -228,6 +292,7 @@ export function useSlidePathRenderer() {
 
     segmentIndexMap = new Map()
     pointIndexMap = new Map()
+    activeSlidePathIds = new Set()
     currentSegmentMesh.count = 0
     currentPointMesh.count = 0
 
@@ -235,6 +300,7 @@ export function useSlidePathRenderer() {
     let pointRenderIndex = 0
 
     for (const item of items) {
+      activeSlidePathIds.add(item.internalId)
       const renderItem = getPreviewItem(item)
       const points = getSlidePathScenePoints(renderItem)
 
@@ -275,6 +341,12 @@ export function useSlidePathRenderer() {
 
     currentSegmentMesh.count = segmentRenderIndex
     currentPointMesh.count = pointRenderIndex
+    snapshotColorState()
+
+    if (segmentRenderIndex === 0 && pointRenderIndex === 0 && !hadInstances) {
+      return
+    }
+
     currentSegmentMesh.instanceMatrix.needsUpdate = true
     currentPointMesh.instanceMatrix.needsUpdate = true
     if (currentSegmentMesh.instanceColor) currentSegmentMesh.instanceColor.needsUpdate = true
@@ -286,6 +358,7 @@ export function useSlidePathRenderer() {
   // 仅更新颜色：选中/hover/sidebar-hover 状态变化时调用，避免全量重建 matrix
   function updateAllColors() {
     if (isDisposed) return
+    if (segmentIndexMap.size === 0 && pointIndexMap.size === 0) return
 
     const itemsMap = editorStore.itemsMap
     const currentSegmentMesh = segmentMesh.value
@@ -315,6 +388,7 @@ export function useSlidePathRenderer() {
       if (currentPointMesh.instanceColor) currentPointMesh.instanceColor.needsUpdate = true
     }
 
+    snapshotColorState()
     invalidateScene()
   }
 
@@ -423,6 +497,10 @@ export function useSlidePathRenderer() {
 
   // Gizmo 拖拽时接收所有物品的新矩阵，过滤出飞花道物品后触发重建
   function updateItemWorldMatrices(idToWorldMatrixMap: Map<string, Matrix4>) {
+    if (activeSlidePathIds.size === 0 && itemPreviewMatrices.size === 0) {
+      return
+    }
+
     const nextMap = new Map<string, Matrix4>()
     for (const [id, matrix] of idToWorldMatrixMap.entries()) {
       const item = editorStore.itemsMap.get(id)
@@ -450,20 +528,63 @@ export function useSlidePathRenderer() {
     rebuild()
   }
 
-  // 方案切换或场景变更时全量重建；选区/sidebar hover/参照物变化时只刷颜色
+  // 方案切换或可见范围变更时同步重建；场景数据变更在事务记录 renderChanges 后按需重建
   watch(
-    [
-      () => editorStore.activeSchemeId,
-      () => editorStore.sceneVersion,
-      () => editorStore.renderItemIds,
-    ],
-    () => {
+    [() => editorStore.activeSchemeId, () => editorStore.renderItemIds],
+    ([schemeId, renderItemIds]) => {
       hoveredHit = null
+      lastSchemeId = schemeId
+      lastSceneVersion = editorStore.sceneVersion
+      lastRenderItemIds = renderItemIds ?? null
       rebuild()
     },
     {
       flush: 'sync',
       immediate: true,
+    }
+  )
+
+  watch(
+    () => editorStore.sceneVersion,
+    (sceneVersion) => {
+      const schemeId = editorStore.activeSchemeId
+      const normalizedRenderIds = editorStore.renderItemIds ?? null
+      if (
+        sceneVersion === lastSceneVersion &&
+        schemeId === lastSchemeId &&
+        normalizedRenderIds === lastRenderItemIds
+      ) {
+        return
+      }
+
+      hoveredHit = null
+      const canSkipEmptyRebuild =
+        activeSlidePathIds.size === 0 &&
+        schemeId !== null &&
+        schemeId === lastSchemeId &&
+        normalizedRenderIds === lastRenderItemIds &&
+        lastSceneVersion >= 0
+      if (canSkipEmptyRebuild) {
+        const changes = editorStore.getRenderChanges?.(schemeId, lastSceneVersion) ?? null
+        if (changes) {
+          let hasSlidePathChange = false
+          for (const item of changes.values()) {
+            if (item && isSlidePathItem(item)) {
+              hasSlidePathChange = true
+              break
+            }
+          }
+          if (!hasSlidePathChange) {
+            lastSceneVersion = sceneVersion
+            return
+          }
+        }
+      }
+
+      lastSchemeId = schemeId
+      lastSceneVersion = sceneVersion
+      lastRenderItemIds = normalizedRenderIds
+      rebuild()
     }
   )
 
@@ -474,7 +595,11 @@ export function useSlidePathRenderer() {
       () => uiStore.sidebarHoveredGameId,
       () => uiStore.alignReferenceItemId,
     ],
-    () => updateAllColors()
+    () => {
+      if (segmentIndexMap.size === 0 && pointIndexMap.size === 0) return
+      if (!hasColorStateChanged()) return
+      updateAllColors()
+    }
   )
 
   onUnmounted(() => {

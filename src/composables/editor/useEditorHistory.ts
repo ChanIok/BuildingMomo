@@ -187,7 +187,11 @@ export function useEditorHistory() {
 
     // [第②步]：执行副作用操作，修改目标方案里的内容或指针
     const result = execute()
-    const reconciled = reconcileCollectionOrigins(scheme.collectionTree.value, scheme.items.value)
+    const reconciled = reconcileCollectionOrigins(
+      scheme.collectionTree.value,
+      scheme.items.value,
+      scheme === activeScheme.value ? store.itemsMap : undefined
+    )
     if (reconciled !== scheme.collectionTree.value) {
       scheme.collectionTree.value = reconciled
       toast.info(t('groups.originCleared'))

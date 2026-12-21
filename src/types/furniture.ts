@@ -4,7 +4,7 @@
  * 原始家具条目：
  * [
  *   ItemID: number,
- *   [name_zh: string, name_en: string, icon_id: number, dim: [number, number, number], scale: [min, max], rot: [x, y], category_id: number, colors, combination, combination_colors]
+ *   [name_zh: string, name_en: string, icon_id: number, dim: [number, number, number], scale: [min, max], rot: [x, y], category_id: number, colors, combination, combination_colors, load?, local_load?]
  * ]
  */
 export interface FurnitureColorEntry {
@@ -46,6 +46,8 @@ export type RawFurnitureEntry = [
     colors: FurnitureColorConfig | null,
     combination: RawFurnitureCombinationMember[] | null,
     combination_colors: RawFurnitureCombinationColorPreset[] | null,
+    load?: number,
+    local_load?: number,
   ],
 ]
 
@@ -115,4 +117,8 @@ export interface FurnitureItem {
   combination?: FurnitureCombinationMember[]
   /** 该组合在游戏中定义的整组染色方案 */
   combinationColorPresets?: FurnitureCombinationColorPreset[]
+  /** 首件总负载增量（add_load；同种重复摆放单件为 Math.ceil(load / 2)） */
+  load?: number
+  /** 区块局部负载（local_block_load；同种重复摆放不折半） */
+  localLoad?: number
 }

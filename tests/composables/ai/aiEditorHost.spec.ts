@@ -660,3 +660,98 @@ it('never reuses a revision when a closed scheme ID is reopened', () => {
   const reopenedRevision = host.revision(originalId)
   expect(reopenedRevision).not.toBe(firstRevision)
 })
+
+it('calculates full-scheme load (including hidden/locked groups), expands combinations, and detects world mode', () => {
+  const { host, scheme } = setup()
+  const game = useGameDataStore()
+  game.furnitureCategories = {
+    1: { id: 1, name_cn: '建筑', name_en: 'Architecture', iconId: 1, parentId: null },
+  }
+  game.furnitureData = {
+    101: {
+      name_cn: '石柱',
+      name_en: 'Stone Pillar',
+      icon: '1',
+      size: [100, 100, 300],
+      scaleRange: [0.5, 2],
+      rotationAllowed: { x: true, y: true, z: true },
+      categoryId: 1,
+      load: 155,
+      localLoad: 8,
+    },
+    102: {
+      name_cn: '雕花灯',
+      name_en: 'Carved Lamp',
+      icon: '2',
+      size: [60, 60, 120],
+      scaleRange: [0.8, 1.2],
+      rotationAllowed: { x: false, y: false, z: true },
+      categoryId: 1,
+      load: 90,
+      localLoad: 5,
+    },
+    200: {
+      name_cn: '石柱组合',
+      name_en: 'Pillar Set',
+      icon: '3',
+      size: [300, 100, 300],
+      scaleRange: [1, 1],
+      rotationAllowed: { x: false, y: false, z: true },
+      categoryId: 1,
+      load: 233,
+      localLoad: 21,
+      combination: [
+        { itemId: 101, position: [-100, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+        { itemId: 101, position: [100, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+        { itemId: 102, position: [0, 0, 900], rotation: [0, 0, 0], scale: [1, 1, 1] },
+      ],
+    },
+  }
+
+  expect(host.catalog()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ gameId: 101, load: 155, localLoad: 8, combination: false }),
+      expect.objectContaining({ gameId: 200, load: 233, localLoad: 21, combination: true }),
+    ])
+  )
+
+  // Lock group 7: snapshot() hides locked items from editable list, while load() still counts them
+  scheme.items.value = [
+    makeAppItem({ internalId: 'a', instanceId: 1, gameId: 101, groupId: 7, x: 500, y: 200, z: 0 }),
+    makeAppItem({ internalId: 'b', instanceId: 2, gameId: 101, groupId: 0, x: 600, y: 200, z: 0 }),
+  ]
+  scheme.lockedGroupIds.value = new Set([7])
+
+  const islandReport = host.load({ schemeId: scheme.id, abilityLevel: 4 }, 'en')
+  expect(islandReport).toMatchObject({
+    mode: 'island',
+    scope: 'scheme',
+    abilityLevel: 4,
+    totalFurniture: 2,
+    hiddenOrLockedFurniture: 1,
+    totalLoad: 155 + 78,
+    maxTotalLoad: 400000,
+  })
+  expect(islandReport.topSpecies[0]?.name).toBe('Stone Pillar')
+  expect(islandReport.local?.peakAreaLoad).toBe(16)
+
+  // Expanding combination 200 alongside an existing 101 puts the two combo 101s at repeat cost (78 each)
+  // and places 102 at z = 900 cm (band 2) while 101s sit at z = 0 cm (band 1)
+  const candidateReport = host.load({
+    items: [
+      { gameId: 101, position: { x: 0, y: 0, z: 0 } },
+      { gameId: 200, position: { x: 0, y: 0, z: 0 } },
+    ],
+  })
+  expect(candidateReport.totalFurniture).toBe(4)
+  expect(candidateReport.totalLoad).toBe(155 + 78 + 78 + 90)
+  expect(candidateReport.local?.bands[0]?.peakAreaLoad).toBe(24) // 3 x 8 in band 1
+  expect(candidateReport.local?.bands[1]?.peakAreaLoad).toBe(5) // 1 x 5 in band 2
+
+  // WorldCraft save paths switch automatically to world mode (maxTotalLoad = 100,000, local = null)
+  scheme.filePath.value = 'WORLDBUILD_10001.json'
+  const worldReport = host.load({ schemeId: scheme.id })
+  expect(worldReport.mode).toBe('world')
+  expect(worldReport.maxTotalLoad).toBe(100000)
+  expect(worldReport.local).toBeNull()
+})

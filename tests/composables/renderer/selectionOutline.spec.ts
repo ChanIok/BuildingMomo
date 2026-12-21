@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BoxGeometry, Color, InstancedMesh, Matrix4, MeshBasicMaterial } from 'three'
+import { BoxGeometry, InstancedMesh, Matrix4, MeshBasicMaterial } from 'three'
 
 vi.mock('vue', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vue')>()),
@@ -24,31 +24,35 @@ describe('selection outline instance packing', () => {
 
     outline.reconcileMaskMeshes(meshes, null)
     expect(outline.maskScene.children).toHaveLength(0)
+    expect(outline.hovMaskScene.children).toHaveLength(0)
     outline.updateMasks(new Set(['selected']), new Set(['selected', 'hovered']), meshes, ids, null)
-    const mask = outline.maskScene.children[0] as InstancedMesh
-    expect(mask.count).toBe(2)
-    expect(mask.instanceMatrix.count).toBeLessThan(source.count)
-    expect(mask.instanceMatrix).not.toBe(source.instanceMatrix)
-    const color = new Color()
-    mask.getColorAt(0, color)
-    expect(color.toArray()).toEqual([1, 1, 0])
-    mask.getColorAt(1, color)
-    expect(color.toArray()).toEqual([0, 1, 0])
+    const selMask = outline.maskScene.children[0] as InstancedMesh
+    const hovMask = outline.hovMaskScene.children[0] as InstancedMesh
+    expect(selMask.count).toBe(1)
+    expect(hovMask.count).toBe(2)
+    expect(selMask.instanceMatrix.count).toBeLessThan(source.count)
+    expect(hovMask.instanceMatrix.count).toBeLessThan(source.count)
+    expect(selMask.instanceMatrix).not.toBe(source.instanceMatrix)
+    expect(hovMask.instanceMatrix).not.toBe(source.instanceMatrix)
 
     source.setMatrixAt(499, new Matrix4().makeTranslation(70, 80, 90))
     outline.updateMatrices(meshes, null)
     const matrix = new Matrix4()
-    mask.getMatrixAt(0, matrix)
+    selMask.getMatrixAt(0, matrix)
+    expect(matrix.elements.slice(12, 15)).toEqual([70, 80, 90])
+    hovMask.getMatrixAt(0, matrix)
     expect(matrix.elements.slice(12, 15)).toEqual([70, 80, 90])
 
     outline.updateMasks(new Set(), new Set(['hovered']), meshes, ids, null)
-    expect(outline.maskScene.children[0]).toBe(mask)
-    expect(mask.count).toBe(1)
-    mask.getMatrixAt(0, matrix)
+    expect(selMask.visible).toBe(false)
+    expect(selMask.count).toBe(0)
+    expect(outline.hovMaskScene.children[0]).toBe(hovMask)
+    expect(hovMask.count).toBe(1)
+    hovMask.getMatrixAt(0, matrix)
     expect(matrix.elements.slice(12, 15)).toEqual([40, 50, 60])
     outline.updateMasks(new Set(), null, meshes, ids, null)
-    expect(mask.visible).toBe(false)
-    expect(mask.count).toBe(0)
+    expect(hovMask.visible).toBe(false)
+    expect(hovMask.count).toBe(0)
     outline.dispose()
     source.geometry.dispose()
     material.dispose()

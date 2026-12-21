@@ -294,6 +294,7 @@ export function useHomeTerrain(
     errorPrefix: string
     waterLighting?: () => { mode: 'home' | 'studio'; minute: number }
     onLoaded: (scene: Object3D) => void
+    onDisposed?: () => void
   }): AssetSlot {
     const object = shallowRef<Object3D | null>(null)
     const error = shallowRef<string | null>(null)
@@ -308,6 +309,12 @@ export function useHomeTerrain(
           generation++
           controller.abort()
           controller = null
+        }
+        if (object.value) {
+          disposeTerrain(object.value)
+          object.value = null
+          config.onDisposed?.()
+          invalidateScene({ shadows: true })
         }
         error.value = null
         return
@@ -393,6 +400,10 @@ export function useHomeTerrain(
       baseBounds.value = box.isEmpty() ? null : markRaw(box)
       recomputeCombinedBounds()
     },
+    onDisposed: () => {
+      baseBounds.value = null
+      recomputeCombinedBounds()
+    },
   })
 
   const dockDefaultSlot = createAssetSlot({
@@ -401,6 +412,10 @@ export function useHomeTerrain(
     errorPrefix: 'Dock Default GLB',
     onLoaded: (scene) => {
       dockIndex.default = indexDockTheme(scene, 'dock-1')
+      syncDockVisibility()
+    },
+    onDisposed: () => {
+      dockIndex.default = createEmptyDockThemeEntry()
       syncDockVisibility()
     },
   })
@@ -412,6 +427,11 @@ export function useHomeTerrain(
     onLoaded: (scene) => {
       dockIndex.journey = indexDockTheme(scene, 'dock-2')
       dockIndex.prismatic = indexDockTheme(scene, 'dock-3')
+      syncDockVisibility()
+    },
+    onDisposed: () => {
+      dockIndex.journey = createEmptyDockThemeEntry()
+      dockIndex.prismatic = createEmptyDockThemeEntry()
       syncDockVisibility()
     },
   })

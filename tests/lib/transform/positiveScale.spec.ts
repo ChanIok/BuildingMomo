@@ -146,6 +146,14 @@ describe('useInstanceColor update ranges', () => {
       ['b', { meshKey: '1', localIndex: 1 }],
     ])
 
+    // Unchanged target RGB (already 0xffffff) must skip buffer dirtying and updateRanges.
+    const initialVersion = mesh.instanceColor!.version
+    colors.updateModelItems([itemA], meshMap, infoMap, null)
+    expect(mesh.instanceColor!.updateRanges).toHaveLength(0)
+    expect(mesh.instanceColor!.version).toBe(initialVersion)
+
+    // Mutating instance color to a differing RGB records a partial update range.
+    mesh.setColorAt(0, new Color(0xff0000))
     colors.updateModelItems([itemA], meshMap, infoMap, null)
     expect(mesh.instanceColor!.updateRanges).toHaveLength(1)
 
@@ -164,6 +172,7 @@ describe('useInstanceColor update ranges', () => {
     )
     expect(mesh.instanceColor!.updateRanges).toHaveLength(0)
 
+    mesh.setColorAt(0, new Color(0x00ff00))
     colors.updateModelItems([itemA], meshMap, infoMap, null)
     expect(mesh.instanceColor!.updateRanges).toHaveLength(1)
 

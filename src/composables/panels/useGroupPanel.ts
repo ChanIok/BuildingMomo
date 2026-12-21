@@ -33,34 +33,42 @@ export function useGroupPanel() {
     old?: PanelGroup
   ): PanelGroup {
     const scheme = store.activeScheme!
-    let selectedCount = 0,
-      selectableCount = 0,
-      selectedSelectableCount = 0
-    for (const member of members) {
-      if (scheme.selectedItemIds.value.has(member)) selectedCount++
-      if (store.isItemEditable(member)) {
-        selectableCount++
-        if (scheme.selectedItemIds.value.has(member)) selectedSelectableCount++
-      }
+    const hidden = store.effectiveHiddenGroupIds.has(id)
+    const ownHidden = scheme.hiddenGroupIds.value.has(id)
+    const locked = store.effectiveLockedGroupIds.has(id)
+    const ownLocked = scheme.lockedGroupIds.value.has(id)
+    const count = members.size
+    const selectableCount = !hidden && !locked ? count : 0
+    if (
+      old &&
+      old.id === id &&
+      old.name === name &&
+      old.count === count &&
+      old.selectableCount === selectableCount &&
+      old.hidden === hidden &&
+      old.ownHidden === ownHidden &&
+      old.locked === locked &&
+      old.ownLocked === ownLocked
+    ) {
+      return old
     }
-    const group = {
+    // 选择计数通过 getter 按需读取，避免选区变化触发整个 groups / rows 列表重建。
+    return {
       id,
       name,
-      count: members.size,
-      selectedCount,
+      count,
       selectableCount,
-      selectedSelectableCount,
-      hidden: store.effectiveHiddenGroupIds.has(id),
-      ownHidden: scheme.hiddenGroupIds.value.has(id),
-      locked: store.effectiveLockedGroupIds.has(id),
-      ownLocked: scheme.lockedGroupIds.value.has(id),
+      hidden,
+      ownHidden,
+      locked,
+      ownLocked,
+      get selectedCount() {
+        return store.selectedCountByGroup.get(id) ?? 0
+      },
+      get selectedSelectableCount() {
+        return selectableCount > 0 ? (store.selectedCountByGroup.get(id) ?? 0) : 0
+      },
     }
-    return old &&
-      Object.keys(group).every(
-        (key) => group[key as keyof PanelGroup] === old[key as keyof PanelGroup]
-      )
-      ? old
-      : group
   }
   const groups = computed<PanelGroup[]>((previous) => {
     if (!store.activeScheme) return []

@@ -100,37 +100,72 @@ export function buildTransactionByRef(params: {
   const ops: EditorOperation[] = []
 
   // 1. 检查家具变更（最耗时的重头戏）
-  // 建立前后字典以便通过家具有没有增减 ID 来判定情况
-  const beforeMap = new Map(before.items.map((item) => [item.internalId, item]))
-  const afterMap = new Map(after.items.map((item) => [item.internalId, item]))
-
   const changes: PatchItemChange[] = []
+  const addedItems: AppItem[] = []
   const removedItems: AppItem[] = []
 
-  // 2.1 遍历操作前的东西
-  for (const [id, beforeItem] of beforeMap) {
-    const afterItem = afterMap.get(id)
-    if (!afterItem) {
-      // 在“后”里找不到这ID了，代表用户刚才操作是把它给删了！
-      removedItems.push(structuredClone(beforeItem))
-      continue
+  if (before.items !== after.items) {
+    let handledInPlace = false
+    if (before.items.length === after.items.length) {
+      handledInPlace = true
+      const beforeItems = before.items
+      const afterItems = after.items
+      for (let i = 0; i < beforeItems.length; i++) {
+        const beforeItem = beforeItems[i]!
+        const afterItem = afterItems[i]!
+        if (beforeItem === afterItem) continue
+        if (beforeItem.internalId !== afterItem.internalId) {
+          handledInPlace = false
+          changes.length = 0
+          break
+        }
+        changes.push({
+          itemId: beforeItem.internalId,
+          before: structuredClone(beforeItem),
+          after: structuredClone(afterItem),
+        })
+      }
     }
-    // 💡 重点：如果引用不同，说明它被修改了（它移动了位置、被倒了颜色什么的）
-    // 才真正意义上地执行深层拷贝（以便在历史里冰封它被修改前和修改后的详细参数）
-    if (beforeItem !== afterItem) {
-      changes.push({
-        itemId: id,
-        before: structuredClone(beforeItem),
-        after: structuredClone(afterItem),
-      })
-    }
-  }
 
-  // 2.2 找新增了什么东西：遍历“后”的东西查它是否原本并不存在
-  const addedItems: AppItem[] = []
-  for (const afterItem of after.items) {
-    if (!beforeMap.has(afterItem.internalId)) {
-      addedItems.push(structuredClone(afterItem))
+    if (!handledInPlace) {
+      // 长度变化或顺序重排时回退到按 ID 映射的通用路径
+      const beforeMap = new Map<string, AppItem>()
+      for (let i = 0; i < before.items.length; i++) {
+        const item = before.items[i]!
+        beforeMap.set(item.internalId, item)
+      }
+      const afterMap = new Map<string, AppItem>()
+      for (let i = 0; i < after.items.length; i++) {
+        const item = after.items[i]!
+        afterMap.set(item.internalId, item)
+      }
+
+      // 2.1 遍历操作前的东西
+      for (const [id, beforeItem] of beforeMap) {
+        const afterItem = afterMap.get(id)
+        if (!afterItem) {
+          // 在“后”里找不到这ID了，代表用户刚才操作是把它给删了！
+          removedItems.push(structuredClone(beforeItem))
+          continue
+        }
+        // 💡 重点：如果引用不同，说明它被修改了（它移动了位置、被倒了颜色什么的）
+        // 才真正意义上地执行深层拷贝（以便在历史里冰封它被修改前和修改后的详细参数）
+        if (beforeItem !== afterItem) {
+          changes.push({
+            itemId: id,
+            before: structuredClone(beforeItem),
+            after: structuredClone(afterItem),
+          })
+        }
+      }
+
+      // 2.2 找新增了什么东西：遍历“后”的东西查它是否原本并不存在
+      for (let i = 0; i < after.items.length; i++) {
+        const afterItem = after.items[i]!
+        if (!beforeMap.has(afterItem.internalId)) {
+          addedItems.push(structuredClone(afterItem))
+        }
+      }
     }
   }
 

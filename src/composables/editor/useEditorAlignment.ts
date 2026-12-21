@@ -60,7 +60,7 @@ export function useEditorAlignment() {
     const scheme = activeScheme.value
     if (!scheme) return null
 
-    const reference = resolveSelectionReference(scheme, selectedIds)
+    const reference = resolveSelectionReference(scheme, selectedIds, store.collectionIndices)
     return reference
       ? {
           groupId: reference.kind === 'group' ? reference.id : null,
@@ -131,12 +131,23 @@ export function useEditorAlignment() {
    */
   function buildAlignUnits(selectedIds: Set<string>): AlignUnit[] {
     const scheme = activeScheme.value
-    if (scheme && resolveSelectionReference(scheme, selectedIds)?.kind === 'collection') {
+    const entries = scheme?.selectedEntries.value
+    if (
+      scheme &&
+      entries?.length === 1 &&
+      entries[0]!.kind === 'collection' &&
+      resolveSelectionReference(scheme, selectedIds, store.collectionIndices)?.kind === 'collection'
+    ) {
+      const items: AppItem[] = []
+      for (const id of selectedIds) {
+        const item = store.itemsMap.get(id)
+        if (item) items.push(item)
+      }
       return [
         {
           type: 'collection',
           groupId: null,
-          items: scheme.items.value.filter((item) => selectedIds.has(item.internalId)),
+          items,
         },
       ]
     }
@@ -178,9 +189,13 @@ export function useEditorAlignment() {
   const distributionUnits = computed(() => {
     const scheme = activeScheme.value
     if (!scheme) return []
-    const selectedIds = new Set(
-      [...scheme.selectedItemIds.value].filter((id) => store.isItemEditable(id))
-    )
+    const rawIds = scheme.selectedItemIds.value
+    if (rawIds.size < 3) return []
+    const selectedIds = new Set<string>()
+    for (const id of rawIds) {
+      if (store.isItemEditable(id)) selectedIds.add(id)
+    }
+    if (selectedIds.size < 3) return []
     const units = buildAlignUnits(selectedIds)
     const onlyUnit = units.length === 1 ? units[0] : undefined
     if (onlyUnit?.type === 'group') {

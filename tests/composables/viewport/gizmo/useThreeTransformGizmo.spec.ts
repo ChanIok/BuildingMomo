@@ -343,4 +343,60 @@ describe('useThreeTransformGizmo 拖拽提交', () => {
       else (globalThis as any).window = originalWindow
     }
   })
+
+  it('caps handleGizmoChange to at most once per animation frame across multi-frame pointer bursts', () => {
+    let nextRafId = 1
+    const rafCallbacks = new Map<number, FrameRequestCallback>()
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      rafCallbacks.set(id, cb)
+      return id
+    })
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      rafCallbacks.delete(id)
+    })
+
+    const flushOneFrame = () => {
+      const batch = [...rafCallbacks.entries()]
+      rafCallbacks.clear()
+      for (const [, cb] of batch) cb(16)
+    }
+
+    try {
+      const fixture = gizmoFixture()
+      fixture.gizmo.handleGizmoMouseDown()
+
+      // Frame 0: first event runs immediately (0 latency); burst events in same frame queue.
+      fixture.pivot.position.x = -150
+      fixture.gizmo.handleGizmoChange()
+      fixture.pivot.position.x = -140
+      fixture.gizmo.handleGizmoChange()
+      fixture.pivot.position.x = -130
+      fixture.gizmo.handleGizmoChange()
+      expect(fixture.previews).toHaveLength(1)
+
+      // Frame 1: trailing flush executes once AND re-arms cooldown so another event in Frame 1 queues.
+      flushOneFrame()
+      expect(fixture.previews).toHaveLength(2)
+      near(fixture.previews.at(-1)!.matrices.get('m')!.elements[12]!, -130)
+
+      fixture.pivot.position.x = -125
+      fixture.gizmo.handleGizmoChange()
+      expect(fixture.previews).toHaveLength(2)
+
+      // Frame 2: queued event executes once.
+      flushOneFrame()
+      expect(fixture.previews).toHaveLength(3)
+      near(fixture.previews.at(-1)!.matrices.get('m')!.elements[12]!, -125)
+
+      // Frame 3: idle cooldown drains without running again.
+      flushOneFrame()
+      expect(fixture.previews).toHaveLength(3)
+      expect(rafCallbacks.size).toBe(0)
+
+      fixture.gizmo.handleGizmoMouseUp()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

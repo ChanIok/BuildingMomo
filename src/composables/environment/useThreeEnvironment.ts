@@ -4,6 +4,7 @@ import {
   HemisphereLight,
   LightProbe,
   PMREMGenerator,
+  Texture,
   Vector3,
   type InstancedMesh,
   type Material,
@@ -37,7 +38,9 @@ import { homeOutputUniforms, resetHomeDistanceTint, updateHomeOutput } from './h
 import { preparePmrem } from './preparePmrem'
 
 interface EnvironmentEntry {
-  target: WebGLRenderTarget
+  target: WebGLRenderTarget | null
+  texture: Texture
+  hasPmrem: boolean
 }
 
 const WHITE = [1, 1, 1] as const
@@ -66,10 +69,12 @@ export interface SceneEnvironmentOptions {
   prepareObject?: (root: Object3D, stale: () => boolean) => Promise<boolean>
   /** When true, WebGPU owns shadow frustum fitting so Three's WebGL2 shadow-bounds traversal is skipped. */
   isWebGpuActive?: () => boolean
+  /** When true (active or pending WebGPU backend), skip allocating WebGL2 PMREM cubemaps and supply raw HDR directly. */
+  isWebGpuPreferred?: () => boolean
 }
 
-/** One canvas owns its lights and two static PMREM targets. Source HDRI is
- * filtered once; manual TOD updates colours/SH, never a scene capture or clock. */
+/** One canvas owns its lights and environment targets. Source HDRI is loaded once;
+ * WebGL2 builds PMREM lazily on demand while WebGPU consumes the raw HDR directly. */
 export function createSceneEnvironment(
   renderer: WebGLRenderer,
   scene: Scene,
@@ -77,8 +82,23 @@ export function createSceneEnvironment(
   _shadingQuality: ShadingQuality = 'original',
   options?: SceneEnvironmentOptions
 ) {
-  let generator = new PMREMGenerator(renderer)
+  let generator: PMREMGenerator | null = null
   const cache = new Map<string, EnvironmentEntry>()
+
+  function ensureGenerator(): PMREMGenerator {
+    return (generator ??= new PMREMGenerator(renderer))
+  }
+
+  function isWebGpuPreferred(): boolean {
+    return Boolean(options?.isWebGpuPreferred?.() ?? options?.isWebGpuActive?.())
+  }
+
+  function releaseCpuTextureData(texture: Texture) {
+    const img = texture.image as { data?: unknown } | null | undefined
+    if (img && typeof img === 'object' && 'data' in img) {
+      img.data = null
+    }
+  }
   const sun = new DirectionalLight()
   const hemisphere = new HemisphereLight()
   const probe = new LightProbe()
@@ -133,15 +153,35 @@ export function createSceneEnvironment(
   }
 
   function ensureHomePmrem(): Promise<void> {
-    if (cache.has('home') || homeFailed) return Promise.resolve()
+    if (homeFailed) return Promise.resolve()
+    const wantPmrem = !isWebGpuPreferred()
+    const existing = cache.get('home')
+    if (existing) {
+      if (existing.hasPmrem === wantPmrem) return Promise.resolve()
+      disposeEntry(existing)
+      cache.delete('home')
+      homeLoading = undefined
+      homeSyncStarted = false
+    }
     if (!homeLoading) {
       const version = generation
-      const owner = generator
       homeLoading = new HDRLoader()
         .loadAsync(homeEnvironmentAsset)
         .then(async (texture) => {
+          if (disposed || version !== generation) {
+            texture.dispose()
+            releaseCpuTextureData(texture)
+            return
+          }
+
+          if (!wantPmrem) {
+            texture.generateMipmaps = true
+            cache.set('home', { target: null, texture, hasPmrem: false })
+            return
+          }
+
           try {
-            if (disposed || version !== generation) return
+            const owner = ensureGenerator()
             const target = await preparePmrem(
               renderer,
               owner,
@@ -152,13 +192,12 @@ export function createSceneEnvironment(
               if (disposed || version !== generation) {
                 target.dispose()
               } else {
-                texture.generateMipmaps = true
-                target.texture.userData.equirectSource = texture
-                cache.set('home', { target })
+                cache.set('home', { target, texture: target.texture, hasPmrem: true })
               }
             }
           } finally {
             texture.dispose()
+            releaseCpuTextureData(texture)
           }
         })
         .catch((error) => {
@@ -181,7 +220,12 @@ export function createSceneEnvironment(
   }
 
   function disposeEntry(entry: EnvironmentEntry) {
-    entry.target.dispose()
+    if (entry.target) {
+      entry.target.dispose()
+    } else {
+      entry.texture.dispose()
+      releaseCpuTextureData(entry.texture)
+    }
   }
 
   function positionLight() {
@@ -215,9 +259,9 @@ export function createSceneEnvironment(
     const depthSpan = Math.max(1000, camera.far - camera.near)
     const texelSize =
       Math.hypot(camera.right - camera.left, camera.top - camera.bottom) / (Math.SQRT2 * shadowSize)
-    sun.shadow.normalBias = Math.min(14, Math.max(3, texelSize * 0.95))
+    sun.shadow.normalBias = Math.min(42, Math.max(3, texelSize * 1.1))
     sun.shadow.bias = -Math.min(
-      0.0005,
+      0.0008,
       Math.max(0.00008, Math.max(10, texelSize * 1.25) / depthSpan)
     )
     camera.updateProjectionMatrix()
@@ -228,7 +272,9 @@ export function createSceneEnvironment(
   function update(nextMode: 'studio' | 'home', minute: number) {
     mode = nextMode === 'home' && homeFailed ? 'studio' : nextMode
     sample = mode === 'home' ? sampleHomeTod(minute) : null
-    const selection = sample ? `home:${sample.minute}` : 'studio'
+    const wantPmrem = !isWebGpuPreferred()
+    const pmremTag = wantPmrem ? 'pmrem' : 'raw'
+    const selection = sample ? `home:${sample.minute}:${pmremTag}` : `studio:${pmremTag}`
     if (selection === selectedKey) return
     const key = sample ? 'home' : 'studio'
     homeSky.root.visible = sample !== null
@@ -248,11 +294,20 @@ export function createSceneEnvironment(
       renderer.toneMappingExposure = previous.exposure
     }
     let entry = cache.get(key)
+    if (entry && entry.hasPmrem !== wantPmrem) {
+      disposeEntry(entry)
+      cache.delete(key)
+      entry = undefined
+      if (key === 'home') {
+        homeLoading = undefined
+        homeSyncStarted = false
+      }
+    }
     if (!entry) {
       if (sample && !homeSyncStarted) {
         homeSyncStarted = true
         const version = generation
-        // Apply the PMREM environment as soon as it finishes so GPU preparation
+        // Apply the environment as soon as it finishes so GPU preparation
         // for furniture, terrain, grass, and sky compiles once with the final env.
         const pmremReady = ensureHomePmrem()
           .catch((error) => {
@@ -289,17 +344,23 @@ export function createSceneEnvironment(
             }
           })
       } else if (!sample) {
-        const room = new RoomEnvironment()
-        try {
-          entry = { target: generator.fromScene(room) }
-        } finally {
-          room.dispose()
+        if (!wantPmrem) {
+          // WebGPU synthesizes its own studio cubemap when scene.environment has no equirect image.
+          entry = { target: null, texture: new Texture(), hasPmrem: false }
+        } else {
+          const room = new RoomEnvironment()
+          try {
+            const target = ensureGenerator().fromScene(room)
+            entry = { target, texture: target.texture, hasPmrem: true }
+          } finally {
+            room.dispose()
+          }
         }
       }
     }
     if (entry) cache.set(key, entry)
     selectedKey = selection
-    scene.environment = entry?.target.texture ?? null
+    scene.environment = entry?.texture ?? null
     scene.background = sample ? null : previous.background
     if (sample) {
       // CUE4Parse HDR direction -> UE=(Z,-X,Y) -> world=(Z,X,Y).
@@ -426,7 +487,13 @@ export function createSceneEnvironment(
     prepare,
     isEnvironmentReady() {
       if (disposed) return true
-      return mode === 'studio' || homeFailed || (cache.has('home') && scene.environment !== null)
+      const wantPmrem = !isWebGpuPreferred()
+      const homeEntry = cache.get('home')
+      return (
+        mode === 'studio' ||
+        homeFailed ||
+        (Boolean(homeEntry && homeEntry.hasPmrem === wantPmrem) && scene.environment !== null)
+      )
     },
     reset() {
       generation++
@@ -436,8 +503,8 @@ export function createSceneEnvironment(
       homeFailed = false
       for (const entry of cache.values()) disposeEntry(entry)
       cache.clear()
-      generator.dispose()
-      generator = new PMREMGenerator(renderer)
+      generator?.dispose()
+      generator = null
     },
     setShadowsEnabled(enabled: boolean) {
       if (renderer.shadowMap.enabled === enabled) return
@@ -520,7 +587,8 @@ export function createSceneEnvironment(
       setEnvironmentDiffuseWeight(renderer, 1)
       for (const entry of cache.values()) disposeEntry(entry)
       cache.clear()
-      generator.dispose()
+      generator?.dispose()
+      generator = null
     },
   }
 }

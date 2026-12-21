@@ -526,3 +526,69 @@ it('selects logical rows far beyond the mounted viewport in one history step', (
   group(3, { shiftKey: true })
   expect(ids()).toEqual(['item-1', 'item-2', 'item-3'])
 })
+
+it('keeps structural groups and directory rows referentially stable across select, switch, and deselect', () => {
+  const { scheme, groups, directory, selection, group, collection } = setup(true)
+  const initialGroups = groups.value
+  const initialGroupRefs = [...groups.value]
+  const initialRows = directory.rows.value
+  const initialRowRefs = [...directory.rows.value]
+
+  const assertStructureStable = () => {
+    expect(groups.value).toBe(initialGroups)
+    expect(groups.value).toHaveLength(initialGroupRefs.length)
+    for (let i = 0; i < initialGroupRefs.length; i++) {
+      expect(groups.value[i]).toBe(initialGroupRefs[i])
+    }
+    expect(directory.rows.value).toBe(initialRows)
+    expect(directory.rows.value).toHaveLength(initialRowRefs.length)
+    for (let i = 0; i < initialRowRefs.length; i++) {
+      expect(directory.rows.value[i]).toBe(initialRowRefs[i])
+    }
+  }
+
+  // 1. 画布单选整组与部分组
+  useEditorSelection().updateSelection(['g1-a'], false, { skipGroupExpansion: true })
+  assertStructureStable()
+  expect(groups.value.find((g) => g.id === 1)?.selectedCount).toBe(1)
+  expect(selection.selectionState({ kind: 'group', id: 1 })).toBe('partial')
+  expect(selection.selectionCoverage({ kind: 'collection', id: 'a' })).toEqual({
+    selected: 1,
+    total: 3,
+  })
+  expect(selection.selectionPresentation({ kind: 'collection', id: 'a' })).toBe('contains')
+
+  // 2. 切换为完整选中集合
+  collection('a')
+  assertStructureStable()
+  expect(groups.value.find((g) => g.id === 1)?.selectedCount).toBe(2)
+  expect(groups.value.find((g) => g.id === 2)?.selectedCount).toBe(1)
+  expect(selection.selectionCoverage({ kind: 'collection', id: 'a' })).toEqual({
+    selected: 3,
+    total: 3,
+  })
+  expect(selection.selectionPresentation({ kind: 'collection', id: 'a' })).toBe('selected')
+  expect(selection.selectionPresentation({ kind: 'group', id: 1 })).toBe('covered')
+
+  // 3. 切换为其它组，并叠加散件
+  group(3)
+  useEditorSelection().updateSelection(['loose'], true)
+  assertStructureStable()
+  expect(groups.value.find((g) => g.id === 1)?.selectedCount).toBe(0)
+  expect(groups.value.find((g) => g.id === 3)?.selectedCount).toBe(1)
+  expect(selection.entries.value).toEqual([
+    { kind: 'group', id: 3 },
+    { kind: 'ungrouped', id: 0 },
+  ])
+
+  // 4. 取消选择
+  useEditorSelection().clearSelection()
+  assertStructureStable()
+  expect(scheme.selectedItemIds.value.size).toBe(0)
+  expect(groups.value.every((g) => g.selectedCount === 0)).toBe(true)
+  expect(selection.entries.value).toEqual([])
+  expect(selection.selectionCoverage({ kind: 'collection', id: 'a' })).toEqual({
+    selected: 0,
+    total: 3,
+  })
+})

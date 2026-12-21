@@ -9,15 +9,20 @@ import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useValidationStore } from '@/stores/validationStore'
 import { workerApi } from '@/workers/client'
-import type { HomeScheme } from '@/types/editor'
+import type { AppItem, HomeScheme } from '@/types/editor'
 import type {
   WorkspaceSnapshot,
   HomeSchemeSnapshot,
   WorkspaceCollectionViewState,
+  WorkspaceSelectionState,
   WorkspaceSchemeData,
+  WorkspaceSchemePatch,
 } from '@/types/persistence'
 
 const CURRENT_VERSION = 2
+
+/** 单次增量补丁上限；超过时回退全量 schemeData，避免超大补丁与全量相比无优势。 */
+const MAX_SCHEME_PATCH_ITEMS = 4096
 
 /** localStorage 快路径标记：有 tab 时为 true，App 启动时据此决定是否读取 IndexedDB */
 const SESSION_MARKER_KEY = 'has_unsaved_session'
@@ -53,7 +58,45 @@ export function useWorkspaceWorker() {
   let contentPending = false
   let immediatePending = false
   const pendingViewStates = new Set<string>()
+  const pendingSelectionStates = new Set<string>()
   const syncedContent = new Map<string, WorkspaceSchemeData>()
+  const syncedSceneVersions = new Map<string, number>()
+  let lastSyncedActiveSchemeId: string | null = null
+
+  function resetSyncedState() {
+    syncedContent.clear()
+    syncedSceneVersions.clear()
+    lastSyncedActiveSchemeId = null
+  }
+
+  function sameMapEntries<K, V>(
+    a: ReadonlyMap<K, V> | undefined,
+    b: ReadonlyMap<K, V> | undefined
+  ): boolean {
+    if (a === b) return true
+    if (!a || !b || a.size !== b.size) return false
+    for (const [key, value] of a) {
+      if (!b.has(key) || b.get(key) !== value) return false
+    }
+    return true
+  }
+
+  function hasNonItemContentChange(
+    data: WorkspaceSchemeData,
+    previous: WorkspaceSchemeData
+  ): boolean {
+    for (const key of Object.keys(data) as (keyof WorkspaceSchemeData)[]) {
+      if (key === 'items' || key === 'collapsedCollectionIds' || key === 'selectedItemIds') {
+        continue
+      }
+      if (key === 'groupOrigins') {
+        if (!sameMapEntries(data.groupOrigins, previous.groupOrigins)) return true
+        continue
+      }
+      if (data[key] !== previous[key]) return true
+    }
+    return false
+  }
 
   function schemeContent(scheme: HomeScheme): WorkspaceSchemeData {
     return {
@@ -91,9 +134,16 @@ export function useWorkspaceWorker() {
           : []
       }
     )
+    const selectionStates = [...pendingSelectionStates].flatMap<WorkspaceSelectionState>((id) => {
+      const scheme = editorStore.getSchemeById(id)
+      return scheme ? [{ id, selectedItemIds: new Set(scheme.selectedItemIds.value) }] : []
+    })
     contentPending = false
     immediatePending = false
     pendingViewStates.clear()
+    pendingSelectionStates.clear()
+
+    if (!includeContent && !collectionViewStates.length && !selectionStates.length) return
 
     // 0. 更新轻量级标记
     updateSessionMarker()
@@ -112,41 +162,104 @@ export function useWorkspaceWorker() {
       })),
     }
 
-    // 2. 当前方案保留原有同步行为；后台方案只在内容引用变化时发送。
-    // 引用比较沿用不可变编辑契约，折叠状态继续走轻量通道。
-    const activeSchemeId = editorStore.activeScheme?.id
-    const schemeData = includeContent
-      ? editorStore.schemes.map(schemeContent).filter((data) => {
-          const previous = syncedContent.get(data.id)
-          return (
-            data.id === activeSchemeId ||
-            !previous ||
-            (Object.keys(data) as (keyof WorkspaceSchemeData)[]).some(
-              (key) => key !== 'collapsedCollectionIds' && data[key] !== previous[key]
-            )
-          )
-        })
-      : undefined
+    // 2. 构建增量补丁或全量方案数据：
+    // 当前方案若已同步且仅有有界家具变更（如变换、染色、增删），改发 schemePatches 避免主线程 structuredClone 全量 items；
+    // 首次同步、非家具结构变化、超大改动或无事务的裸 triggerSceneUpdate 仍安全回退全量 schemeData。
+    const activeSchemeId = editorStore.activeScheme?.id ?? null
+    const currentSceneVersion = editorStore.sceneVersion
+    const schemeDataList: WorkspaceSchemeData[] = []
+    const schemePatchList: WorkspaceSchemePatch[] = []
+    const syncedSnapshots: WorkspaceSchemeData[] = []
+
+    if (includeContent) {
+      for (const scheme of editorStore.schemes) {
+        const data = schemeContent(scheme)
+        const previous = syncedContent.get(data.id)
+        const nonItemChanged = !previous || hasNonItemContentChange(data, previous)
+        const itemsChanged = !previous || data.items !== previous.items
+
+        if (data.id === activeSchemeId) {
+          if (nonItemChanged) {
+            schemeDataList.push(data)
+            syncedSnapshots.push(data)
+            continue
+          }
+
+          const lastVersion = syncedSceneVersions.get(data.id)
+          const changes =
+            lastVersion !== undefined ? editorStore.getRenderChanges(data.id, lastVersion) : null
+
+          if (changes !== null && changes.size > 0 && changes.size <= MAX_SCHEME_PATCH_ITEMS) {
+            const upserts: AppItem[] = []
+            const removals: string[] = []
+            for (const [itemId, item] of changes) {
+              if (item === null) removals.push(itemId)
+              else upserts.push(toRaw(item))
+            }
+            schemePatchList.push({
+              id: data.id,
+              upserts,
+              removals,
+              lastModified: Date.now(),
+            })
+            syncedSnapshots.push(data)
+            continue
+          }
+
+          // 方案内容未变且未发生无事务场景刷新（或刚切回已同步方案），无需重复下发全量 items。
+          if (
+            !itemsChanged &&
+            ((changes !== null && changes.size === 0) || data.id !== lastSyncedActiveSchemeId)
+          ) {
+            continue
+          }
+
+          schemeDataList.push(data)
+          syncedSnapshots.push(data)
+          continue
+        }
+
+        if (nonItemChanged || itemsChanged) {
+          schemeDataList.push(data)
+          syncedSnapshots.push(data)
+        }
+      }
+    }
+
+    const schemeData = schemeDataList.length ? schemeDataList : undefined
+    const schemePatches = schemePatchList.length ? schemePatchList : undefined
 
     try {
       // 3. 发送统一指令
       const result = await workerApi.updateState({
         meta,
         schemeData,
-        collectionViewStates:
-          !includeContent || collectionViewStates.length ? collectionViewStates : undefined,
+        schemePatches,
+        collectionViewStates: collectionViewStates.length ? collectionViewStates : undefined,
+        selectionStates: selectionStates.length ? selectionStates : undefined,
         immediate,
       })
-      for (const data of schemeData ?? []) syncedContent.set(data.id, data)
-      for (const id of syncedContent.keys())
-        if (!editorStore.getSchemeById(id)) syncedContent.delete(id)
+
+      if (includeContent) {
+        for (const data of syncedSnapshots) syncedContent.set(data.id, data)
+        if (activeSchemeId && syncedContent.has(activeSchemeId)) {
+          syncedSceneVersions.set(activeSchemeId, currentSceneVersion)
+        }
+        lastSyncedActiveSchemeId = activeSchemeId
+        for (const id of syncedContent.keys()) {
+          if (!editorStore.getSchemeById(id)) {
+            syncedContent.delete(id)
+            syncedSceneVersions.delete(id)
+          }
+        }
+      }
 
       if (unlockedCorruptGuard) {
         await syncSettings()
       }
 
       // 4. 更新验证状态 (如果有)
-      if (result.validation && editorStore.activeScheme?.id === activeSchemeId) {
+      if (result.validation && (editorStore.activeScheme?.id ?? null) === activeSchemeId) {
         validationStore.setValidationResults(result.validation)
       }
     } catch (error) {
@@ -243,6 +356,7 @@ export function useWorkspaceWorker() {
     if (!isMonitoring.value) return
     cleanupFns.forEach((fn) => fn())
     cleanupFns.length = 0
+    resetSyncedState()
     isMonitoring.value = false
   }
 
@@ -295,11 +409,10 @@ export function useWorkspaceWorker() {
     )
     cleanupFns.push(unwatchStructure)
 
-    // 2b. 内容性变化 (Scene, Selection) -> 延迟保存 (Worker 端保持 2s 节流)
+    // 2b. 内容性变化 (Scene, Restrictions, CollectionTree) -> 延迟保存 (Worker 端保持 2s 节流)
     const unwatchContent = watch(
       [
         () => editorStore.workspaceVersion,
-        () => editorStore.selectionVersion,
         () => editorStore.activeScheme?.hiddenGroupIds.value,
         () => editorStore.activeScheme?.lockedGroupIds.value,
         () => editorStore.activeScheme?.collectionTree.value,
@@ -311,6 +424,20 @@ export function useWorkspaceWorker() {
       }
     )
     cleanupFns.push(unwatchContent)
+
+    // 选区变化走轻量通道，避免主线程反复 structuredClone 全量物品并触发全量校验。
+    cleanupFns.push(
+      watch(
+        [() => editorStore.selectionVersion, () => editorStore.activeScheme?.selectedItemIds.value],
+        () => {
+          const scheme = editorStore.activeScheme
+          if (!scheme) return
+          pendingSelectionStates.add(scheme.id)
+          scheduleSync(false)
+        },
+        { flush: 'sync' }
+      )
+    )
 
     cleanupFns.push(
       watch(
@@ -415,6 +542,7 @@ export function useWorkspaceWorker() {
     })
 
     editorStore.schemes = restoredSchemes
+    resetSyncedState()
 
     tabStore.tabs = snapshot.tab.tabs
     tabStore.activeTabId = snapshot.tab.activeTabId

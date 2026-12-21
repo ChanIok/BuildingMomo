@@ -70,6 +70,7 @@ await api.render([{ items: vars.selected, label: '选区' }])
 | `api.catalog(filter)`                | 按名称、分类、gameId 与分页查询目录，含染色与规则信息         |
 | `api.buildArea()`                    | 世界空间可建造多边形、Z 范围与单组上限                        |
 | `api.validate(schemeId?, options?)`  | 实时校验越界、缩放、染色、重复及可选的旋转/50组上限           |
+| `api.load(target?, options?)`        | 计算方案或候选列表的总负载与 40×40×4 层 5×5 局部区块负载      |
 | `api.edit(items)`                    | 把改过字段（含染色）的家具数组写回场景，一次调用一笔事务      |
 | `api.place(items, schemeId?)`        | 按 gameId 与世界坐标新增家具（支持染色/组合预设），返回新引用 |
 | `api.remove(items)`                  | 删除给定家具数组，一次调用一笔正式事务                        |

@@ -3,6 +3,7 @@ import {
   convertPositionWorkingToGlobal,
 } from '../transform/coordinateTransform'
 import { isPointInBuildArea } from '../scheme/schemeValidation'
+import { computeSpeciesTotalLoad, resolveHomeLoadCellFromWorldPos } from '../scheme/homeLoad'
 import type { AnalysisItem, AnalysisVector3 } from '../sceneAnalysis/types'
 import type { BuildAreaInfo } from './types'
 
@@ -172,6 +173,25 @@ export const scriptMath = {
     if (!buildArea || !buildArea.zRange || !Array.isArray(buildArea.polygons))
       throw new Error('buildArea must come from api.buildArea()')
     return isPointInBuildArea(point, buildArea)
+  },
+  speciesLoad(unitLoad: number, count = 1) {
+    if (typeof unitLoad !== 'number' || !Number.isFinite(unitLoad) || unitLoad < 0)
+      throw new Error('unitLoad must be a finite nonnegative number')
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0)
+      throw new Error('count must be a nonnegative integer')
+    return computeSpeciesTotalLoad(unitLoad, count)
+  },
+  homeLoadCell(point: { x: number; y: number; z?: number }) {
+    if (
+      !point ||
+      typeof point.x !== 'number' ||
+      !Number.isFinite(point.x) ||
+      typeof point.y !== 'number' ||
+      !Number.isFinite(point.y) ||
+      (point.z !== undefined && (typeof point.z !== 'number' || !Number.isFinite(point.z)))
+    )
+      throw new Error('point must have finite x, y (and optional z)')
+    return resolveHomeLoadCellFromWorldPos(point)
   },
   inViewport<T extends Pick<AnalysisItem, 'position' | 'bounds'>>(
     items: readonly T[],

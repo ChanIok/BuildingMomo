@@ -584,4 +584,149 @@ describe('middle-mouse camera rotation smoothness & pointer routing', () => {
       expect(handleSelectionPointerUp).not.toHaveBeenCalled()
     }
   )
+
+  it('tracks button=0 orbit drags for Hand tool and Alt+Left, plus wheel zoom window in isCameraMoving', async () => {
+    vi.useFakeTimers()
+    try {
+      const editor = useEditorStore()
+      const input = useInputStore()
+      editor.createScheme('Orbit Moving Hygiene')
+      const camera = mountCamera()
+      camera.switchToViewPreset('perspective')
+      await nextTick()
+
+      // Hand tool left-drag marks camera moving and clears on pointerup.
+      editor.currentTool = 'hand'
+      camera.handleNavPointerDown({ button: 0, pointerType: 'mouse' } as PointerEvent)
+      expect(camera.isCameraMoving.value).toBe(true)
+      camera.handleNavPointerUp({ button: 0, pointerType: 'mouse' } as PointerEvent)
+      expect(camera.isCameraMoving.value).toBe(false)
+
+      // Alt+Left in select mode also marks camera moving when enabled in input bindings.
+      const settings = useSettingsStore()
+      settings.settings.inputBindings = {
+        ...settings.settings.inputBindings,
+        'camera.enableAltLeftClick': 'Alt',
+      }
+      editor.currentTool = 'select'
+      input.press({ key: 'Alt', code: 'AltLeft', altKey: true } as KeyboardEvent)
+      camera.handleNavPointerDown({ button: 0, pointerType: 'mouse', altKey: true } as PointerEvent)
+      expect(camera.isCameraMoving.value).toBe(true)
+      camera.handleNavPointerUp({ button: 0, pointerType: 'mouse' } as PointerEvent)
+      input.release({ key: 'Alt', code: 'AltLeft', altKey: false } as KeyboardEvent)
+      expect(camera.isCameraMoving.value).toBe(false)
+
+      // Orbit wheel zoom keeps isCameraMoving true during the settle window.
+      camera.notifyOrbitWheel()
+      expect(camera.isCameraMoving.value).toBe(true)
+      vi.advanceTimersByTime(150)
+      expect(camera.isCameraMoving.value).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('routes flight wheel dolly through writeFlightRuntimePose and settles to reactive state once', async () => {
+    vi.useFakeTimers()
+    try {
+      const settings = useSettingsStore()
+      settings.settings.perspectiveControlMode = 'flight'
+      useEditorStore().createScheme('Flight Wheel')
+
+      const livePoses: Array<{
+        position: [number, number, number]
+        target: [number, number, number]
+      }> = []
+      const camera = mountCamera({
+        writeFlightRuntimePose: (pose) => {
+          livePoses.push({ position: [...pose.position], target: [...pose.target] })
+        },
+      })
+      camera.switchToViewPreset('perspective')
+      await nextTick()
+      // Focus the viewport so flight wheel input is active.
+      camera.handleNavPointerDown({ button: 0, pointerType: 'mouse' } as PointerEvent)
+
+      const beforePos = [...camera.cameraPosition.value]
+      camera.handleFlightWheel(-120)
+      camera.handleFlightWheel(-120)
+
+      expect(livePoses).toHaveLength(2)
+      expect(camera.isCameraMoving.value).toBe(true)
+      // Reactive Vue cameraPosition does not churn mid-scroll.
+      expect(camera.cameraPosition.value).toEqual(beforePos)
+
+      vi.advanceTimersByTime(150)
+      await nextTick()
+      expect(camera.isCameraMoving.value).toBe(false)
+      expect(camera.cameraPosition.value).toEqual(livePoses[1]!.position)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('coalesces high-frequency flight mouse-look bursts to at most one write per rAF frame', async () => {
+    const settings = useSettingsStore()
+    settings.settings.perspectiveControlMode = 'flight'
+    useEditorStore().createScheme('Flight Look Burst')
+
+    const livePoses: Array<{
+      position: [number, number, number]
+      target: [number, number, number]
+    }> = []
+    const camera = mountCamera({
+      writeFlightRuntimePose: (pose) => {
+        livePoses.push({ position: [...pose.position], target: [...pose.target] })
+      },
+    })
+    camera.switchToViewPreset('perspective')
+    await nextTick()
+
+    camera.handleNavPointerDown({
+      button: 1,
+      pointerType: 'mouse',
+      clientX: 500,
+      clientY: 300,
+    } as PointerEvent)
+
+    // 4 rapid pointermove events within one frame: first runs immediately, remaining 3 coalesce into 1 rAF flush.
+    camera.handleNavPointerMove({
+      button: 1,
+      pointerType: 'mouse',
+      clientX: 510,
+      clientY: 300,
+      movementX: 0,
+      movementY: 0,
+    } as PointerEvent)
+    camera.handleNavPointerMove({
+      button: 1,
+      pointerType: 'mouse',
+      clientX: 520,
+      clientY: 300,
+      movementX: 0,
+      movementY: 0,
+    } as PointerEvent)
+    camera.handleNavPointerMove({
+      button: 1,
+      pointerType: 'mouse',
+      clientX: 530,
+      clientY: 300,
+      movementX: 0,
+      movementY: 0,
+    } as PointerEvent)
+    camera.handleNavPointerMove({
+      button: 1,
+      pointerType: 'mouse',
+      clientX: 540,
+      clientY: 300,
+      movementX: 0,
+      movementY: 0,
+    } as PointerEvent)
+
+    expect(livePoses).toHaveLength(1)
+    lastRafCallback?.({ delta: 16, timestamp: 16 })
+    expect(livePoses).toHaveLength(2)
+
+    camera.handleNavPointerUp({ button: 1, pointerType: 'mouse' } as PointerEvent)
+  })
 })

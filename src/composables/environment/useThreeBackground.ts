@@ -1,4 +1,4 @@
-import { ref, computed, markRaw, onMounted, onUnmounted, watch, type Ref } from 'vue'
+import { ref, shallowRef, computed, markRaw, onMounted, onScopeDispose, watch, type Ref } from 'vue'
 import { DoubleSide, MeshBasicMaterial, TextureLoader, SRGBColorSpace, type Texture } from 'three'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -20,6 +20,12 @@ export interface BackgroundConfig {
 
   /** 平面绕中心的旋转（数据坐标系 Z 轴，弧度）。 */
   rotationZ?: number
+
+  /** 已知像素尺寸：在纹理按需延迟加载前即可确定地图中心和网格尺寸。 */
+  defaultImageSize?: { width: number; height: number }
+
+  /** 控制背景图是否需要加载进显存；为 false 时释放纹理避免在 3D 地形开启时白占显存。 */
+  enabled?: Ref<boolean>
 }
 
 export interface ThreeBackgroundResult {
@@ -59,7 +65,7 @@ export function useThreeBackground(
   const settingsStore = useSettingsStore()
   const uiStore = useUIStore()
 
-  const backgroundTexture = ref<Texture | null>(null)
+  const backgroundTexture = shallowRef<Texture | null>(null)
   // The overview already contains daylight and display grading. Relighting it
   // as albedo doubles that treatment; preserve the original image during day.
   const backgroundTodMaterial = markRaw(
@@ -93,6 +99,28 @@ export function useThreeBackground(
   const backgroundPosition = ref<[number, number, number]>([0, 0, -50])
   const backgroundRotation = computed<[number, number, number]>(() => [0, 0, config.rotationZ ?? 0])
   const mapCenter = ref<[number, number, number]>([0, 0, 0])
+
+  function applyBackgroundMetrics(pixelWidth: number, pixelHeight: number) {
+    const scale = config.scale
+    const xOffset = config.offset[0]
+    const yOffset = config.offset[1]
+    const width = pixelWidth * scale
+    const height = pixelHeight * scale
+
+    backgroundSize.value = { width, height }
+    // 计算地图中心的世界坐标
+    mapCenter.value = [xOffset + width / 2, yOffset + height / 2, 0]
+    // ThreeEditor: x,y 是左上角; Three Plane: position 是中心点
+    backgroundPosition.value = [
+      xOffset + width / 2,
+      -(yOffset + height / 2), // 对应 Game Y (Y轴取反)
+      -2, // 微下移避免与网格 Z-fighting (Z-up)
+    ]
+  }
+
+  if (config.defaultImageSize) {
+    applyBackgroundMetrics(config.defaultImageSize.width, config.defaultImageSize.height)
+  }
 
   // 背景显示条件
   const shouldShowBackground = computed(() => {
@@ -129,47 +157,71 @@ export function useThreeBackground(
     { immediate: true }
   )
 
-  // 加载背景图
+  // 按需加载/释放背景图纹理，避免 3D 地形覆盖或关闭背景时占用 4096x4096 显存
   let disposed = false
-  onMounted(() => {
-    const loader = new TextureLoader()
+  let loadGeneration = 0
+  let loader: TextureLoader | null = null
 
+  function releaseTexture(texture: Texture) {
+    const sourceData = texture.source?.data
+    texture.dispose()
+    if (typeof ImageBitmap !== 'undefined' && sourceData instanceof ImageBitmap) {
+      sourceData.close()
+    }
+  }
+
+  function disposeLoadedTexture() {
+    loadGeneration++
+    const current = backgroundTexture.value
+    if (!current) return
+    backgroundTodMaterial.map = null
+    backgroundTodMaterial.needsUpdate = true
+    backgroundTexture.value = null
+    releaseTexture(current)
+  }
+
+  function loadBackgroundTexture() {
+    if (disposed || backgroundTexture.value) return
+    const req = ++loadGeneration
+    loader ??= new TextureLoader()
     loader.load(imageUrl, (texture) => {
-      if (disposed) {
-        texture.dispose()
+      if (disposed || req !== loadGeneration) {
+        releaseTexture(texture)
         return
       }
       texture.colorSpace = SRGBColorSpace
-      backgroundTodMaterial.map = texture
-      backgroundTexture.value = texture
+      const rawTexture = markRaw(texture)
+      backgroundTodMaterial.map = rawTexture
+      backgroundTodMaterial.needsUpdate = true
+      backgroundTexture.value = rawTexture
 
-      const img = texture.image
-      const scale = config.scale
-      const xOffset = config.offset[0]
-      const yOffset = config.offset[1]
-
-      const width = img.width * scale
-      const height = img.height * scale
-
-      backgroundSize.value = { width, height }
-
-      // 计算地图中心的世界坐标
-      mapCenter.value = [xOffset + width / 2, yOffset + height / 2, 0]
-
-      // ThreeEditor: x,y 是左上角
-      // Three Plane: position 是中心点
-      backgroundPosition.value = [
-        xOffset + width / 2,
-        -(yOffset + height / 2), // 对应 Game Y (Y轴取反)
-        -2, // 微下移避免与网格 Z-fighting (Z-up)
-      ]
+      const img = texture.image as { width?: number; height?: number } | undefined
+      if (img?.width && img?.height) {
+        applyBackgroundMetrics(img.width, img.height)
+      }
     })
-  })
+  }
 
-  onUnmounted(() => {
+  if (config.enabled) {
+    watch(
+      config.enabled,
+      (needed) => {
+        if (disposed) return
+        if (needed) loadBackgroundTexture()
+        else disposeLoadedTexture()
+      },
+      { immediate: true }
+    )
+  } else {
+    onMounted(() => {
+      loadBackgroundTexture()
+    })
+  }
+
+  onScopeDispose(() => {
     disposed = true
+    disposeLoadedTexture()
     backgroundTodMaterial.dispose()
-    backgroundTexture.value?.dispose()
   })
 
   return {

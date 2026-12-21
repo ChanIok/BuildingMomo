@@ -167,6 +167,7 @@ export function useModelMode() {
   const scale = new Vector3()
   const rotation = new Euler()
   const quaternion = new Quaternion()
+  const previewInverse = new Matrix4()
   let controller = new AbortController()
   let loadingSession: number | undefined
   let scheme: typeof editorStore.activeScheme = null
@@ -177,6 +178,7 @@ export function useModelMode() {
   let renderWasCapped = false
   let structureChanged = true
   let matricesChanged = true
+  let matricesApplied = true
   let projectionDirty = false
   let changedItems: AppItem[] = []
   const failedAssets = new Set<number>()
@@ -294,7 +296,7 @@ export function useModelMode() {
     internalIdToMeshInfo.value = info
   }
 
-  function syncChangedModels(changes: Map<string, AppItem | null>) {
+  function syncChangedModels(changes: ReadonlyMap<string, AppItem | null>) {
     const layer = furnitureRender.value!
     const affected = new Set<number>()
     for (const [id, item] of changes) {
@@ -429,14 +431,34 @@ export function useModelMode() {
       const layer = await readyFurnitureRender()
       if (stale()) return false
       const resuming = !layer.root.visible
-      const needsVisibilityDiff =
-        projectionDirty || scope !== null || scope !== renderScope || isCapped || renderWasCapped
-      const changes =
-        current === scheme && key === profile && current
-          ? needsVisibilityDiff
-            ? diffRenderItems(previous, items)
-            : editorStore.getRenderChanges(current.id, renderVersion)
-          : null
+      const scopeChanged = scope !== renderScope
+      const needsVisibilityDiff = projectionDirty || scopeChanged || isCapped || renderWasCapped
+      let changes: ReadonlyMap<string, AppItem | null> | null = null
+      if (current === scheme && key === profile && current) {
+        if (needsVisibilityDiff) {
+          changes = diffRenderItems(previous, items)
+        } else {
+          const rawChanges = editorStore.getRenderChanges(current.id, renderVersion)
+          if (rawChanges !== null) {
+            if (scope === null) {
+              changes = rawChanges
+            } else {
+              // Hidden groups exist, but the hidden set itself did not change: filter in O(|changed|).
+              const filtered = new Map<string, AppItem | null>()
+              for (const [id, item] of rawChanges) {
+                if (item && scope.has(id)) {
+                  filtered.set(id, item)
+                } else if (previous.has(id)) {
+                  filtered.set(id, null)
+                }
+              }
+              changes = filtered
+            }
+          } else if (scope !== null) {
+            changes = diffRenderItems(previous, items)
+          }
+        }
+      }
 
       if (
         !resuming &&
@@ -528,6 +550,7 @@ export function useModelMode() {
         renderWasCapped = isCapped
         structureChanged = projectionDirty
         matricesChanged = anyTransformChanged
+        matricesApplied = matrices.length > 0 || fallbackMatricesDirty
         projectionDirty = false
         endPhase('model.rebuild.incremental', incStart)
         endPhase('model.rebuild.total', rebuildStart)
@@ -584,6 +607,7 @@ export function useModelMode() {
           renderWasCapped = isCapped
           structureChanged = true
           matricesChanged = true
+          matricesApplied = true
           projectionDirty = false
           if (session !== undefined) loadingStore.finishLoading(session)
           endPhase('model.rebuild.total', rebuildStart)
@@ -596,6 +620,7 @@ export function useModelMode() {
       }
       structureChanged = true
       matricesChanged = true
+      matricesApplied = true
       let models = items.filter((item) => layer.getConfig(item.gameId))
       const fallback = items.filter((item) => !layer.getConfig(item.gameId))
       // A cancelled build may have changed layer slots without publishing its snapshot.
@@ -931,6 +956,7 @@ export function useModelMode() {
         rebuildFallback(finalFallback)
         syncMappings(items, finalFallback)
         endPhase('model.syncMappings', mappingStart)
+        layer.clearUnused?.()
         projectionDirty = false
         setVisible(true)
         if (session !== undefined) loadingStore.finishLoading(session)
@@ -996,6 +1022,7 @@ export function useModelMode() {
       rebuildFallback(fallback)
       syncMappings(items, fallback)
       endPhase('model.syncMappings', mappingStart)
+      if (fullReplace || tierChange) layer.clearUnused?.()
       projectionDirty = false
       setVisible(true)
       if (session !== undefined) loadingStore.finishLoading(session)
@@ -1086,6 +1113,9 @@ export function useModelMode() {
     get matricesChanged() {
       return matricesChanged
     },
+    get matricesApplied() {
+      return matricesApplied
+    },
     get changedItems() {
       return changedItems
     },
@@ -1096,12 +1126,17 @@ export function useModelMode() {
     cancelPending,
     setVisible,
     updateMatrices(values: Map<string, Matrix4>) {
-      const inverse = furnitureRender.value?.root.matrixWorld.clone().invert()
-      if (!inverse) return
+      const root = furnitureRender.value?.root
+      if (!root) return
+      previewInverse.copy(root.matrixWorld).invert()
       const entries: Array<{ id: string; matrix: Matrix4 }> = []
       for (const [id, matrix] of values) {
-        const local = inverse.clone().multiply(matrix)
-        lastPreviewMatrices.set(id, local)
+        let local = lastPreviewMatrices.get(id)
+        if (!local) {
+          local = new Matrix4()
+          lastPreviewMatrices.set(id, local)
+        }
+        local.multiplyMatrices(previewInverse, matrix)
         entries.push({ id, matrix: local })
       }
       furnitureRender.value?.updateMatrices(entries)

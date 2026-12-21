@@ -215,7 +215,7 @@ describe('useHomeTerrain', () => {
     expect(DOCK_GLOWUP_URL).toContain('home-dock-glowup.glb?v=6')
   })
 
-  it('loads base, dock-default, and dock-glowup lazily on demand and caches across toggles', async () => {
+  it('loads base, dock-default, and dock-glowup lazily on demand and disposes unused slots on toggle or theme switch', async () => {
     const fetchMock = vi.fn(async (url: string) => ({
       ok: true,
       status: 200,
@@ -223,13 +223,21 @@ describe('useHomeTerrain', () => {
     }))
     vi.stubGlobal('fetch', fetchMock)
 
-    const scenes: Record<string, Object3D> = {
-      [BASE_TERRAIN_URL]: makeBaseScene(),
-      [DOCK_DEFAULT_URL]: makeDockDefaultScene(),
-      [DOCK_GLOWUP_URL]: makeDockGlowupScene(),
+    const createdScenes = new Map<string, Object3D[]>()
+    const buildSceneForUrl = (url: string): Object3D => {
+      const scene =
+        url === BASE_TERRAIN_URL
+          ? makeBaseScene()
+          : url === DOCK_DEFAULT_URL
+            ? makeDockDefaultScene()
+            : makeDockGlowupScene()
+      const list = createdScenes.get(url) ?? []
+      list.push(scene)
+      createdScenes.set(url, list)
+      return scene
     }
     mocks.parseAsync.mockImplementation(async (bytes) => ({
-      scene: scenes[decodeUrlTag(bytes)]!,
+      scene: buildSceneForUrl(decodeUrlTag(bytes)),
     }))
 
     const baseEnabled = ref(false)
@@ -248,31 +256,51 @@ describe('useHomeTerrain', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(fetchMock).toHaveBeenCalledWith(BASE_TERRAIN_URL, expect.any(Object))
     expect(fetchMock).toHaveBeenCalledWith(DOCK_DEFAULT_URL, expect.any(Object))
-    expect(state.baseObject.value).toBe(scenes[BASE_TERRAIN_URL])
-    const baseMesh = scenes[BASE_TERRAIN_URL]!.children[0] as Mesh
+    const firstBase = createdScenes.get(BASE_TERRAIN_URL)![0]!
+    const firstDefault = createdScenes.get(DOCK_DEFAULT_URL)![0]!
+    expect(state.baseObject.value).toBe(firstBase)
+    const baseMesh = firstBase.children[0] as Mesh
+    const baseGeoDispose = vi.spyOn(baseMesh.geometry, 'dispose')
     expect(baseMesh.receiveShadow).toBe(true)
     expect(baseMesh.castShadow).toBe(true)
     expect(state.baseBounds.value?.min.x).toBe(-10)
     expect(state.baseBounds.value?.max.x).toBe(10)
-    expect(state.decorObjects.value).toEqual([scenes[DOCK_DEFAULT_URL]])
+    expect(state.decorObjects.value).toEqual([firstDefault])
 
-    selection.value = { ...selection.value, gift: 'journey' }
+    // Switching all dock zones to glowup loads glowup and disposes dock-default so both never coexist in VRAM.
+    const defaultMesh = firstDefault.getObjectByName('group-1')!.children[0] as Mesh
+    const defaultGeoDispose = vi.spyOn(defaultMesh.geometry, 'dispose')
+    selection.value = uniformSelection('journey')
     await flushAsync()
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(fetchMock).toHaveBeenLastCalledWith(DOCK_GLOWUP_URL, expect.any(Object))
-    expect(state.decorObjects.value).toEqual([scenes[DOCK_DEFAULT_URL], scenes[DOCK_GLOWUP_URL]])
+    const firstGlowup = createdScenes.get(DOCK_GLOWUP_URL)![0]!
+    expect(defaultGeoDispose).toHaveBeenCalledTimes(1)
+    expect(state.decorObjects.value).toEqual([firstGlowup])
 
-    // Toggling back to simple/off background hides decorations immediately and reuses cache on re-enable.
+    // Toggling baseEnabled=false disposes base terrain and active dock decorations immediately.
+    const glowupMesh = firstGlowup.getObjectByName('dock-2')!.getObjectByName('group-1')!
+      .children[0] as Mesh
+    const glowupGeoDispose = vi.spyOn(glowupMesh.geometry, 'dispose')
     baseEnabled.value = false
     await flushAsync()
+    expect(baseGeoDispose).toHaveBeenCalledTimes(1)
+    expect(glowupGeoDispose).toHaveBeenCalledTimes(1)
+    expect(state.baseObject.value).toBeNull()
+    expect(state.baseBounds.value).toBeNull()
     expect(state.decorObjects.value).toEqual([])
     expect(state.combinedBounds.value).toBeNull()
 
-    baseEnabled.value = true
+    // Re-enabling baseEnabled reloads cleanly on demand.
     selection.value = { ...defaultSelection(), like: 'prismatic' }
+    baseEnabled.value = true
     await flushAsync()
-    expect(fetchMock).toHaveBeenCalledTimes(3)
-    expect(state.decorObjects.value).toEqual([scenes[DOCK_DEFAULT_URL], scenes[DOCK_GLOWUP_URL]])
+    expect(fetchMock).toHaveBeenCalledTimes(6)
+    expect(state.baseObject.value).toBe(createdScenes.get(BASE_TERRAIN_URL)![1])
+    expect(state.decorObjects.value).toEqual([
+      createdScenes.get(DOCK_DEFAULT_URL)![1],
+      createdScenes.get(DOCK_GLOWUP_URL)![1],
+    ])
 
     scope.stop()
     expect(mocks.dracoDispose).toHaveBeenCalledTimes(1)

@@ -89,12 +89,15 @@ function formatWorkingRotation() {
 
 // 监听选择变化以重置输入
 watch(
-  () => editorStore.activeScheme?.selectedItemIds.value,
+  [
+    () => editorStore.activeSchemeId,
+    () => editorStore.activeScheme?.selectedItemIds.value,
+    () => editorStore.selectionVersion,
+  ],
   () => {
     positionState.value = { x: 0, y: 0, z: 0 }
     scaleState.value = { x: 1, y: 1, z: 1 }
-  },
-  { deep: true }
+  }
 )
 
 // 位置值（根据模式）
@@ -434,7 +437,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
               </TabsTrigger>
               <TabsTrigger
                 value="bbox"
-                :disabled="!selectionInfo.bboxBounds"
+                :disabled="rangeMode === 'bbox' ? !selectionInfo.bboxBounds : !selectionInfo.bounds"
                 class="h-full px-2 text-[10px] data-[state=active]:bg-background data-[state=active]:shadow-sm"
               >
                 {{ t('transform.rangeModeBBox') }}

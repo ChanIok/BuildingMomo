@@ -26,6 +26,7 @@ import {
   isWorldBuildFilePath,
   validateSchemeItems,
 } from '@/lib/scheme/schemeValidation'
+import { analyzeHomeLoad, type HomeLoadItemInput } from '@/lib/scheme/homeLoad'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
 import { dataScaleToVisualScale } from '@/lib/transform/selectionScaleTransform'
 import {
@@ -211,6 +212,8 @@ export function useAiEditorHost(
             nameEn: item.name_en,
             sizeCm: item.size,
             iconUrl: game.getIconUrl(gameId) || null,
+            load: item.load ?? 0,
+            localLoad: item.localLoad ?? 0,
             category: category
               ? {
                   id: category.id,
@@ -262,6 +265,8 @@ export function useAiEditorHost(
           scaleRange: game.getFurnitureScaleRange(gameId) ?? item.scaleRange ?? null,
           rotationAllowed: item.rotationAllowed,
           colors: summarizeColorConfig(item.colors),
+          load: item.load ?? 0,
+          localLoad: item.localLoad ?? 0,
           combination: Boolean(item.combination?.length),
           combinationColorPresets: item.combinationColorPresets?.length
             ? item.combinationColorPresets.map((preset) => preset.id)
@@ -422,6 +427,98 @@ export function useAiEditorHost(
         conflictingColor,
         duplicates,
       }
+    },
+    load(options = {}, language = 'zh') {
+      const getMeta = (gameId: number) => {
+        const item = game.getFurniture(gameId)
+        if (!item) return null
+        return {
+          name:
+            (language === 'en' ? item.name_en || item.name_cn : item.name_cn || item.name_en) ||
+            null,
+          load: item.load ?? 0,
+          localLoad: item.localLoad ?? 0,
+        }
+      }
+
+      if (options.items !== undefined) {
+        const inferredScheme =
+          options.schemeId !== undefined
+            ? getScheme(options.schemeId)
+            : (editor.activeScheme ?? null)
+        const mode =
+          options.mode ??
+          (inferredScheme && isWorldBuildFilePath(inferredScheme.filePath.value)
+            ? 'world'
+            : 'island')
+
+        const entries: HomeLoadItemInput[] = []
+        for (const candidate of options.items) {
+          const count = candidate.count ?? 1
+          if (count <= 0) continue
+
+          const dataPos = candidate.position
+            ? matrixTransform.worldPositionToData(candidate.position)
+            : null
+          const info = game.getFurniture(candidate.gameId)
+
+          if (info?.combination?.length) {
+            for (const member of info.combination) {
+              entries.push({
+                gameId: member.itemId,
+                count,
+                dataPosition: dataPos
+                  ? {
+                      x: dataPos.x + member.position[0],
+                      y: dataPos.y + member.position[1],
+                      z: dataPos.z + member.position[2],
+                    }
+                  : null,
+              })
+            }
+          } else {
+            entries.push({
+              gameId: candidate.gameId,
+              count,
+              dataPosition: dataPos,
+            })
+          }
+        }
+
+        return analyzeHomeLoad(entries, getMeta, {
+          mode,
+          scope: 'items',
+          abilityLevel: options.abilityLevel,
+          topCells: options.topCells,
+          topSpecies: options.topSpecies,
+        })
+      }
+
+      const schemeId = options.schemeId ?? editor.activeScheme?.id
+      if (!schemeId) throw new AiError('scope', 'No target scheme; pass schemeId or items')
+
+      const scheme = getScheme(schemeId)
+      const mode =
+        options.mode ?? (isWorldBuildFilePath(scheme.filePath.value) ? 'world' : 'island')
+      const editable = editor.getEditableItemIds(scheme)
+      let hiddenOrLockedFurniture = 0
+
+      const entries: HomeLoadItemInput[] = scheme.items.value.map((item) => {
+        if (!editable.has(item.internalId)) hiddenOrLockedFurniture++
+        return {
+          gameId: item.gameId,
+          dataPosition: { x: item.x, y: item.y, z: item.z },
+        }
+      })
+
+      return analyzeHomeLoad(entries, getMeta, {
+        mode,
+        scope: 'scheme',
+        abilityLevel: options.abilityLevel,
+        hiddenOrLockedFurniture,
+        topCells: options.topCells,
+        topSpecies: options.topSpecies,
+      })
     },
     camera() {
       if (disposed) return null

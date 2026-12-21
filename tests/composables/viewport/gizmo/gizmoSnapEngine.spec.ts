@@ -238,4 +238,268 @@ describe('createGizmoSnapEngine', () => {
     grid.clear()
     expect(grid.size).toBe(0)
   })
+
+  it('SpatialSnapGrid numeric cell keys support negative/positive coordinates and excludeIds filtering', () => {
+    const grid = new SpatialSnapGrid(400)
+    const makeBody = (id: string, x: number, y: number, half = 50) => ({
+      id,
+      obb: null as any,
+      bounds: new Box3(new Vector3(x - half, y - half, 0), new Vector3(x + half, y + half, 100)),
+    })
+
+    grid.insert(makeBody('neg', -250000, -180000))
+    grid.insert(makeBody('pos', 250000, 180000))
+    grid.insert(makeBody('origin-a', 0, 0))
+    grid.insert(makeBody('origin-b', 40, 0))
+
+    expect(
+      grid
+        .query(new Box3(new Vector3(-250020, -180020, 0), new Vector3(-249980, -179980, 100)), 10)
+        .map((b) => b.id)
+    ).toEqual(['neg'])
+    expect(
+      grid
+        .query(new Box3(new Vector3(249980, 179980, 0), new Vector3(250020, 180020, 100)), 10)
+        .map((b) => b.id)
+    ).toEqual(['pos'])
+
+    const exclude = new Set(['origin-a'])
+    expect(
+      grid
+        .query(new Box3(new Vector3(-10, -10, 0), new Vector3(10, 10, 100)), 10, exclude)
+        .map((b) => b.id)
+    ).toEqual(['origin-b'])
+    expect(
+      grid.hasNearbyTarget(
+        new Box3(new Vector3(-10, -10, 0), new Vector3(10, 10, 100)),
+        10,
+        new Set(['origin-a', 'origin-b'])
+      )
+    ).toBe(false)
+  })
+
+  it('caches static SpatialSnapGrid across drags and invalidates on sceneVersion or hiddenGroupIds change', () => {
+    const sizeSpy = vi.spyOn(hoisted.gameData, 'getFurnitureSize')
+    const items = [item('m', -160), item('t', 0)]
+    const scheme = {
+      items: { value: items },
+      selectedItemIds: { value: new Set(['m']) },
+    } as any
+    const editorStore = {
+      gizmoMode: 'translate',
+      sceneVersion: 1,
+      effectiveHiddenGroupIds: new Set<number>(),
+      isItemVisible: (id: string) => !(id === 't' && editorStore.effectiveHiddenGroupIds.has(1)),
+    } as any
+    const settingsStore = {
+      settings: { threeDisplayMode: 'box', enableSurfaceSnap: true, surfaceSnapThreshold: 20 },
+    } as any
+    const pivot = new Object3D()
+    const engine = createGizmoSnapEngine({
+      editorStore,
+      settingsStore,
+      gameDataStore: hoisted.gameData as any,
+      pivotRef: { value: pivot } as any,
+      transformRef: { value: { instance: { axis: 'X' } } } as any,
+      isSnapTemporarilyDisabled: () => false,
+    })
+
+    const startM = new Map([['m', matrixTransform.buildWorldMatrixFromItem(items[0]!, false)]])
+
+    // First drag builds static OBBs for both items.
+    sizeSpy.mockClear()
+    engine.prepareCollisionData(scheme, startM)
+    const firstBuildCalls = sizeSpy.mock.calls.length
+    expect(firstBuildCalls).toBeGreaterThan(0)
+
+    // Ending and restarting drag with unchanged sceneVersion/hiddenGroupIds reuses cached grid (0 OBB rebuilds).
+    engine.clearCollisionData()
+    sizeSpy.mockClear()
+    engine.prepareCollisionData(scheme, startM)
+    expect(sizeSpy).not.toHaveBeenCalled()
+
+    const moved = new Map([
+      ['m', new Matrix4().makeTranslation(50, 0, 0).multiply(startM.get('m')!)],
+    ])
+    near(engine.applyCollisionSnap(moved).get('m')!.elements[12]!, -100)
+
+    // Changing hiddenGroupIds invalidates cache and removes hidden target.
+    editorStore.effectiveHiddenGroupIds = new Set([1])
+    engine.prepareCollisionData(scheme, startM)
+    expect(sizeSpy).toHaveBeenCalled()
+    expect(engine.applyCollisionSnap(moved)).toBe(moved)
+
+    // Changing sceneVersion also invalidates cache.
+    sizeSpy.mockClear()
+    editorStore.effectiveHiddenGroupIds = new Set<number>()
+    editorStore.sceneVersion = 2
+    engine.prepareCollisionData(scheme, startM)
+    expect(sizeSpy).toHaveBeenCalled()
+    near(engine.applyCollisionSnap(moved).get('m')!.elements[12]!, -100)
+
+    engine.dispose()
+  })
+
+  it('incrementally updates moved and removed items via SpatialSnapGrid and getRenderChanges in O(|changes|)', () => {
+    const moving = item('m', -100, 0)
+    const staticA = item('a', 100, 0)
+    const staticB = item('b', 800, 0)
+    const itemsRef = { value: [moving, staticA, staticB] as AppItem[] }
+    const selectedIds = { value: new Set(['m']) }
+
+    const getRenderChanges = vi.fn<
+      (schemeId: string, fromVersion: number) => Map<string, AppItem | null> | null
+    >(() => null)
+    const editorStore = {
+      gizmoMode: 'translate' as const,
+      sceneVersion: 1,
+      effectiveHiddenGroupIds: new Set<number>(),
+      isItemVisible: () => true,
+      getRenderChanges,
+    }
+    const sizeSpy = vi.fn(() => [100, 100, 100] as [number, number, number])
+    const gameDataStore = {
+      furnitureDBRevision: 1,
+      getFurnitureSize: sizeSpy,
+      getFurnitureModelConfig: () => null,
+    }
+    const settingsStore = {
+      settings: {
+        enableSurfaceSnap: true,
+        surfaceSnapThreshold: 20,
+        allowEdgeSnap: false,
+        threeDisplayMode: 'box' as const,
+      },
+    }
+    const pivot = new Object3D()
+    pivot.updateMatrixWorld(true)
+
+    const engine = createGizmoSnapEngine({
+      editorStore: editorStore as never,
+      gameDataStore: gameDataStore as never,
+      settingsStore: settingsStore as never,
+      pivotRef: { value: pivot } as any,
+      transformRef: { value: { axis: 'X' } } as any,
+      isSnapTemporarilyDisabled: () => false,
+    })
+
+    const scheme = {
+      id: 'scheme-inc',
+      items: itemsRef,
+      selectedItemIds: selectedIds,
+    } as any
+    const startM = new Map([['m', new Matrix4().makeTranslation(-100, 0, 0)]])
+
+    // Initial full build builds OBBs for all 3 items.
+    sizeSpy.mockClear()
+    engine.prepareCollisionData(scheme, startM)
+    expect(sizeSpy).toHaveBeenCalledTimes(3)
+
+    // Move staticA from x=100 to x=140 and remove staticB: incremental update must build ONLY 1 OBB.
+    const movedStaticA = item('a', 140, 0)
+    itemsRef.value = [moving, movedStaticA]
+    editorStore.sceneVersion = 2
+    getRenderChanges.mockReturnValue(
+      new Map<string, AppItem | null>([
+        ['a', movedStaticA],
+        ['b', null],
+      ])
+    )
+
+    sizeSpy.mockClear()
+    engine.prepareCollisionData(scheme, startM)
+    expect(getRenderChanges).toHaveBeenCalledWith('scheme-inc', 1)
+    expect(sizeSpy).toHaveBeenCalledTimes(1)
+
+    // Snap target now sits at x=140 (edge x=90) -> moving box (half=50) snaps to x=40.
+    const movedNearNew = new Map([
+      ['m', new Matrix4().makeTranslation(135, 0, 0).multiply(startM.get('m')!)],
+    ])
+    near(engine.applyCollisionSnap(movedNearNew).get('m')!.elements[12]!, 40)
+
+    engine.dispose()
+  })
+
+  it('rebuilds the static snap grid when background edits replace scheme.items.value without advancing sceneVersion or recording render changes', () => {
+    const moving = item('m', -100, 0)
+    const staticA = item('a', 100, 0)
+    const itemsRef = { value: [moving, staticA] as AppItem[] }
+    const selectedIds = { value: new Set(['m']) }
+
+    const getRenderChanges = vi.fn(() => new Map<string, AppItem | null>())
+    const editorStore = {
+      gizmoMode: 'translate' as const,
+      sceneVersion: 5,
+      effectiveHiddenGroupIds: new Set<number>(),
+      isItemVisible: () => true,
+      getRenderChanges,
+    }
+    const sizeSpy = vi.fn(() => [100, 100, 100] as [number, number, number])
+    const gameDataStore = {
+      furnitureDBRevision: 1,
+      getFurnitureSize: sizeSpy,
+      getFurnitureModelConfig: () => null,
+    }
+    const settingsStore = {
+      settings: {
+        enableSurfaceSnap: true,
+        surfaceSnapThreshold: 20,
+        allowEdgeSnap: false,
+        threeDisplayMode: 'box' as const,
+      },
+    }
+    const pivot = new Object3D()
+    pivot.updateMatrixWorld(true)
+
+    const engine = createGizmoSnapEngine({
+      editorStore: editorStore as never,
+      gameDataStore: gameDataStore as never,
+      settingsStore: settingsStore as never,
+      pivotRef: { value: pivot } as any,
+      transformRef: { value: { axis: 'X' } } as any,
+      isSnapTemporarilyDisabled: () => false,
+    })
+
+    const scheme = {
+      id: 'scheme-bg-edit',
+      items: itemsRef,
+      selectedItemIds: selectedIds,
+    } as any
+    const startM = new Map([['m', new Matrix4().makeTranslation(-100, 0, 0)]])
+
+    engine.prepareCollisionData(scheme, startM)
+    expect(sizeSpy).toHaveBeenCalledTimes(2)
+
+    // Background edit moves staticA to x=260 while sceneVersion stays 5 (and getRenderChanges returns empty Map).
+    itemsRef.value = [moving, item('a', 260, 0)]
+    sizeSpy.mockClear()
+    engine.prepareCollisionData(scheme, startM)
+    expect(sizeSpy).toHaveBeenCalledTimes(2)
+
+    // Old position x=100 (snap edge x=0) must no longer attract moving item.
+    const movedNearOld = new Map([
+      ['m', new Matrix4().makeTranslation(95, 0, 0).multiply(startM.get('m')!)],
+    ])
+    expect(engine.applyCollisionSnap(movedNearOld)).toBe(movedNearOld)
+
+    // New position x=260 (edge x=210) attracts moving box (half=50) to x=160.
+    const movedNearNew = new Map([
+      ['m', new Matrix4().makeTranslation(255, 0, 0).multiply(startM.get('m')!)],
+    ])
+    near(engine.applyCollisionSnap(movedNearNew).get('m')!.elements[12]!, 160)
+
+    // Even if sceneVersion bumps while getRenderChanges returns empty Map for a replaced items array, full rebuild runs.
+    itemsRef.value = [moving, item('a', 340, 0)]
+    editorStore.sceneVersion = 6
+    sizeSpy.mockClear()
+    engine.prepareCollisionData(scheme, startM)
+    expect(sizeSpy).toHaveBeenCalledTimes(2)
+
+    const movedNearThird = new Map([
+      ['m', new Matrix4().makeTranslation(335, 0, 0).multiply(startM.get('m')!)],
+    ])
+    near(engine.applyCollisionSnap(movedNearThird).get('m')!.elements[12]!, 240)
+
+    engine.dispose()
+  })
 })

@@ -636,9 +636,12 @@ export const useCommandStore = defineStore('command', () => {
         const scheme = editorStore.activeScheme
         if (!scheme) return false
         const ids = scheme.selectedItemIds.value
-        return scheme.items.value
-          .filter((item) => ids.has(item.internalId))
-          .some((item) => item.groupId > 0)
+        if (ids.size === 0) return false
+        const itemsMap = editorStore.itemsMap
+        for (const id of ids) {
+          if ((itemsMap.get(id)?.groupId ?? 0) > 0) return true
+        }
+        return false
       },
       execute: () => {
         console.log('[Command] 取消组合')

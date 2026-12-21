@@ -731,11 +731,8 @@ watch(
   async () => {
     if (!uiStore.groupPanelOpen || store.selectionVersion === panelSelectionVersion) return
     dismissMenu()
-    const selected = [...groups.value, ...(ungrouped.value ? [ungrouped.value] : [])].filter(
-      (group) => group.selectedCount > 0
-    )
-    if (selected.length !== 1) return
-    const id = selected[0]!.id
+    if (store.selectedCountByGroup.size !== 1) return
+    const id = store.selectedCountByGroup.keys().next().value!
     // 折叠分支只定位到最近可见的祖先，画布选择不自动展开集合。
     if (!visibleEntryForGroup(id)) return
     if (store.activeScheme) {

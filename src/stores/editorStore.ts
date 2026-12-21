@@ -129,39 +129,239 @@ export const useEditorStore = defineStore('editor', () => {
     )
   }
 
-  // 性能优化：建立 itemId -> item 的索引映射
-  // 由于 items 是 computed，当 items.value 触发更新时，此映射也会重建
-  const itemsMap = computed(() => {
-    const map = new Map<string, AppItem>()
-    const list = activeScheme.value?.items.value ?? []
-    // 使用 for 循环通常比 forEach 略快，适合大数组
-    for (const item of list) {
-      map.set(item.internalId, item)
+  function createMapProxyFactory<K, V>(backing: Map<K, V>) {
+    const boundMethods: Record<PropertyKey, unknown> = {
+      get: backing.get.bind(backing),
+      has: backing.has.bind(backing),
+      forEach: backing.forEach.bind(backing),
+      keys: backing.keys.bind(backing),
+      values: backing.values.bind(backing),
+      entries: backing.entries.bind(backing),
+      [Symbol.iterator]: backing[Symbol.iterator].bind(backing),
     }
-    return map
-  })
 
-  // 性能优化：建立 groupId -> itemIds 的索引映射
-  const groupIndex = computed(() => {
-    const map = new Map<number, Set<string>>()
-    const ungrouped = new Set<string>()
-    const list = activeScheme.value?.items.value ?? []
+    const handler: ProxyHandler<Map<K, V>> = {
+      get(target, prop) {
+        if (prop === 'size') return target.size
+        if (prop in boundMethods) return boundMethods[prop]
+        const value = Reflect.get(target, prop, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }
 
-    for (const item of list) {
-      const gid = item.groupId
-      if (gid > 0) {
-        let group = map.get(gid)
-        if (!group) {
-          group = new Set()
-          map.set(gid, group)
+    return () => new Proxy(backing, handler)
+  }
+
+  // 性能优化：增量维护 itemId -> item 与 itemId -> index 映射。
+  // 变换/染色等小批量更新仅差量改写变动槽位，并通过轻量 Proxy 返回新引用以保持 Vue 3.4+ 响应传播。
+  const backingItemsMap = new Map<string, AppItem>()
+  const backingItemIndexById = new Map<string, number>()
+  const nextItemsMapView = createMapProxyFactory(backingItemsMap)
+  const nextItemIndexView = createMapProxyFactory(backingItemIndexById)
+  let lastItemsSchemeId: string | null = null
+  let lastItemsList: readonly AppItem[] | null = null
+  let lastItemsLength = -1
+
+  function rebuildItemsIndex(list: readonly AppItem[]) {
+    backingItemsMap.clear()
+    backingItemIndexById.clear()
+
+    for (let i = 0, len = list.length; i < len; i++) {
+      const item = list[i]!
+      backingItemsMap.set(item.internalId, item)
+      backingItemIndexById.set(item.internalId, i)
+    }
+  }
+
+  const itemsIndex = computed<{
+    map: Map<string, AppItem>
+    indexById: ReadonlyMap<string, number>
+  }>((previous) => {
+    const scheme = activeScheme.value
+    const schemeId = scheme?.id ?? null
+    const list = scheme?.items.value ?? []
+
+    if (previous && schemeId === lastItemsSchemeId && lastItemsList !== null) {
+      if (list === lastItemsList) {
+        if (list.length === lastItemsLength && backingItemsMap.size === list.length) {
+          return previous
         }
-        group.add(item.internalId)
-      } else ungrouped.add(item.internalId)
+      } else if (list.length >= lastItemsList.length) {
+        const prevLen = lastItemsList.length
+        const addedCount = list.length - prevLen
+        const maxPatchBudget = list.length >> 1
+        const changedIndices: number[] = []
+        let exceededBudget = addedCount > maxPatchBudget
+
+        if (!exceededBudget) {
+          for (let i = 0; i < prevLen; i++) {
+            if (lastItemsList[i] !== list[i]) {
+              changedIndices.push(i)
+              if (changedIndices.length + addedCount > maxPatchBudget) {
+                exceededBudget = true
+                break
+              }
+            }
+          }
+        }
+
+        if (!exceededBudget) {
+          if (changedIndices.length === 0 && addedCount === 0) {
+            lastItemsList = list
+            return previous
+          }
+
+          for (let j = 0; j < changedIndices.length; j++) {
+            const idx = changedIndices[j]!
+            const prevItem = lastItemsList[idx]!
+            const nextItem = list[idx]!
+            if (prevItem.internalId !== nextItem.internalId) {
+              backingItemsMap.delete(prevItem.internalId)
+              backingItemIndexById.delete(prevItem.internalId)
+            }
+          }
+
+          for (let j = 0; j < changedIndices.length; j++) {
+            const idx = changedIndices[j]!
+            const nextItem = list[idx]!
+            backingItemsMap.set(nextItem.internalId, nextItem)
+            backingItemIndexById.set(nextItem.internalId, idx)
+          }
+
+          for (let i = prevLen, len = list.length; i < len; i++) {
+            const nextItem = list[i]!
+            backingItemsMap.set(nextItem.internalId, nextItem)
+            backingItemIndexById.set(nextItem.internalId, i)
+          }
+
+          lastItemsList = list
+          lastItemsLength = list.length
+          return { map: nextItemsMapView(), indexById: nextItemIndexView() }
+        }
+      } else {
+        // 仅尾部截断（如撤销粘贴）时直接删除尾部条目，其余情况全量重建以保持 index 一致。
+        let samePrefix = true
+        for (let i = 0, len = list.length; i < len; i++) {
+          if (lastItemsList[i] !== list[i]) {
+            samePrefix = false
+            break
+          }
+        }
+
+        if (samePrefix) {
+          for (let i = list.length, prevLen = lastItemsList.length; i < prevLen; i++) {
+            const removed = lastItemsList[i]!
+            backingItemsMap.delete(removed.internalId)
+            backingItemIndexById.delete(removed.internalId)
+          }
+
+          lastItemsList = list
+          lastItemsLength = list.length
+          return { map: nextItemsMapView(), indexById: nextItemIndexView() }
+        }
+      }
     }
-    return { groups: map, ungrouped }
+
+    rebuildItemsIndex(list)
+    lastItemsSchemeId = schemeId
+    lastItemsList = list
+    lastItemsLength = list.length
+    return { map: nextItemsMapView(), indexById: nextItemIndexView() }
   })
+
+  const itemsMap = computed<Map<string, AppItem>>(() => itemsIndex.value.map)
+  const itemIndexById = computed<ReadonlyMap<string, number>>(() => itemsIndex.value.indexById)
+
+  // 性能优化：建立 groupId -> itemIds 的索引映射（仅当物品增删或分组关系变化时重建，纯变换/染色保持原引用）
+  let lastGroupIndexSchemeId: string | null = null
+  let lastGroupIndexList: readonly AppItem[] | null = null
+  const groupIndex = computed<{ groups: Map<number, Set<string>>; ungrouped: Set<string> }>(
+    (previous) => {
+      const scheme = activeScheme.value
+      const schemeId = scheme?.id ?? null
+      const list = scheme?.items.value ?? []
+
+      if (
+        previous &&
+        schemeId === lastGroupIndexSchemeId &&
+        lastGroupIndexList !== null &&
+        list.length === lastGroupIndexList.length
+      ) {
+        let sameMembership = true
+        for (let i = 0, len = list.length; i < len; i++) {
+          const prevItem = lastGroupIndexList[i]!
+          const nextItem = list[i]!
+          if (prevItem === nextItem) continue
+          if (
+            prevItem.internalId !== nextItem.internalId ||
+            Math.max(0, prevItem.groupId) !== Math.max(0, nextItem.groupId)
+          ) {
+            sameMembership = false
+            break
+          }
+        }
+        if (sameMembership) {
+          lastGroupIndexList = list
+          return previous
+        }
+      }
+
+      const map = new Map<number, Set<string>>()
+      const ungrouped = new Set<string>()
+      for (const item of list) {
+        const gid = item.groupId
+        if (gid > 0) {
+          let group = map.get(gid)
+          if (!group) {
+            group = new Set()
+            map.set(gid, group)
+          }
+          group.add(item.internalId)
+        } else ungrouped.add(item.internalId)
+      }
+
+      lastGroupIndexSchemeId = schemeId
+      lastGroupIndexList = list
+      return { groups: map, ungrouped }
+    }
+  )
   const groupsMap = computed(() => groupIndex.value.groups)
   const ungroupedItemIds = computed(() => groupIndex.value.ungrouped)
+  const collectionIndices = computed(() => ({
+    itemsMap: itemsMap.value,
+    groupsMap: groupsMap.value,
+    ungroupedItemIds: ungroupedItemIds.value,
+  }))
+
+  const selectedItems = computed<AppItem[]>(() => {
+    const scheme = activeScheme.value
+    if (!scheme) return []
+    const ids = scheme.selectedItemIds.value
+    if (ids.size === 0) return []
+    const map = itemsMap.value
+    const result: AppItem[] = []
+    for (const id of ids) {
+      const item = map.get(id)
+      if (item) result.push(item)
+    }
+    return result
+  })
+
+  const selectedCountByGroup = computed<ReadonlyMap<number, number>>(() => {
+    const counts = new Map<number, number>()
+    const scheme = activeScheme.value
+    if (!scheme) return counts
+    const ids = scheme.selectedItemIds.value
+    if (ids.size === 0) return counts
+    const map = itemsMap.value
+    for (const id of ids) {
+      const item = map.get(id)
+      if (!item) continue
+      const groupId = Math.max(0, item.groupId)
+      counts.set(groupId, (counts.get(groupId) ?? 0) + 1)
+    }
+    return counts
+  })
 
   function effectiveRestrictions(
     kind: 'hidden' | 'locked',
@@ -239,28 +439,38 @@ export const useEditorStore = defineStore('editor', () => {
 
   function isItemEditable(itemId: string): boolean {
     const item = itemsMap.value.get(itemId)
+    if (!item) return false
+    const groupId = Math.max(0, item.groupId)
     return (
-      !!item &&
-      isItemVisible(itemId) &&
-      !effectiveLockedGroupIds.value.has(Math.max(0, item.groupId))
+      !effectiveHiddenGroupIds.value.has(groupId) && !effectiveLockedGroupIds.value.has(groupId)
     )
   }
 
-  // 渲染器及其异步任务共用同一份可见范围。
+  // 渲染器及其异步任务共用同一份可见范围（仅依赖分组归属与隐藏集合，纯位移/染色编辑零重算）。
   const renderItemIds = computed<ReadonlySet<string> | null>((previous) => {
     const hidden = effectiveHiddenGroupIds.value
-    if (
-      !hidden?.size ||
-      !activeScheme.value?.items.value.some((item) => hidden.has(Math.max(0, item.groupId)))
-    ) {
-      return null
+    if (!hidden.size) return null
+
+    const groups = groupsMap.value
+    const ungrouped = ungroupedItemIds.value
+    let hasHiddenItem = false
+    for (const id of hidden) {
+      const size = id === 0 ? ungrouped.size : (groups.get(id)?.size ?? 0)
+      if (size > 0) {
+        hasHiddenItem = true
+        break
+      }
     }
-    const next = new Set(
-      (activeScheme.value?.items.value ?? [])
-        .filter((item) => isItemVisible(item.internalId))
-        .map((item) => item.internalId)
-    )
-    // 变换可见成员不改变范围，也不中断正在进行的拖拽或加载。
+    if (!hasHiddenItem) return null
+
+    const next = new Set<string>()
+    if (!hidden.has(0)) {
+      for (const id of ungrouped) next.add(id)
+    }
+    for (const [gid, members] of groups) {
+      if (hidden.has(gid)) continue
+      for (const id of members) next.add(id)
+    }
     return previous && previous.size === next.size && [...next].every((id) => previous.has(id))
       ? previous
       : next
@@ -269,12 +479,16 @@ export const useEditorStore = defineStore('editor', () => {
   const hiddenGroupCount = computed(
     () => [...groupsMap.value.keys()].filter((id) => effectiveHiddenGroupIds.value.has(id)).length
   )
-  const hiddenItemCount = computed(
-    () =>
-      (activeScheme.value?.items.value ?? []).filter((item) =>
-        effectiveHiddenGroupIds.value.has(Math.max(0, item.groupId))
-      ).length
-  )
+  const hiddenItemCount = computed(() => {
+    const hidden = effectiveHiddenGroupIds.value
+    if (hidden.size === 0) return 0
+    const groups = groupsMap.value
+    let total = 0
+    for (const id of hidden) {
+      total += id === 0 ? ungroupedItemIds.value.size : (groups.get(id)?.size ?? 0)
+    }
+    return total
+  })
 
   /** 更新现有个人显隐状态，实现仅显示指定条目。 */
   function showOnly(
@@ -867,7 +1081,11 @@ export const useEditorStore = defineStore('editor', () => {
     setSchemeItems(scheme, cloneItems(snapshot.items))
     scheme.selectedItemIds.value = new Set()
     scheme.selectedEntries.value = null
-    scheme.collectionTree.value = reconcileCollectionOrigins(collectionTree, scheme.items.value)
+    scheme.collectionTree.value = reconcileCollectionOrigins(
+      collectionTree,
+      scheme.items.value,
+      scheme === activeScheme.value ? itemsMap.value : undefined
+    )
     scheme.groupOrigins.value = new Map(snapshot.groupOrigins)
 
     if (!options?.preserveViewState) {
@@ -1271,8 +1489,12 @@ export const useEditorStore = defineStore('editor', () => {
     activeSchemeId,
     activeScheme,
     itemsMap,
+    itemIndexById,
     groupsMap,
     ungroupedItemIds,
+    collectionIndices,
+    selectedItems,
+    selectedCountByGroup,
     isItemEditable,
     getEditableItemIds,
     effectiveHiddenGroupIds,
