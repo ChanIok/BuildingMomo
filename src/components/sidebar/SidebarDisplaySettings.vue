@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch, onMounted, onUnmounted } from 'vue'
 import {
+  ANTI_ALIASING_MODES,
   HOME_DOCK_THEMES,
   HOME_DOCK_ZONES,
+  HOME_GRASS_DISTANCES,
+  LOCAL_LIGHTING_TIERS,
+  RENDER_BACKENDS,
+  SHADOW_DISTANCE_TIERS,
   isHomeDockTheme,
+  isWebGpuSupported,
   useSettingsStore,
   type HomeDockSettingKey,
   type HomeDockTheme,
@@ -16,7 +22,6 @@ import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Slider } from '@/components/ui/slider'
-import { Input } from '@/components/ui/input'
 import {
   Select,
   SelectContent,
@@ -26,9 +31,8 @@ import {
 } from '@/components/ui/select'
 import { RadioGroup, RadioGroupButton } from '@/components/ui/radio-group'
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { ChevronDown, CircleAlert, Clock } from 'lucide-vue-next'
+import { ChevronDown, CircleAlert } from 'lucide-vue-next'
 
 const settingsStore = useSettingsStore()
 const gameDataStore = useGameDataStore()
@@ -72,6 +76,18 @@ const resourceDetailRows = computed(() => [
 
 const qualityOptions = ['lite', 'full'] as const
 const renderQualityOptions = ['economy', 'performance', 'original'] as const
+const webGpuSupported = isWebGpuSupported()
+const activeRenderBackend = computed(() => settingsStore.activeRenderBackend)
+const renderBackendHint = computed(() => {
+  if (!webGpuSupported) return t('settings.renderBackend.hint.unsupported')
+  if (settingsStore.settings.renderBackend === 'webgpu' && activeRenderBackend.value === 'webgl2') {
+    return t('settings.renderBackend.hint.fallback')
+  }
+  if (settingsStore.settings.renderBackend === 'auto') {
+    return t('settings.renderBackend.hint.auto')
+  }
+  return ''
+})
 const renderResolutionLabel = computed(() => {
   const percent = settingsStore.settings.renderResolution
   if (percent >= 100) return 'fine'
@@ -125,62 +141,6 @@ const useHomeLighting = computed({
     settingsStore.settings.lightingMode = value ? 'home' : 'studio'
   },
 })
-const todTime = computed(() => {
-  const minute = settingsStore.settings.todMinute
-  return `${Math.floor(minute / 60)
-    .toString()
-    .padStart(2, '0')}:${(minute % 60).toString().padStart(2, '0')}`
-})
-let todStepDirection = 0
-
-function handleTodKeydown(event: KeyboardEvent) {
-  todStepDirection = event.key === 'ArrowUp' ? 1 : event.key === 'ArrowDown' ? -1 : 0
-}
-
-function updateTodTime(event: Event) {
-  const input = event.target as HTMLInputElement
-  const direction = todStepDirection
-  todStepDirection = 0
-  const match = /^(\d{2}):(\d{2})$/.exec(input.value)
-  if (!match) return
-  const hour = Number(match[1]),
-    minute = Number(match[2])
-  if (hour >= 24 || minute >= 60) return
-
-  const previous = settingsStore.settings.todMinute
-  const previousMinute = previous % 60
-  const wrappedMinute =
-    (direction === 1 && previousMinute === 59 && minute === 0) ||
-    (direction === -1 && previousMinute === 0 && minute === 59)
-  // Native minute fields wrap independently; carry only keyboard minute steps.
-  settingsStore.settings.todMinute =
-    wrappedMinute && hour === Math.floor(previous / 60)
-      ? (previous + direction + 1440) % 1440
-      : hour * 60 + minute
-  input.value = todTime.value
-}
-
-const timePickerOpen = ref(false)
-
-const timePresets = [
-  { label: 'sidebar.environment.presetSunrise', minute: 6 * 60 },
-  { label: 'sidebar.environment.presetNoon', minute: 12 * 60 },
-  { label: 'sidebar.environment.presetSunset', minute: 18 * 60 },
-  { label: 'sidebar.environment.presetMidnight', minute: 0 },
-] as const
-
-function isPresetActive(presetMinute: number) {
-  const current = settingsStore.settings.todMinute
-  const diff = Math.abs(current - presetMinute)
-  const circularDiff = Math.min(diff, 1440 - diff)
-  return circularDiff < 30
-}
-
-function updateTodMinuteFromSlider(value: number[] | undefined) {
-  if (value?.[0] !== undefined) {
-    settingsStore.settings.todMinute = value[0]
-  }
-}
 
 function updateThreeSymbolScale(value: number[] | undefined) {
   if (value) settingsStore.settings.threeSymbolScale = value[0]!
@@ -211,6 +171,46 @@ function updateThreeSymbolScale(value: number[] | undefined) {
                 {{ t(`settings.renderQuality.${quality}`) }}
               </RadioGroupButton>
             </RadioGroup>
+          </div>
+
+          <div class="flex flex-col gap-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <Label class="shrink-0 text-xs">{{ t('settings.renderBackend.label') }}</Label>
+              <span
+                class="rounded px-1.5 py-0.5 text-[10px] leading-none font-medium"
+                :class="
+                  activeRenderBackend === 'webgpu'
+                    ? 'bg-primary/10 text-primary'
+                    : 'bg-muted text-muted-foreground'
+                "
+              >
+                {{ t(`settings.renderBackend.active.${activeRenderBackend}`) }}
+              </span>
+            </div>
+            <RadioGroup
+              v-model="settingsStore.settings.renderBackend"
+              :aria-label="t('settings.renderBackend.label')"
+              orientation="horizontal"
+              class="grid grid-cols-3 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+            >
+              <RadioGroupButton
+                v-for="backend in RENDER_BACKENDS"
+                :key="backend"
+                :value="backend"
+                :disabled="preparingRender || (backend === 'webgpu' && !webGpuSupported)"
+                :title="
+                  backend === 'webgpu' && !webGpuSupported
+                    ? t('settings.renderBackend.hint.unsupported')
+                    : t(`settings.renderBackend.options.${backend}`)
+                "
+                class="w-full min-w-0 px-1"
+              >
+                {{ t(`settings.renderBackend.short.${backend}`) }}
+              </RadioGroupButton>
+            </RadioGroup>
+            <p v-if="renderBackendHint" class="text-[11px] text-muted-foreground">
+              {{ renderBackendHint }}
+            </p>
           </div>
 
           <div class="flex items-center justify-between gap-2">
@@ -253,6 +253,35 @@ function updateThreeSymbolScale(value: number[] | undefined) {
             </RadioGroup>
           </div>
 
+          <div class="flex flex-col gap-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <Label class="shrink-0 text-xs">{{ t('settings.antiAliasing.label') }}</Label>
+              <RadioGroup
+                v-model="settingsStore.settings.antiAliasing"
+                :aria-label="t('settings.antiAliasing.label')"
+                orientation="horizontal"
+                class="inline-flex shrink-0 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+              >
+                <RadioGroupButton
+                  v-for="mode in ANTI_ALIASING_MODES"
+                  :key="mode"
+                  :value="mode"
+                  :disabled="preparingRender || activeRenderBackend !== 'webgpu'"
+                  :title="
+                    activeRenderBackend !== 'webgpu'
+                      ? t('settings.antiAliasing.webglHint')
+                      : t(`settings.antiAliasing.options.${mode}`)
+                  "
+                >
+                  {{ t(`settings.antiAliasing.short.${mode}`) }}
+                </RadioGroupButton>
+              </RadioGroup>
+            </div>
+            <p v-if="activeRenderBackend !== 'webgpu'" class="text-[11px] text-muted-foreground">
+              {{ t('settings.antiAliasing.webglHint') }}
+            </p>
+          </div>
+
           <div class="flex items-center justify-between gap-2">
             <Label for="scene-shadows" class="text-xs">{{ t('settings.shadows') }}</Label>
             <Switch
@@ -260,6 +289,57 @@ function updateThreeSymbolScale(value: number[] | undefined) {
               v-model="settingsStore.settings.shadowsEnabled"
               :disabled="preparingRender"
             />
+          </div>
+
+          <div
+            v-if="settingsStore.settings.shadowsEnabled"
+            class="flex items-center justify-between gap-2"
+          >
+            <Label class="shrink-0 text-xs">{{ t('settings.shadowDistance.label') }}</Label>
+            <RadioGroup
+              v-model="settingsStore.settings.shadowDistance"
+              :aria-label="t('settings.shadowDistance.label')"
+              orientation="horizontal"
+              class="inline-flex shrink-0 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+            >
+              <RadioGroupButton
+                v-for="tier in SHADOW_DISTANCE_TIERS"
+                :key="tier"
+                :value="tier"
+                :disabled="preparingRender || activeRenderBackend !== 'webgpu'"
+                :title="
+                  activeRenderBackend !== 'webgpu'
+                    ? t('settings.shadowDistance.webglHint')
+                    : t(`settings.shadowDistance.options.${tier}`)
+                "
+              >
+                {{ t(`settings.shadowDistance.short.${tier}`) }}
+              </RadioGroupButton>
+            </RadioGroup>
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <Label class="shrink-0 text-xs">{{ t('settings.furnitureLighting.label') }}</Label>
+            <RadioGroup
+              v-model="settingsStore.settings.furnitureLighting"
+              :aria-label="t('settings.furnitureLighting.label')"
+              orientation="horizontal"
+              class="inline-flex shrink-0 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+            >
+              <RadioGroupButton
+                v-for="tier in LOCAL_LIGHTING_TIERS"
+                :key="tier"
+                :value="tier"
+                :disabled="preparingRender || activeRenderBackend !== 'webgpu'"
+                :title="
+                  activeRenderBackend !== 'webgpu'
+                    ? t('settings.furnitureLighting.webglHint')
+                    : t(`settings.furnitureLighting.options.${tier}`)
+                "
+              >
+                {{ t(`settings.furnitureLighting.short.${tier}`) }}
+              </RadioGroupButton>
+            </RadioGroup>
           </div>
 
           <div class="space-y-2">
@@ -363,6 +443,34 @@ function updateThreeSymbolScale(value: number[] | undefined) {
 
           <div
             v-if="settingsStore.canUseExperimentalFeatures && backgroundMode === 'real'"
+            class="flex flex-col gap-1.5"
+          >
+            <Label class="shrink-0 text-xs">{{ t('settings.homeGrassDistance.label') }}</Label>
+            <RadioGroup
+              v-model="settingsStore.settings.homeGrassDistance"
+              :aria-label="t('settings.homeGrassDistance.label')"
+              orientation="horizontal"
+              class="grid grid-cols-4 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+            >
+              <RadioGroupButton
+                v-for="tier in HOME_GRASS_DISTANCES"
+                :key="tier"
+                :value="tier"
+                :disabled="preparingEnvironment || activeRenderBackend !== 'webgpu'"
+                :title="
+                  activeRenderBackend !== 'webgpu'
+                    ? t('settings.homeGrassDistance.webglHint')
+                    : t(`settings.homeGrassDistance.options.${tier}`)
+                "
+                class="w-full min-w-0 px-1"
+              >
+                {{ t(`settings.homeGrassDistance.short.${tier}`) }}
+              </RadioGroupButton>
+            </RadioGroup>
+          </div>
+
+          <div
+            v-if="settingsStore.canUseExperimentalFeatures && backgroundMode === 'real'"
             class="flex flex-col gap-2"
           >
             <div class="flex items-center justify-between gap-2">
@@ -458,85 +566,6 @@ function updateThreeSymbolScale(value: number[] | undefined) {
               </p>
             </div>
             <Switch id="home-lighting" v-model="useHomeLighting" :disabled="preparingRender" />
-          </div>
-          <div
-            v-if="settingsStore.canUseExperimentalFeatures"
-            class="flex items-center justify-between gap-2"
-          >
-            <Label for="home-tod-time" class="text-xs">{{ t('sidebar.environment.time') }}</Label>
-            <Popover v-model:open="timePickerOpen">
-              <div class="relative flex items-center">
-                <Input
-                  id="home-tod-time"
-                  type="time"
-                  step="60"
-                  size="sm"
-                  class="w-20 justify-end pr-7 pl-2 text-right text-xs [&::-webkit-calendar-picker-indicator]:hidden [&::-webkit-datetime-edit]:ml-auto [&::-webkit-datetime-edit]:flex-none [&:focus-visible]:shadow-none [&:focus-visible]:ring-0"
-                  :disabled="!useHomeLighting || preparingRender"
-                  :model-value="todTime"
-                  @input="updateTodTime"
-                  @keydown="handleTodKeydown"
-                  @keyup="todStepDirection = 0"
-                  @blur="todStepDirection = 0"
-                />
-                <PopoverTrigger as-child>
-                  <button
-                    type="button"
-                    class="absolute right-1 flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
-                    :disabled="!useHomeLighting || preparingRender"
-                    :title="t('sidebar.environment.timePicker')"
-                    :aria-label="t('sidebar.environment.timePicker')"
-                  >
-                    <Clock class="h-3.5 w-3.5" />
-                  </button>
-                </PopoverTrigger>
-              </div>
-
-              <PopoverContent class="w-64 p-3" align="end" :side-offset="6">
-                <div class="flex flex-col gap-3">
-                  <div>
-                    <span class="text-xs font-medium">{{ t('sidebar.environment.time') }}</span>
-                  </div>
-
-                  <div class="flex flex-col gap-3">
-                    <Slider
-                      :model-value="[settingsStore.settings.todMinute]"
-                      @update:model-value="updateTodMinuteFromSlider"
-                      :min="0"
-                      :max="1439"
-                      :step="1"
-                      variant="thin"
-                      class="w-full"
-                      :aria-label="t('sidebar.environment.time')"
-                    />
-                    <div class="flex justify-between text-xs text-muted-foreground">
-                      <span>00:00</span>
-                      <span>06:00</span>
-                      <span>12:00</span>
-                      <span>18:00</span>
-                      <span>24:00</span>
-                    </div>
-                  </div>
-
-                  <div class="grid grid-cols-4 gap-1.5 pt-0.5">
-                    <button
-                      v-for="preset in timePresets"
-                      :key="preset.minute"
-                      type="button"
-                      class="flex items-center justify-center rounded-md border border-input bg-background/50 px-1 py-1.5 text-center transition-colors hover:bg-accent hover:text-accent-foreground"
-                      :class="
-                        isPresetActive(preset.minute)
-                          ? 'border-primary bg-primary/10 font-medium text-primary'
-                          : 'text-muted-foreground'
-                      "
-                      @click="settingsStore.settings.todMinute = preset.minute"
-                    >
-                      <span class="text-[11px]">{{ t(preset.label) }}</span>
-                    </button>
-                  </div>
-                </div>
-              </PopoverContent>
-            </Popover>
           </div>
         </section>
 

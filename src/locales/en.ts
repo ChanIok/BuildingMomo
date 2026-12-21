@@ -1606,7 +1606,8 @@ export const enLocale = {
       label: 'Time',
     },
     preview: {
-      label: 'Preview Override',
+      label: 'Preview',
+      hint: 'Temporary lamp preview; does not modify saved states',
       active: 'Previewing',
       options: {
         saved: 'Show saved lamp states',

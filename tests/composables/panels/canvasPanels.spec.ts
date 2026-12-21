@@ -20,7 +20,11 @@ afterEach(() => {
 function setup(width = 960) {
   const ui = useUIStore()
   ui.updateEditorContainerRect({ left: 8, top: 80, width, height: 800 })
-  const panels = reactive({ showFurnitureLibrary: false, showDyePanel: false })
+  const panels = reactive({
+    showFurnitureLibrary: false,
+    showDyePanel: false,
+    showLightingPanel: false,
+  })
   const layout = scope.run(() => useCanvasPanels(panels, ref(280)))!
   return { ui, panels, ...layout }
 }
@@ -78,4 +82,21 @@ it('resolves an open pair on shrink without reopening tools on expansion', () =>
   ui.updateEditorContainerRect({ ...ui.editorContainerRect, width: 960 })
   expect(ui.groupPanelOpen).toBe(true)
   expect(panels.showDyePanel).toBe(false)
+})
+
+it('coordinates lighting panel alongside group panel on wide canvases and avoids overlap when narrow', () => {
+  const { ui, panels, dyePanelStyle } = setup(960)
+  ui.groupPanelOpen = true
+  panels.showLightingPanel = true
+  expect(ui.groupPanelOpen).toBe(true)
+  expect(panels.showLightingPanel).toBe(true)
+  expect(dyePanelStyle.value).toEqual({ left: '308px', maxWidth: 'calc(100% - 324px)' })
+
+  ui.updateEditorContainerRect({ ...ui.editorContainerRect, width: 480 })
+  expect(ui.groupPanelOpen).toBe(true)
+  expect(panels.showLightingPanel).toBe(false)
+  expect(dyePanelStyle.value).toBeUndefined()
+
+  panels.showLightingPanel = true
+  expect(ui.groupPanelOpen).toBe(false)
 })

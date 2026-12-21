@@ -1,7 +1,23 @@
 <script setup lang="ts">
 import { useInputStore } from '@/stores/inputStore'
-import { installFurnitureRender } from '@/composables/renderer/useFurnitureRender'
+import {
+  installFurnitureRender,
+  runWebGl2BackendSwitch,
+  type WebGpuBackendBridge,
+} from '@/composables/renderer/useFurnitureRender'
+import {
+  collectWebGlHiddenRoots,
+  collectWebGpuHelperRoots,
+  collectWebGpuSyncRoots,
+  createWebGlOverlayDirtyTracker,
+  createWebGpuAxesHelper,
+  createWebGpuGridHelper,
+  withWebGlWorldHidden,
+  withWebGpuHelpersVisible,
+  type DualCanvasSceneRoots,
+} from '@/composables/renderer/dualCanvasRoots'
 import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
+import type { LampCapableFurnitureLayer } from '@/lib/scheme/lampState'
 import { createSceneCapture } from '@/composables/viewport/sceneCapture'
 import { analysisCaptureBridgeKey } from '@/lib/sceneAnalysis/captureBridge'
 import { homeOutputUniforms } from '@/composables/environment/homeOutput'
@@ -22,18 +38,21 @@ import {
 import { TresCanvas } from '@tresjs/core'
 import { OrbitControls, TransformControls } from '@tresjs/cientos'
 import {
+  Matrix4,
   Object3D,
   PCFShadowMap,
   Raycaster,
   Vector2,
   Vector3,
+  type Scene,
   type WebGLRenderer,
   type Camera,
 } from 'three'
 import backgroundUrl from '@/assets/home.webp'
 import { useEditorStore } from '@/stores/editorStore'
 import { useCommandStore } from '@/stores/commandStore'
-import { useSettingsStore, type HomeDockSelection } from '@/stores/settingsStore'
+import { useGameDataStore } from '@/stores/gameDataStore'
+import { useSettingsStore, isWebGpuSupported, type HomeDockSelection } from '@/stores/settingsStore'
 import { useLoadingStore } from '@/stores/loadingStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useThreeSelection } from '@/composables/viewport/useThreeSelection'
@@ -51,7 +70,13 @@ import type { ViewPreset } from '@/types/editor'
 import { useThreeGrid } from '@/composables/viewport/useThreeGrid'
 import { useThreeBackground } from '@/composables/environment/useThreeBackground'
 import { useHomeTerrain } from '@/composables/environment/useHomeTerrain'
-import { useHomeGrass } from '@/composables/environment/useHomeGrass'
+import {
+  createGrassItemInfoCache,
+  useHomeGrass,
+  type GrassFlattenItemInfo,
+} from '@/composables/environment/useHomeGrass'
+import { resolveFurnitureSize } from '@/lib/geometry/slidePath'
+import { resolveDisplayGeometryInfo } from '@/lib/transform/scaleRenderCompensation'
 import { useI18n } from '@/composables/app/useI18n'
 import { useEditorItemAdd } from '@/composables/editor/useEditorItemAdd'
 import { useCameraInputConfig } from '@/composables/viewport/useCameraInputConfig'
@@ -59,14 +84,34 @@ import { createSceneEnvironment } from '@/composables/environment/useThreeEnviro
 import { createEnvironmentTransition } from '@/composables/environment/environmentTransition'
 import { useThreePointerRouter } from '@/composables/viewport/useThreePointerRouter'
 import { useOrbitControlsInput } from '@/composables/viewport/useOrbitControlsInput'
-import { setSceneInvalidate, invalidateScene } from '@/composables/viewport/useSceneInvalidate'
+import {
+  setSceneInvalidate,
+  invalidateOverlay,
+  invalidateScene,
+} from '@/composables/viewport/useSceneInvalidate'
 import { ORTHO_BASE_FRUSTUM_HEIGHT } from '@/lib/viewport/cameraUtils'
 import { computeClipFarFromWorldBounds } from '@/lib/viewport/cameraClipRange'
-import { useElementSize, useResizeObserver, useMediaQuery, watchOnce } from '@vueuse/core'
+import { useElementSize, useResizeObserver, useMediaQuery } from '@vueuse/core'
+import {
+  readBoundOrbitPose,
+  resolveBoundOrbitControls,
+  translateBoundOrbitPose,
+  writeBoundOrbitPose,
+  type OrbitControlsLike,
+} from '@/lib/viewport/orbitRuntimePose'
 import ThreeEditorOverlays from './ThreeEditorOverlays.vue'
 import LogDepthGrid from './LogDepthGrid.vue'
 import { recordRenderFrame, recordGpuFrame } from '@/composables/viewport/useFpsMonitor'
 import { createGpuFrameTimer } from '@/composables/viewport/gpuFrameTimer'
+import {
+  beginPhase,
+  completePendingFirstFrame,
+  endPhase,
+  incrementCounter,
+  isPerfEnabled,
+  recordPhase,
+  setPerfWebGpuStatsGetter,
+} from '@/lib/perf/renderProfiler'
 import { getRenderQuality } from '@/lib/viewport/renderQuality'
 import { useDevicePixelRatio } from '@vueuse/core'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
@@ -77,6 +122,7 @@ Object3D.DEFAULT_UP.set(0, 0, 1)
 const input = useInputStore()
 const editorStore = useEditorStore()
 const commandStore = useCommandStore()
+const gameDataStore = useGameDataStore()
 const settingsStore = useSettingsStore()
 // The parent recreates this editor on a quality change so framebuffer sampling
 // and geometry ownership switch together, without keeping a second renderer.
@@ -115,6 +161,8 @@ function disposeCapture() {
 
 // 3D 选择 & gizmo 相关引用
 const threeContainerRef = ref<HTMLElement | null>(null)
+const webgpuCanvasRef = ref<HTMLCanvasElement | null>(null)
+const isWebGpuActive = ref(false)
 // 监听容器尺寸变化，用于更新正交相机视锥体
 const { width: containerWidth, height: containerHeight } = useElementSize(threeContainerRef)
 
@@ -129,6 +177,9 @@ useResizeObserver(threeContainerRef, (entries) => {
       width: rect.width,
       height: rect.height,
     })
+    if (syncWebGpuViewportSize(rect.width, rect.height)) {
+      invalidateScene()
+    }
   }
 })
 
@@ -138,7 +189,12 @@ const orthoCameraRef = shallowRef<any | null>(null) // 正交相机
 const orbitControlsRef = shallowRef<any | null>(null)
 const transformRef = shallowRef()
 const axesRef = shallowRef()
+const originMarkerRef = shallowRef()
+const backgroundMeshRef = shallowRef()
+const webglGridGroupRef = shallowRef()
 const gizmoPivot = ref<Object3D | null>(markRaw(new Object3D()))
+const webgpuGrid = markRaw(createWebGpuGridHelper({ cellSize: 1000 }))
+const webgpuAxes = markRaw(createWebGpuAxesHelper(5000))
 let isWritingOrbitRuntimePose = false
 
 // 透视轨道视角 VSync 帧级指数平滑（消除 500–1000Hz 鼠标采样与显示器刷新率拍频锯齿）
@@ -157,6 +213,11 @@ let lastOrbitFrameTime = 0
 function unwrapTresInstance<T>(raw: any): T | null {
   if (!raw) return null
   return toRaw(raw.instance || raw.value || raw) as T
+}
+
+function unwrapTresObject3D(raw: unknown): Object3D | null {
+  const candidate = unwrapTresInstance<Object3D>(raw)
+  return candidate && 'isObject3D' in candidate ? candidate : null
 }
 
 function getOrbitControlsInstance() {
@@ -210,6 +271,8 @@ const canvasClearColor = computed(() => {
     (theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
   return isDark ? '#1F1F1F' : '#FFFFFF'
 })
+const tresClearColor = computed(() => (isWebGpuActive.value ? '#000000' : canvasClearColor.value))
+const tresClearAlpha = computed(() => (isWebGpuActive.value ? 0 : 1))
 
 const isCtrlPressed = computed(() => input.held.has('Ctrl'))
 const snapTemporarilyDisabled = computed(() => input.active('transform.disableSnap'))
@@ -258,6 +321,12 @@ const {
   combinedBounds: terrainCombinedBounds,
 } = useHomeTerrain(terrainEnabled, dockSelection, renderQuality.shadingQuality)
 
+const isGridMounted = computed(
+  () =>
+    (Boolean(backgroundTexture.value) || Boolean(terrainObject.value)) && !isWorldBuildScheme.value
+)
+const isGridVisible = computed(() => isGridMounted.value && settingsStore.settings.showGrid)
+
 const grassEnabled = computed(
   () =>
     settingsStore.canUseExperimentalFeatures &&
@@ -266,14 +335,88 @@ const grassEnabled = computed(
 )
 const grassShadingQuality = computed(() => renderQuality.shadingQuality)
 const grassAntialias = computed(() => renderQuality.antialias)
+const grassDistance = computed(() => settingsStore.settings.homeGrassDistance)
+const modelBoundsRevision = ref(0)
+const unreadyGrassModelIds = new Set<number>()
+const grassItemInfoRevision = computed(
+  () =>
+    (gameDataStore.isInitialized ? 1 : 0) +
+    gameDataStore.furnitureDBRevision * 2 +
+    (furnitureRender.value ? 1000 : 0) +
+    modelBoundsRevision.value * 10000
+)
+const grassScratchItem = {
+  internalId: '',
+  gameId: 0,
+  instanceId: 0,
+  x: 0,
+  y: 0,
+  z: 0,
+  rotation: { x: 0, y: 0, z: 0 },
+  groupId: 0,
+  extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0 },
+}
+const grassItemInfoCache = createGrassItemInfoCache(
+  (gameId: number): GrassFlattenItemInfo | null => {
+    const furniture = gameDataStore.getFurniture(gameId)
+    if (!furniture) return null
+    const size = resolveFurnitureSize(gameId, furniture.size)
+    grassScratchItem.gameId = gameId
+    const modelBox = furnitureRender.value?.getModelBounds(gameId) ?? null
+    if (!modelBox && gameDataStore.getFurnitureModelConfig(gameId)) {
+      unreadyGrassModelIds.add(gameId)
+    }
+    const display = resolveDisplayGeometryInfo(grassScratchItem, {
+      currentMode: 'model',
+      getFurnitureSize: () => size,
+      getModelConfig: (id) => gameDataStore.getFurnitureModelConfig(id),
+      getModelBoundingBox: (id) =>
+        id === gameId ? modelBox : (furnitureRender.value?.getModelBounds(id) ?? null),
+    })
+    return {
+      size,
+      categoryId: furniture.categoryId,
+      compensationSizes: { sizeX: display.sizeX, sizeY: display.sizeY },
+    }
+  }
+)
+watch(
+  grassItemInfoRevision,
+  () => {
+    unreadyGrassModelIds.clear()
+    grassItemInfoCache.clear()
+  },
+  { flush: 'sync' }
+)
+function getGrassItemInfo(gameId: number): GrassFlattenItemInfo | null {
+  return grassItemInfoCache.get(gameId)
+}
 const visibleSchemeItems = computed(() =>
   selectRenderItems(editorStore.activeScheme?.items.value ?? [], editorStore.renderItemIds ?? null)
 )
-const { grassObject } = useHomeGrass({
+const selectedSchemeItemIds = computed(() => {
+  void editorStore.selectionVersion
+  return editorStore.activeScheme?.selectedItemIds.value ?? null
+})
+const grassTerrainEnabled = computed(
+  () =>
+    terrainEnabled.value &&
+    !terrainError.value &&
+    Boolean(terrainObject.value) &&
+    currentViewPreset.value !== 'top'
+)
+const { grassObject, webgpuGrassPayload } = useHomeGrass({
   enabled: grassEnabled,
   shadingQuality: grassShadingQuality,
   antialias: grassAntialias,
   items: visibleSchemeItems,
+  terrainEnabled: grassTerrainEnabled,
+  grassDistance,
+  webgpuActive: isWebGpuActive,
+  suspended: isTransformDragging,
+  suspendedItemIds: selectedSchemeItemIds,
+  getItemInfo: getGrassItemInfo,
+  itemInfoRevision: grassItemInfoRevision,
   invalidate: invalidateScene,
 })
 
@@ -290,16 +433,11 @@ const activeCameraForTransform = computed<Camera | undefined>(
 )
 
 function readOrbitRuntimePose() {
-  if (isWritingOrbitRuntimePose) return null
-  const controls: any = getOrbitControlsInstance()
-  const cam = (controls?.object as Camera | undefined) || activeCameraRef.value
-  if (!controls?.target || !cam) return null
-
-  return {
-    position: [cam.position.x, cam.position.y, cam.position.z] as [number, number, number],
-    target: [controls.target.x, controls.target.y, controls.target.z] as [number, number, number],
-    zoom: typeof (cam as any).zoom === 'number' ? (cam as any).zoom : undefined,
-  }
+  return readBoundOrbitPose(
+    getOrbitControlsInstance() as OrbitControlsLike | null,
+    activeCameraRef.value,
+    isWritingOrbitRuntimePose
+  )
 }
 
 function writeOrbitRuntimePose(pose: {
@@ -308,30 +446,22 @@ function writeOrbitRuntimePose(pose: {
   up: [number, number, number]
   zoom?: number
 }): boolean {
-  const controls: any = getOrbitControlsInstance()
-  if (!controls?.target) return false
-
-  const cam = (controls.object as Camera | undefined) || activeCameraRef.value
-  if (!cam) return false
+  const bound = resolveBoundOrbitControls(
+    getOrbitControlsInstance() as OrbitControlsLike | null,
+    activeCameraRef.value
+  )
+  if (!bound) return false
 
   isWritingOrbitRuntimePose = true
   try {
-    cam.position.set(...pose.position)
-    cam.up.set(...pose.up)
-
-    if (typeof pose.zoom === 'number' && typeof (cam as any).zoom === 'number') {
-      ;(cam as any).zoom = pose.zoom
-      if (typeof (cam as any).updateProjectionMatrix === 'function') {
-        ;(cam as any).updateProjectionMatrix()
-      }
-    }
-
-    controls.target.set(...pose.target)
-    controls.update()
-    smoothOrbitPos.set(...pose.position)
-    smoothOrbitTarget.set(...pose.target)
+    const cam = writeBoundOrbitPose(bound.controls, bound.camera, pose)
+    if (!cam) return false
+    smoothOrbitPos.copy(cam.position)
+    smoothOrbitTarget.copy(bound.controls.target!)
     smoothOrbitReady = true
     orbitSmoothingPending = false
+    syncDynamicCameraFar(cam)
+    invalidateScene()
     return true
   } finally {
     isWritingOrbitRuntimePose = false
@@ -339,19 +469,14 @@ function writeOrbitRuntimePose(pose: {
 }
 
 function translateOrbitRuntimePose(delta: [number, number, number]): boolean {
-  const controls: any = getOrbitControlsInstance()
-  if (!controls?.target) return false
-
-  const cam = (controls.object as Camera | undefined) || activeCameraRef.value
+  const cam = translateBoundOrbitPose(
+    getOrbitControlsInstance() as OrbitControlsLike | null,
+    activeCameraRef.value,
+    delta
+  )
   if (!cam) return false
 
   const [dx, dy, dz] = delta
-  cam.position.x += dx
-  cam.position.y += dy
-  cam.position.z += dz
-  controls.target.x += dx
-  controls.target.y += dy
-  controls.target.z += dz
   if (smoothOrbitReady) {
     smoothOrbitPos.x += dx
     smoothOrbitPos.y += dy
@@ -360,7 +485,6 @@ function translateOrbitRuntimePose(delta: [number, number, number]): boolean {
     smoothOrbitTarget.y += dy
     smoothOrbitTarget.z += dz
   }
-  cam.updateMatrixWorld()
   syncDynamicCameraFar(cam)
   invalidateScene()
   return true
@@ -387,11 +511,13 @@ function handleOrbitStart() {
   }
   isOrbitInteracting = true
   if (!smoothOrbitReady) {
-    const controls: any = getOrbitControlsInstance()
-    const cam = (controls?.object as Camera | undefined) || activeCameraRef.value
-    if (cam && controls?.target) {
-      smoothOrbitPos.copy(cam.position)
-      smoothOrbitTarget.copy(controls.target)
+    const bound = resolveBoundOrbitControls(
+      getOrbitControlsInstance() as OrbitControlsLike | null,
+      activeCameraRef.value
+    )
+    if (bound) {
+      smoothOrbitPos.copy(bound.camera.position)
+      smoothOrbitTarget.copy(bound.controls.target!)
       smoothOrbitReady = true
     }
   }
@@ -399,14 +525,15 @@ function handleOrbitStart() {
 
 function handleOrbitChange() {
   if (isWritingOrbitRuntimePose || isOrthographic.value || controlMode.value !== 'orbit') return
+  const bound = resolveBoundOrbitControls(
+    getOrbitControlsInstance() as OrbitControlsLike | null,
+    activeCameraRef.value
+  )
+  if (!bound) return
   if (!smoothOrbitReady) {
-    const controls: any = getOrbitControlsInstance()
-    const cam = (controls?.object as Camera | undefined) || activeCameraRef.value
-    if (cam && controls?.target) {
-      smoothOrbitPos.copy(cam.position)
-      smoothOrbitTarget.copy(controls.target)
-      smoothOrbitReady = true
-    }
+    smoothOrbitPos.copy(bound.camera.position)
+    smoothOrbitTarget.copy(bound.controls.target!)
+    smoothOrbitReady = true
   }
   if (!orbitSmoothingPending && !isOrbitInteracting) {
     lastOrbitFrameTime = performance.now()
@@ -420,18 +547,6 @@ function handleOrbitEnd() {
     syncOrbitRuntimeNow()
   }
 }
-
-// 监听 OrbitControls 挂载，确保初始化时 target 同步
-watchOnce(orbitControlsRef, (ref) => {
-  if (!ref) return
-
-  // 等待下一帧，确保 OrbitControls 完全初始化
-  requestAnimationFrame(() => {
-    const controls: any = ref.instance || ref.value
-    controls?.target.set(...cameraLookAt.value)
-    controls?.update()
-  })
-})
 
 // 相机导航
 const cameraOptions = computed(() => ({
@@ -462,6 +577,7 @@ const {
   switchToViewPreset,
   fitCameraToScene,
   focusOnSelection,
+  focusOnItem,
 } = useThreeCamera(cameraOptions, {
   isTransformDragging,
   readOrbitRuntimePose,
@@ -476,6 +592,22 @@ watch([controlMode, isOrthographic], () => {
   isOrbitInteracting = false
   orbitSmoothingPending = false
 })
+
+// 每次 OrbitControls 挂载或绑定到新相机实例（Perspective <-> Ortho / Flight -> Orbit）后同步 target 与平滑状态
+watch(
+  () => [getOrbitControlsInstance(), activeCameraRef.value] as const,
+  ([controls, activeCam]) => {
+    const bound = resolveBoundOrbitControls(controls as OrbitControlsLike | null, activeCam)
+    if (!bound) return
+    writeOrbitRuntimePose({
+      position: cameraPosition.value,
+      target: cameraLookAt.value,
+      up: cameraUp.value,
+      zoom: cameraZoom.value,
+    })
+  },
+  { flush: 'post' }
+)
 
 // TresJS 的 look-at 是方法型属性，不会自动请求重绘；在相机绑定更新后通知按需渲染器。
 watch(cameraLookAt, () => invalidateScene(), { flush: 'post' })
@@ -549,10 +681,31 @@ const {
   waitUntilCaptureReady: waitUntilRendererCaptureReady,
   setHoveredItemId: setStandardHoveredItemId,
   setupIconFacing,
+  prewarmSelectionOutline,
   renderSelectionOutlineMaskPass,
   renderSelectionOutlineOverlay,
   syncOutlineSceneTransform,
-} = useThreeInstancedRenderer(isTransformDragging)
+} = useThreeInstancedRenderer(isTransformDragging, () => {
+  const runtimePose = readOrbitRuntimePose()
+  if (runtimePose) {
+    return { position: runtimePose.position, target: runtimePose.target }
+  }
+  return { position: cameraPosition.value, target: cameraLookAt.value }
+})
+
+watch(modelMeshMap, () => {
+  if (unreadyGrassModelIds.size === 0 || !furnitureRender.value) return
+  let newlyReady = false
+  for (const id of unreadyGrassModelIds) {
+    if (furnitureRender.value.getModelBounds(id)) {
+      unreadyGrassModelIds.delete(id)
+      newlyReady = true
+    }
+  }
+  if (newlyReady) {
+    modelBoundsRevision.value++
+  }
+})
 
 function isCaptureReady(mode: 'scene' | 'viewport') {
   return (
@@ -615,12 +768,17 @@ const {
   clearPreview: clearSlidePathPreview,
 } = useSlidePathRenderer()
 
+function hasActiveSlidePaths(): boolean {
+  return (slidePathPointMesh.value?.count ?? 0) > 0 || (slidePathSegmentMesh.value?.count ?? 0) > 0
+}
+
 // 合并标准 renderer 和飞花道 renderer 的交互适配器：raycast 取最近命中，框选合并两者候选集
 const interactionAdapter = ref<InteractionAdapter>({
   pick: (raycaster) => {
     if (!isInteractionReady.value) return null
-    const sHit = slidePathInteractionAdapter.value.pick(raycaster)
     const nHit = standardInteractionAdapter.value.pick(raycaster)
+    if (!hasActiveSlidePaths()) return nHit
+    const sHit = slidePathInteractionAdapter.value.pick(raycaster)
     if (!sHit) return nHit
     if (!nHit) return sHit
     return sHit.distance <= nHit.distance ? sHit : nHit
@@ -629,6 +787,16 @@ const interactionAdapter = ref<InteractionAdapter>({
     if (!isInteractionReady.value) return null
     const scheme = editorStore.activeScheme
     const scope = editorStore.renderItemIds
+    if (!hasActiveSlidePaths()) {
+      const nHit = await standardInteractionAdapter.value.pickAsync(raycaster)
+      if (
+        !isInteractionReady.value ||
+        editorStore.activeScheme !== scheme ||
+        editorStore.renderItemIds !== scope
+      )
+        return null
+      return nHit
+    }
     const [sHit, nHit] = await Promise.all([
       slidePathInteractionAdapter.value.pickAsync(raycaster),
       standardInteractionAdapter.value.pickAsync(raycaster),
@@ -701,9 +869,10 @@ const {
 
 const shouldShowGizmo = computed(() => isInteractionReady.value && shouldShowSelectionGizmo.value)
 
-// 自动管理 Gizmo 外观：外观应用完成后精确触发一次重渲染
+// 自动管理 Gizmo 外观：外观应用完成后精确触发一次重渲染（WebGPU 下仅刷新叠加层）
 setupGizmoAppearance(transformRef, axesRef, () => {
-  invalidateScene()
+  if (isWebGpuActive.value) invalidateOverlay()
+  else invalidateScene()
 })
 
 // 同步 maskScene 的 Y 轴翻转（因为主场景用了 scale=[1,-1,1]）
@@ -717,8 +886,325 @@ let restoreRenderFunction: (() => void) | null = null
 let furnitureContext: ReturnType<typeof installFurnitureRender> | null = null
 let environmentTransition: ReturnType<typeof createEnvironmentTransition> | null = null
 let gpuFrameTimer: ReturnType<typeof createGpuFrameTimer> | null = null
+let activeWebGlRenderer: WebGLRenderer | null = null
+let activeThreeScene: Scene | null = null
+let webgpuShadowSynced = false
+const webglOverlayTracker = createWebGlOverlayDirtyTracker()
+let runOutlinePassThisFrame = true
+let pendingWorldRender = true
+let hasRenderedWebGpuFrame = false
+let waitingInitialWebGpuMount = false
+let backendSwitchSeq = 0
+let activeBackendSwitchSession: number | undefined
+let smoothOrbitActiveThisFrame = false
+let outlinePrewarmHandle: number | null = null
+let outlinePrewarmUsesRic = false
+let lastPerfGpuSampledAt = 0
+
+function cancelOutlinePrewarm() {
+  if (outlinePrewarmHandle === null) return
+  if (outlinePrewarmUsesRic && typeof cancelIdleCallback === 'function') {
+    cancelIdleCallback(outlinePrewarmHandle)
+  } else {
+    clearTimeout(outlinePrewarmHandle)
+  }
+  outlinePrewarmHandle = null
+  outlinePrewarmUsesRic = false
+}
+const lastWebGpuCamMatrixWorld = new Matrix4()
+const lastWebGpuCamProjection = new Matrix4()
+let lastWebGpuViewport = { width: 0, height: 0, dpr: 0 }
+let lastWebGpuSyncRoots: Object3D[] = []
+let lastWebGpuSkyChildCount = -1
+
+function matricesMatch(a: Matrix4, b: Matrix4): boolean {
+  const ea = a.elements
+  const eb = b.elements
+  for (let i = 0; i < 16; i++) {
+    if (Math.abs(ea[i]! - eb[i]!) > 1e-6) return false
+  }
+  return true
+}
+
+function recordWebGpuTiming(ms: number | null, sampledAt: number): void {
+  if (ms === null || sampledAt <= 0) return
+  if (settingsStore.settings.showFpsMonitor) {
+    recordGpuFrame(ms, sampledAt)
+  }
+  if (isPerfEnabled() && sampledAt !== lastPerfGpuSampledAt) {
+    lastPerfGpuSampledAt = sampledAt
+    recordPhase('frame.webgpu.gpuMs', ms)
+  }
+}
+
+function hasWebGlOverlayContent(): boolean {
+  if (shouldShowGizmo.value) return true
+  if (currentDisplayMode.value !== 'model') return true
+  if (slidePathSegmentMesh.value?.visible && slidePathSegmentMesh.value.count > 0) return true
+  if (slidePathPointMesh.value?.visible && slidePathPointMesh.value.count > 0) return true
+  return false
+}
+
+function readDualCanvasSceneRoots(): DualCanvasSceneRoots {
+  const scene = activeThreeScene
+  const skyRoot = scene?.children.find((child) => child.name === 'home-sky') ?? null
+  const furnitureRoot =
+    furnitureRender.value?.root ??
+    scene?.children.find((child) => child.name === 'furniture') ??
+    null
+  return {
+    terrainEnabled: terrainEnabled.value,
+    terrainError: terrainError.value,
+    terrainObject: terrainObject.value,
+    terrainDecorObjects: terrainDecorObjects.value,
+    grassObject: webgpuGrassPayload.value ? null : grassObject.value,
+    skyRoot,
+    furnitureRoot,
+    modelFallbackMesh: currentDisplayMode.value === 'model' ? modelFallbackMesh.value : null,
+    backgroundMesh: unwrapTresObject3D(backgroundMeshRef.value),
+    originMarkerRoot: unwrapTresObject3D(originMarkerRef.value),
+    webglAxesHelper: unwrapTresObject3D(axesRef.value),
+    webglGridRoot: unwrapTresObject3D(webglGridGroupRef.value),
+    gridEnabled: isGridVisible.value,
+    webgpuGridRoot: webgpuGrid.mesh.parent ? webgpuGrid.mesh : null,
+    webgpuAxesRoot: webgpuAxes.group.parent ? webgpuAxes.group : null,
+  }
+}
+
+function renderWebGpuWorldFrame(
+  bridge: WebGpuBackendBridge,
+  camera: Camera,
+  precomputedRoots?: DualCanvasSceneRoots
+): void {
+  syncWebGpuViewportSize()
+  const sceneRoots = precomputedRoots ?? readDualCanvasSceneRoots()
+  const syncStart = beginPhase('frame.webgpu.syncSceneObjects')
+  syncWebGpuSceneObjects(false, sceneRoots)
+  endPhase('frame.webgpu.syncSceneObjects', syncStart)
+  camera.updateMatrixWorld()
+  camera.matrixWorldInverse.copy(camera.matrixWorld).invert()
+  const viewportWidth = containerWidth.value || activeWebGlRenderer?.domElement.clientWidth || 1
+  const viewportHeight = containerHeight.value || activeWebGlRenderer?.domElement.clientHeight || 1
+  webgpuAxes.updateForCamera(camera, viewportWidth, viewportHeight)
+  const webgpuHelpers = collectWebGpuHelperRoots(sceneRoots)
+  const encodeStart = beginPhase('frame.webgpu.renderFrame')
+  withWebGpuHelpersVisible(webgpuHelpers, () => {
+    bridge.renderFrame(camera)
+  })
+  endPhase('frame.webgpu.renderFrame', encodeStart)
+  incrementCounter('frame.webgpu.rendered')
+  if (settingsStore.settings.showFpsMonitor || isPerfEnabled()) {
+    const stats = bridge.getStats?.()
+    if (stats) {
+      recordWebGpuTiming(stats.gpuFrameMs, stats.gpuFrameSampledAt)
+    }
+  }
+}
+
+function getActiveWebGpuBridge(): WebGpuBackendBridge | null {
+  if (!isWebGpuActive.value) return null
+  const bridge = furnitureContext?.webgpu ?? null
+  if (!bridge || !bridge.active) {
+    applyWebGpuActiveState(false)
+    return null
+  }
+  return bridge
+}
+
+function syncWebGpuViewportSize(width?: number, height?: number): boolean {
+  const bridge = getActiveWebGpuBridge()
+  if (!bridge) return false
+  const resolvedWidth =
+    width && width > 0
+      ? width
+      : containerWidth.value > 0
+        ? containerWidth.value
+        : (threeContainerRef.value?.getBoundingClientRect().width ?? 0)
+  const resolvedHeight =
+    height && height > 0
+      ? height
+      : containerHeight.value > 0
+        ? containerHeight.value
+        : (threeContainerRef.value?.getBoundingClientRect().height ?? 0)
+  const dpr = renderDpr.value
+  if (resolvedWidth <= 0 || resolvedHeight <= 0 || dpr <= 0) return false
+  if (
+    lastWebGpuViewport.width === resolvedWidth &&
+    lastWebGpuViewport.height === resolvedHeight &&
+    lastWebGpuViewport.dpr === dpr
+  ) {
+    return false
+  }
+  lastWebGpuViewport = { width: resolvedWidth, height: resolvedHeight, dpr }
+  webglOverlayTracker.markDirty()
+  pendingWorldRender = true
+  bridge.setViewportSize(resolvedWidth, resolvedHeight, dpr)
+  return true
+}
+
+function syncWebGpuSceneObjects(force = false, precomputedRoots?: DualCanvasSceneRoots): void {
+  const bridge = getActiveWebGpuBridge()
+  if (!bridge) return
+  const sceneRoots = precomputedRoots ?? readDualCanvasSceneRoots()
+  if (sceneRoots.modelFallbackMesh?.parent) {
+    sceneRoots.modelFallbackMesh.updateWorldMatrix(true, false)
+  }
+  const nextRoots = collectWebGpuSyncRoots(sceneRoots)
+  const skyChildCount = sceneRoots.skyRoot?.visible ? sceneRoots.skyRoot.children.length : -1
+  const unchanged =
+    !force &&
+    skyChildCount === lastWebGpuSkyChildCount &&
+    nextRoots.length === lastWebGpuSyncRoots.length &&
+    nextRoots.every((root, index) => root === lastWebGpuSyncRoots[index])
+  if (unchanged) return
+  lastWebGpuSyncRoots = nextRoots
+  lastWebGpuSkyChildCount = skyChildCount
+  bridge.syncSceneObjects(nextRoots)
+}
+
+function applyWebGpuActiveState(active: boolean): void {
+  const changed = isWebGpuActive.value !== active
+  isWebGpuActive.value = active
+  settingsStore.setActiveRenderBackend(active ? 'webgpu' : 'webgl2')
+  lastWebGpuViewport = { width: 0, height: 0, dpr: 0 }
+  lastWebGpuSyncRoots = []
+  lastWebGpuSkyChildCount = -1
+  webgpuShadowSynced = false
+  webglOverlayTracker.reset()
+  runOutlinePassThisFrame = true
+  pendingWorldRender = true
+  hasRenderedWebGpuFrame = false
+  lastPerfGpuSampledAt = 0
+
+  if (active) {
+    if (activeWebGlRenderer) {
+      activeWebGlRenderer.shadowMap.autoUpdate = false
+      activeWebGlRenderer.setClearColor(0x000000, 0)
+    }
+    furnitureContext?.webgpu?.setGpuFrameListener?.((ms, sampledAt) => {
+      if (isWebGpuActive.value) {
+        recordWebGpuTiming(ms, sampledAt)
+      }
+    })
+    furnitureContext?.webgpu?.setAntiAliasing?.(settingsStore.settings.antiAliasing)
+    furnitureContext?.webgpu?.setShadowDistance?.(settingsStore.settings.shadowDistance)
+    furnitureContext?.webgpu?.setLocalLighting?.(settingsStore.settings.furnitureLighting)
+    furnitureContext?.webgpu?.setHomeGrass?.(webgpuGrassPayload.value)
+    syncWebGpuViewportSize()
+    syncWebGpuSceneObjects(true)
+    furnitureContext?.webgpu?.invalidateShadow()
+    webgpuShadowSynced = true
+    if (changed) captureRevision.value++
+    invalidateScene()
+    return
+  }
+
+  furnitureContext?.webgpu?.setHomeGrass?.(null)
+  furnitureContext?.webgpu?.setGpuFrameListener?.(null)
+  activeWebGlRenderer?.setClearColor(canvasClearColor.value, 1)
+  if (activeWebGlRenderer) activeWebGlRenderer.shadowMap.needsUpdate = true
+  if (changed) {
+    captureRevision.value++
+    invalidateScene({ shadows: true })
+  }
+}
+
+function cancelBackendSwitchLoading(): void {
+  if (activeBackendSwitchSession === undefined) return
+  const session = activeBackendSwitchSession
+  activeBackendSwitchSession = undefined
+  useLoadingStore().cancelLoading(session)
+}
+
+async function syncRenderBackend(): Promise<void> {
+  const mySwitchSeq = ++backendSwitchSeq
+  cancelBackendSwitchLoading()
+
+  const furniture = furnitureContext
+  if (!furniture || isEditorDisposed) {
+    waitingInitialWebGpuMount = false
+    applyWebGpuActiveState(false)
+    return
+  }
+
+  const preference = settingsStore.settings.renderBackend
+  const isStale = () =>
+    isEditorDisposed ||
+    furnitureContext !== furniture ||
+    settingsStore.settings.renderBackend !== preference ||
+    mySwitchSeq !== backendSwitchSeq
+
+  const commitBackend = async () => {
+    let backend: 'webgpu' | 'webgl2' = 'webgl2'
+    try {
+      backend = await furniture.activateWebGpu(preference, webgpuCanvasRef.value)
+    } finally {
+      waitingInitialWebGpuMount = false
+    }
+    if (isStale()) return
+    applyWebGpuActiveState(backend === 'webgpu')
+    if (backend !== 'webgpu') {
+      sceneEnvironment?.beforeRender()
+      invalidateScene({ shadows: true })
+    }
+  }
+
+  const wasWebGpuActive = isWebGpuActive.value || furniture.getActiveBackend() === 'webgpu'
+  if (preference === 'webgl2' && wasWebGpuActive) {
+    const loading = useLoadingStore()
+    await runWebGl2BackendSwitch({
+      isStale,
+      syncEnvironment: () => {
+        sceneEnvironment?.setShadowsEnabled(settingsStore.settings.shadowsEnabled)
+        sceneEnvironment?.update(
+          settingsStore.settings.lightingMode,
+          settingsStore.settings.todMinute
+        )
+        furniture.beforeRender()
+      },
+      prepareForWebGl2: (stale, onProgress) => furniture.prepareForWebGl2(stale, onProgress),
+      commitSwitch: commitBackend,
+      startLoading: () => {
+        const session = loading.startLoading('environment', 1, 'staged', { showDelayMs: 100 })
+        activeBackendSwitchSession = session
+        return session
+      },
+      onProgress: (completed, total, phase, session) => {
+        if (loading.phase !== phase || loading.total !== total) {
+          loading.setPhase(phase, total, session)
+        }
+        loading.updateProgress(completed, 0, session)
+      },
+      finishLoading: (session) => {
+        if (activeBackendSwitchSession === session) activeBackendSwitchSession = undefined
+        loading.finishLoading(session)
+      },
+      cancelLoading: (session) => {
+        if (activeBackendSwitchSession === session) activeBackendSwitchSession = undefined
+        loading.cancelLoading(session)
+      },
+      failLoading: (error, session) => {
+        if (activeBackendSwitchSession === session) activeBackendSwitchSession = undefined
+        loading.failLoading(error, session)
+      },
+    })
+    return
+  }
+
+  await commitBackend()
+}
+
 onUnmounted(() => {
   isEditorDisposed = true
+  backendSwitchSeq++
+  cancelBackendSwitchLoading()
+  waitingInitialWebGpuMount = false
+  cancelOutlinePrewarm()
+  if (isDev) setPerfWebGpuStatsGetter(undefined)
+  isWebGpuActive.value = false
+  settingsStore.setActiveRenderBackend('webgl2')
+  activeWebGlRenderer = null
+  activeThreeScene = null
   disposeCapture()
   gpuFrameTimer?.dispose()
   gpuFrameTimer = null
@@ -727,13 +1213,25 @@ onUnmounted(() => {
   environmentTransition = null
   sceneEnvironment?.dispose()
   sceneEnvironment = null
+  furnitureContext?.webgpu?.setHomeGrass?.(null)
+  furnitureContext?.webgpu?.setGpuFrameListener?.(null)
   furnitureContext?.dispose()
   furnitureContext = null
+  webgpuGrid.dispose()
+  webgpuAxes.dispose()
   restoreRenderFunction?.()
   restoreRenderFunction = null
 })
 
 function handleTresReady(context: any) {
+  backendSwitchSeq++
+  cancelBackendSwitchLoading()
+  isWebGpuActive.value = false
+  waitingInitialWebGpuMount = false
+  cancelOutlinePrewarm()
+  settingsStore.setActiveRenderBackend('webgl2')
+  activeWebGlRenderer = null
+  activeThreeScene = null
   disposeCapture()
   gpuFrameTimer?.dispose()
   gpuFrameTimer = null
@@ -741,6 +1239,8 @@ function handleTresReady(context: any) {
   environmentTransition = null
   sceneEnvironment?.dispose()
   sceneEnvironment = null
+  furnitureContext?.webgpu?.setHomeGrass?.(null)
+  furnitureContext?.webgpu?.setGpuFrameListener?.(null)
   furnitureContext?.dispose()
   furnitureContext = null
   console.log('[ThreeEditor] TresCanvas ready')
@@ -750,10 +1250,15 @@ function handleTresReady(context: any) {
   const scene = toRaw(context.scene.value)
 
   if (renderer && scene) {
+    activeWebGlRenderer = renderer
+    activeThreeScene = scene
     const timer = createGpuFrameTimer(
       renderer.getContext(),
-      () => settingsStore.settings.showFpsMonitor,
-      recordGpuFrame
+      () => settingsStore.settings.showFpsMonitor || isPerfEnabled(),
+      (ms, sampledAt) => {
+        if (settingsStore.settings.showFpsMonitor) recordGpuFrame(ms, sampledAt)
+        if (ms !== null && isPerfEnabled()) recordPhase('frame.webgl.gpuMs', ms)
+      }
     )
     gpuFrameTimer = timer
     // 2. 色调映射
@@ -777,6 +1282,7 @@ function handleTresReady(context: any) {
       const activeFurniture = furnitureContext
       activeFurniture.beforeRender()
       sceneEnvironment.beforeRender()
+      const prepStart = beginPhase('env.prepareScene')
       void activeFurniture
         .prepareScene(
           () =>
@@ -784,15 +1290,22 @@ function handleTresReady(context: any) {
             furnitureContext !== activeFurniture ||
             Boolean(environmentTransition?.pending)
         )
+        .finally(() => endPhase('env.prepareScene', prepStart))
         .catch(() => {})
+    }
+
+    const requestWorldRender = () => {
+      pendingWorldRender = true
+      context.renderer.invalidate()
     }
 
     sceneEnvironment = createSceneEnvironment(
       renderer,
       scene,
-      () => context.renderer.invalidate(),
+      requestWorldRender,
       renderQuality.shadingQuality,
       {
+        isWebGpuActive: () => isWebGpuActive.value,
         prepareObject: (root, stale) =>
           furnitureContext?.prepareObject(root, stale, { shadows: false }) ?? Promise.resolve(true),
         onEnvironmentReady: warmCurrentScene,
@@ -804,9 +1317,13 @@ function handleTresReady(context: any) {
         renderer,
         scene,
         getCamera: () => captureCamera ?? toRaw(context.camera.activeCamera.value),
-        invalidate: () => context.renderer.invalidate(),
+        invalidate: requestWorldRender,
         materialAnimation: !settingsStore.settings.onDemandRendering,
         isEnvironmentReady: () => sceneEnvironment?.isEnvironmentReady() ?? true,
+        renderBackend: settingsStore.settings.renderBackend,
+        antiAliasing: settingsStore.settings.antiAliasing,
+        shadowDistance: settingsStore.settings.shadowDistance,
+        localLighting: settingsStore.settings.furnitureLighting,
         onContextRestored: () => {
           captureRevision.value++
           sceneEnvironment?.reset()
@@ -832,11 +1349,32 @@ function handleTresReady(context: any) {
         furniture.beforeRender()
         environment.beforeRender()
       },
-      invalidate: () => context.renderer.invalidate(),
+      invalidate: requestWorldRender,
       getRevision: () => captureRevision.value,
       getViewportCamera: () => activeCameraRef.value,
       isViewportReady: () => isCaptureReady('viewport'),
       waitUntilViewportReady: (signal) => waitUntilCaptureReady('viewport', signal),
+      webgpu: {
+        isActive: () => getActiveWebGpuBridge() !== null,
+        renderFrame: (camera) => {
+          const bridge = getActiveWebGpuBridge()
+          if (!bridge) return
+          renderWebGpuWorldFrame(bridge, camera)
+        },
+        captureCanvas: async () => {
+          const bridge = getActiveWebGpuBridge()
+          if (!bridge) return null
+          return bridge.captureCanvas()
+        },
+        withOverlayPass: (draw) => {
+          webglOverlayTracker.markDirty()
+          webglOverlayTracker.markPainted()
+          return withWebGlWorldHidden(collectWebGlHiddenRoots(readDualCanvasSceneRoots()), draw)
+        },
+        markOverlayDirty: () => {
+          webglOverlayTracker.markDirty()
+        },
+      },
       withCamera(camera, draw) {
         const previous = captureCamera
         captureCamera = camera
@@ -862,7 +1400,10 @@ function handleTresReady(context: any) {
       prepare(stale, progress) {
         furniture.beforeRender()
         environment.beforeRender()
-        return furniture.prepareScene(stale, progress)
+        const prepStart = beginPhase('env.prepareScene')
+        return furniture.prepareScene(stale, progress).finally(() => {
+          endPhase('env.prepareScene', prepStart)
+        })
       },
       start() {
         captureRevision.value++
@@ -875,6 +1416,7 @@ function handleTresReady(context: any) {
       },
       finish() {
         captureRevision.value++
+        syncWebGpuSceneObjects(true)
         loading.finishLoading(session)
       },
       cancel() {
@@ -885,7 +1427,7 @@ function handleTresReady(context: any) {
         captureRevision.value++
         loading.failLoading(error, session)
       },
-      invalidate: () => context.renderer.invalidate(),
+      invalidate: requestWorldRender,
     })
 
     // Prewarm static scene helpers (AxesHelper, origin marker, grid) when studio mode
@@ -905,14 +1447,18 @@ function handleTresReady(context: any) {
       syncDynamicCameraFar(camera)
 
       let appliedSmoothedPose = false
-      const controls: any = getOrbitControlsInstance()
+      const boundControls = resolveBoundOrbitControls(
+        getOrbitControlsInstance() as OrbitControlsLike | null,
+        camera
+      )
       if (
         !captureCamera &&
         controlMode.value === 'orbit' &&
         !isOrthographic.value &&
-        controls?.target &&
+        boundControls &&
         (isOrbitInteracting || orbitSmoothingPending)
       ) {
+        const controls = boundControls.controls
         const now = performance.now()
         const rawDt = lastOrbitFrameTime > 0 ? (now - lastOrbitFrameTime) / 1000 : 1 / 60
         lastOrbitFrameTime = now
@@ -920,7 +1466,7 @@ function handleTresReady(context: any) {
         const alpha = 1 - Math.exp(-ORBIT_SMOOTH_LAMBDA * dt)
 
         savedGoalPos.copy(camera.position)
-        savedGoalTarget.copy(controls.target)
+        savedGoalTarget.copy(controls.target!)
 
         if (!smoothOrbitReady) {
           smoothOrbitPos.copy(savedGoalPos)
@@ -970,10 +1516,112 @@ function handleTresReady(context: any) {
         appliedSmoothedPose = true
       }
 
+      smoothOrbitActiveThisFrame = appliedSmoothedPose
       try {
-        renderer.render(context.scene.value, camera)
+        const webgpuBridge = getActiveWebGpuBridge()
+        if (webgpuBridge) {
+          camera.updateMatrixWorld()
+          const viewportResized = syncWebGpuViewportSize()
+          // Skip WebGPU world render whenever no world invalidation occurred and camera/viewport/shadows are unchanged
+          // (covers both explicit invalidateOverlay() and Tres/TransformControls internal axis-hover redraws).
+          const canSkipWebGpuWorld =
+            !pendingWorldRender &&
+            !viewportResized &&
+            hasRenderedWebGpuFrame &&
+            settingsStore.settings.onDemandRendering &&
+            !appliedSmoothedPose &&
+            !renderer.shadowMap.needsUpdate &&
+            !captureCamera &&
+            !isTransformDragging.value &&
+            matricesMatch(camera.matrixWorld, lastWebGpuCamMatrixWorld) &&
+            matricesMatch(camera.projectionMatrix, lastWebGpuCamProjection)
+          pendingWorldRender = false
+
+          let sceneRoots: DualCanvasSceneRoots | undefined
+          if (!canSkipWebGpuWorld) {
+            const beforeStart = beginPhase('frame.beforeRender')
+            furnitureContext?.beforeRender()
+            // WebGPU computes its own shadow frustum; skip Three's WebGL2 shadow-bounds traversal.
+            endPhase('frame.beforeRender', beforeStart)
+
+            renderer.shadowMap.autoUpdate = false
+            if (renderer.shadowMap.needsUpdate) {
+              if (!webgpuShadowSynced) webgpuBridge.invalidateShadow()
+              renderer.shadowMap.needsUpdate = false
+            }
+            webgpuShadowSynced = false
+            sceneRoots = readDualCanvasSceneRoots()
+            renderWebGpuWorldFrame(webgpuBridge, camera, sceneRoots)
+            hasRenderedWebGpuFrame = true
+            lastWebGpuCamMatrixWorld.copy(camera.matrixWorld)
+            lastWebGpuCamProjection.copy(camera.projectionMatrix)
+          } else {
+            incrementCounter('frame.webgpu.overlayOnlySkipped')
+          }
+
+          const gizmoActive = shouldShowGizmo.value
+          const gizmoControls: any = gizmoActive
+            ? (transformRef.value && (transformRef.value.instance || transformRef.value.value)) ||
+              transformRef.value
+            : null
+          const pivotObj = gizmoActive ? gizmoPivot.value : null
+          if (pivotObj) pivotObj.updateMatrixWorld(false)
+
+          const overlayDecision = webglOverlayTracker.evaluate({
+            hasContent: hasWebGlOverlayContent(),
+            cameraMatrixWorld: camera.matrixWorld,
+            cameraProjection: camera.projectionMatrix,
+            viewportWidth: renderer.domElement.width,
+            viewportHeight: renderer.domElement.height,
+            gizmoActive,
+            gizmoMounted: Boolean(gizmoControls),
+            gizmoDragging: isTransformDragging.value,
+            gizmoAxis: gizmoControls?.axis ?? null,
+            gizmoMode: editorStore.gizmoMode || 'translate',
+            gizmoSpace: transformSpace.value,
+            gizmoSize: gizmoSize.value,
+            gizmoEnabled: !isCameraMoving.value,
+            gizmoPivotMatrixWorld: pivotObj ? pivotObj.matrixWorld : null,
+          })
+          runOutlinePassThisFrame = overlayDecision.runOutlinePass
+
+          if (overlayDecision.action === 'render') {
+            const overlayStart = beginPhase('frame.webgl.overlay')
+            const hiddenRoots = collectWebGlHiddenRoots(sceneRoots ?? readDualCanvasSceneRoots())
+            const previousShadowEnabled = renderer.shadowMap.enabled
+            renderer.shadowMap.enabled = false
+            renderer.setClearColor(0x000000, 0)
+            try {
+              withWebGlWorldHidden(hiddenRoots, () => {
+                renderer.render(context.scene.value, camera)
+              })
+            } finally {
+              renderer.shadowMap.enabled = previousShadowEnabled
+            }
+            endPhase('frame.webgl.overlay', overlayStart)
+          } else if (overlayDecision.action === 'clear') {
+            const overlayStart = beginPhase('frame.webgl.overlay')
+            renderer.setClearColor(0x000000, 0)
+            renderer.clear()
+            endPhase('frame.webgl.overlay', overlayStart)
+          } else if (!overlayDecision.runOutlinePass) {
+            incrementCounter('frame.webgl.overlaySkipped')
+          }
+        } else {
+          pendingWorldRender = false
+          runOutlinePassThisFrame = true
+          const beforeStart = beginPhase('frame.beforeRender')
+          furnitureContext?.beforeRender()
+          sceneEnvironment?.beforeRender()
+          endPhase('frame.beforeRender', beforeStart)
+
+          const webglStart = beginPhase('frame.webgl.render')
+          renderer.render(context.scene.value, camera)
+          endPhase('frame.webgl.render', webglStart)
+        }
         notifyFrameRendered()
       } finally {
+        smoothOrbitActiveThisFrame = false
         if (appliedSmoothedPose) {
           camera.position.copy(savedGoalPos)
           camera.lookAt(savedGoalTarget)
@@ -986,40 +1634,188 @@ function handleTresReady(context: any) {
     }
     restoreRenderFunction = () => context.renderer.replaceRenderFunction(renderMainScene)
     context.renderer.replaceRenderFunction((notifyFrameRendered: () => void) => {
-      if (environmentTransition?.pending) {
+      if (environmentTransition?.pending || waitingInitialWebGpuMount) {
         notifyFrameRendered()
         return
       }
       const camera = toRaw(context.camera.activeCamera.value)
       if (!camera) return
-      const endGpuFrame = timer.beginFrame()
+      const frameStart = beginPhase('frame.total')
+      const endGpuFrame = isWebGpuActive.value ? undefined : timer.beginFrame()
       try {
-        furnitureContext?.beforeRender()
-        sceneEnvironment?.beforeRender()
         renderMainScene(notifyFrameRendered)
       } finally {
+        endPhase('frame.total', frameStart)
         // Post-render selection overlays are queued as microtasks. End after
         // those draws so the query covers shadows, scene, mask and overlay.
         if (endGpuFrame) queueMicrotask(endGpuFrame)
       }
     })
+
+    // Prewarm WebGL2 selectionOutline shaders during idle so first hover never stalls.
+    const scheduleOutlinePrewarm = () => {
+      const run = () => {
+        outlinePrewarmHandle = null
+        outlinePrewarmUsesRic = false
+        if (isEditorDisposed) return
+        const cam = activeCameraRef.value ?? toRaw(context.camera.activeCamera.value)
+        if (cam) {
+          prewarmSelectionOutline(renderer, cam)
+          if (webglOverlayTracker.hasPaintedContent) webglOverlayTracker.markDirty()
+        }
+      }
+      if (typeof requestIdleCallback === 'function') {
+        outlinePrewarmUsesRic = true
+        outlinePrewarmHandle = requestIdleCallback(run, { timeout: 1000 })
+      } else {
+        outlinePrewarmUsesRic = false
+        outlinePrewarmHandle = setTimeout(run, 300) as unknown as number
+      }
+    }
+    scheduleOutlinePrewarm()
   }
 
   // 连接场景的 invalidate 函数
   if (context.renderer?.invalidate) {
-    setSceneInvalidate((shadows) => {
-      if (shadows) renderer.shadowMap.needsUpdate = true
-      context.renderer.invalidate()
+    setSceneInvalidate(
+      (shadows) => {
+        pendingWorldRender = true
+        webglOverlayTracker.markDirty()
+        if (shadows) {
+          if (renderer) renderer.shadowMap.needsUpdate = true
+          const webgpuBridge = getActiveWebGpuBridge()
+          if (webgpuBridge) {
+            webgpuBridge.invalidateShadow()
+            webgpuShadowSynced = true
+          }
+        }
+        context.renderer.invalidate()
+      },
+      () => {
+        webglOverlayTracker.markDirty()
+        context.renderer.invalidate()
+      }
+    )
+  }
+
+  // Gate premature WebGL2 frames while WebGPU mounts on initial startup.
+  if (
+    settingsStore.settings.renderBackend !== 'webgl2' &&
+    isWebGpuSupported() &&
+    Boolean(webgpuCanvasRef.value)
+  ) {
+    waitingInitialWebGpuMount = true
+  }
+  if (isDev) {
+    setPerfWebGpuStatsGetter(() => {
+      const stats = furnitureContext?.webgpu?.getStats?.()
+      return stats ? { ...(stats as Record<string, unknown>) } : null
     })
   }
+  void syncRenderBackend()
 }
 
 watch(
+  () => settingsStore.settings.renderBackend,
+  () => {
+    if (isDev) {
+      setPerfWebGpuStatsGetter(() => {
+        const stats = furnitureContext?.webgpu?.getStats?.()
+        return stats ? { ...(stats as Record<string, unknown>) } : null
+      })
+    }
+    void syncRenderBackend()
+  }
+)
+watch(
+  () => settingsStore.settings.antiAliasing,
+  (mode) => {
+    furnitureContext?.webgpu?.setAntiAliasing?.(mode)
+    if (isWebGpuActive.value) {
+      captureRevision.value++
+      invalidateScene()
+    }
+  }
+)
+watch(
+  () => settingsStore.settings.shadowDistance,
+  (tier) => {
+    furnitureContext?.webgpu?.setShadowDistance?.(tier)
+    if (isWebGpuActive.value) {
+      captureRevision.value++
+      invalidateScene({ shadows: true })
+    }
+  }
+)
+watch(
+  () => settingsStore.settings.furnitureLighting,
+  (tier) => {
+    furnitureContext?.webgpu?.setLocalLighting?.(tier)
+    if (isWebGpuActive.value) {
+      captureRevision.value++
+      invalidateScene()
+    }
+  }
+)
+watch(
+  [() => uiStore.lampPreviewMode, furnitureRender],
+  ([mode, layer], previous) => {
+    const lampLayer = layer as LampCapableFurnitureLayer | null
+    if (!lampLayer?.setLampStateOverride) return
+    const prevMode = previous?.[0]
+    if (
+      prevMode === undefined &&
+      mode === 'saved' &&
+      lampLayer.getLampStateOverride?.() === 'saved'
+    ) {
+      return
+    }
+    lampLayer.setLampStateOverride(mode)
+    captureRevision.value++
+    invalidateScene()
+  },
+  { immediate: true }
+)
+watch(renderDpr, () => {
+  if (syncWebGpuViewportSize()) {
+    invalidateScene()
+  }
+})
+watch(
   [terrainEnabled, terrainObject, terrainDecorObjects, terrainDecorRevision],
-  () => invalidateScene({ shadows: true }),
+  () => {
+    syncWebGpuSceneObjects(true)
+    invalidateScene({ shadows: true })
+  },
   { flush: 'post' }
 )
-watch(grassObject, () => invalidateScene(), { flush: 'post' })
+watch(
+  grassObject,
+  () => {
+    syncWebGpuSceneObjects(true)
+    invalidateScene()
+  },
+  { flush: 'post' }
+)
+watch(
+  modelFallbackMesh,
+  () => {
+    if (!isWebGpuActive.value) return
+    syncWebGpuSceneObjects(true)
+    invalidateScene()
+  },
+  { flush: 'post' }
+)
+watch(
+  webgpuGrassPayload,
+  (payload) => {
+    if (!isWebGpuActive.value) return
+    furnitureContext?.webgpu?.setHomeGrass?.(payload)
+    syncWebGpuSceneObjects(true)
+    invalidateScene()
+  },
+  { flush: 'post' }
+)
 watch(
   () => settingsStore.settings.onDemandRendering,
   (onDemand) => furnitureContext?.setMaterialAnimation(!onDemand),
@@ -1028,7 +1824,19 @@ watch(
 // 网格只切换 visible，场景图不变；按需渲染下需要显式请求重绘。
 watch(
   () => settingsStore.settings.showGrid,
-  () => invalidateScene(),
+  () => {
+    syncWebGpuSceneObjects(true)
+    invalidateScene()
+  },
+  { flush: 'post' }
+)
+watch(
+  [backgroundTexture, shouldShowBackground, isWorldBuildScheme, terrainError],
+  () => {
+    if (!isWebGpuActive.value) return
+    syncWebGpuSceneObjects(true)
+    invalidateScene()
+  },
   { flush: 'post' }
 )
 
@@ -1059,18 +1867,20 @@ function handleToggleCameraMode() {
 let _prevCamX = NaN,
   _prevCamY = NaN,
   _prevCamZ = NaN
+const postRenderSizeScratch = new Vector2()
 
 // 渲染后回调（仅在 TresJS 实际渲染主场景后触发）
 function handlePostRender(context: any) {
-  if (environmentTransition?.pending) return
+  if (environmentTransition?.pending || waitingInitialWebGpuMount) return
   recordRenderFrame()
+  completePendingFirstFrame()
 
   const renderer = context.renderer?.instance as WebGLRenderer | undefined
   const camera = activeCameraRef.value
 
   if (!renderer || !camera) return
 
-  // 检测帧间相机位移
+  // 检测帧间相机位移（平滑轨道帧已由 renderMainScene.finally 统一续帧，避免双次 invalidateScene）
   const cam = camera as any
   const cx = cam.position.x,
     cy = cam.position.y,
@@ -1080,23 +1890,29 @@ function handlePostRender(context: any) {
   _prevCamY = cy
   _prevCamZ = cz
 
-  if (moved) {
+  if (moved && !smoothOrbitActiveThisFrame) {
     // 移动中：继续请求下一帧，阴影由光源/投影物的脏状态独立更新
     invalidateScene()
   }
 
   if (currentDisplayMode.value !== 'model') return
+  if (isWebGpuActive.value && !runOutlinePassThisFrame) return
 
-  const size = renderer.getSize(new Vector2())
+  const size = renderer.getSize(postRenderSizeScratch)
 
   // 1. 渲染 mask pass 到离屏 RT（主场景已由 TresJS 渲染完成）
+  const maskStart = beginPhase('frame.outline.maskPass')
   const hasMask = renderSelectionOutlineMaskPass(renderer, camera as Camera, size.x, size.y)
+  endPhase('frame.outline.maskPass', maskStart)
 
   // 2. 叠加 outline overlay 到主帧缓冲
   if (hasMask) {
+    webglOverlayTracker.markPainted()
     queueMicrotask(() => {
       if (isEditorDisposed) return
+      const overlayStart = beginPhase('frame.outline.overlayPass')
       renderSelectionOutlineOverlay(renderer)
+      endPhase('frame.outline.overlayPass', overlayStart)
     })
   }
 }
@@ -1114,6 +1930,7 @@ const {
 const {
   tooltipVisible,
   tooltipData,
+  tooltipPosition,
   handlePointerMove: handleTooltipPointerMove,
   hideTooltip,
 } = useThreeTooltip(
@@ -1126,42 +1943,54 @@ const {
   isCameraMoving
 )
 
+// Keep tooltip refs in a stable wrapper object so pointer-move updates do not re-render ThreeEditor.
+const tooltipRefs = {
+  visible: tooltipVisible,
+  data: tooltipData,
+  position: tooltipPosition,
+}
+
 function handlePointerMoveWithTooltip(evt: PointerEvent) {
-  // 触控下禁用 hover tooltip（触摸交互由 pointer route 管理）
-  if (evt.pointerType === 'touch') {
-    hideTooltip()
-    return
+  const moveStart = beginPhase('pointer.move.total')
+  try {
+    // 触控下禁用 hover tooltip（触摸交互由 pointer route 管理）
+    if (evt.pointerType === 'touch') {
+      hideTooltip()
+      return
+    }
+
+    // 如果应该禁用框选，跳过选择逻辑
+    if (cameraInput.shouldDisableSelection.value || !isInteractionReady.value) {
+      hideTooltip()
+      return
+    }
+
+    handlePointerMove(evt)
+    // 3D 中没有拖动选框以外的拖拽逻辑，这里直接用 selectionRect 是否存在来判断是否在框选
+    const isSelecting = !!selectionRect.value || lassoPoints.value.length > 0
+    // 仅在 Gizmo 显示时，使用 TransformControls 自身的 axis 状态判断是否 hover 在 Gizmo 上
+    if (shouldShowGizmo.value) {
+      // TresJS 组件通常通过 .instance 或 .value 暴露底层 Three 对象，这里统一做一次兼容处理
+      const controls: any =
+        (transformRef.value && (transformRef.value.instance || transformRef.value.value)) ||
+        transformRef.value
+
+      // TransformControls 在 hover 某个轴/平面时会将 axis 设置为对应字符串；未 hover 时为 null
+      isPointerOverGizmo.value = !!controls?.axis
+    } else {
+      isPointerOverGizmo.value = false
+    }
+
+    if (isPointerOverGizmo.value) {
+      // 在 Gizmo 上时：隐藏 Tooltip，并保持物品 hover 为空（冻结）
+      hideTooltip()
+      return
+    }
+
+    handleTooltipPointerMove(evt, isSelecting)
+  } finally {
+    endPhase('pointer.move.total', moveStart)
   }
-
-  // 如果应该禁用框选，跳过选择逻辑
-  if (cameraInput.shouldDisableSelection.value || !isInteractionReady.value) {
-    hideTooltip()
-    return
-  }
-
-  handlePointerMove(evt)
-  // 3D 中没有拖动选框以外的拖拽逻辑，这里直接用 selectionRect 是否存在来判断是否在框选
-  const isSelecting = !!selectionRect.value || lassoPoints.value.length > 0
-  // 仅在 Gizmo 显示时，使用 TransformControls 自身的 axis 状态判断是否 hover 在 Gizmo 上
-  if (shouldShowGizmo.value) {
-    // TresJS 组件通常通过 .instance 或 .value 暴露底层 Three 对象，这里统一做一次兼容处理
-    const controls: any =
-      (transformRef.value && (transformRef.value.instance || transformRef.value.value)) ||
-      transformRef.value
-
-    // TransformControls 在 hover 某个轴/平面时会将 axis 设置为对应字符串；未 hover 时为 null
-    isPointerOverGizmo.value = !!controls?.axis
-  } else {
-    isPointerOverGizmo.value = false
-  }
-
-  if (isPointerOverGizmo.value) {
-    // 在 Gizmo 上时：隐藏 Tooltip，并保持物品 hover 为空（冻结）
-    hideTooltip()
-    return
-  }
-
-  handleTooltipPointerMove(evt, isSelecting)
 }
 
 // 处理容器滚轮事件
@@ -1273,6 +2102,23 @@ const gridSize = computed(() => {
   return backgroundSize.value
 })
 const { containerRotation, innerRotation, gridPosition } = useThreeGrid(gridBase)
+
+watch(
+  gridSize,
+  ({ width, height }) => {
+    webgpuGrid.setSize(width, height)
+    if (isWebGpuActive.value) invalidateScene()
+  },
+  { immediate: true }
+)
+watch(
+  gridColor,
+  (color) => {
+    webgpuGrid.setColor(color)
+    if (isWebGpuActive.value) invalidateScene()
+  },
+  { immediate: true }
+)
 
 // 视图切换函数（供命令系统调用）
 function switchToView(preset: ViewPreset) {
@@ -1400,20 +2246,30 @@ function getAddPosition(): [number, number, number] | null {
 onActivated(() => {
   captureActive = true
   publishCapture()
-  commandStore.setZoomFunctions(fitCameraToScene, focusOnSelection)
+  commandStore.setZoomFunctions(fitCameraToScene, focusOnSelection, focusOnItem)
   commandStore.setViewPresetFunction(switchToView)
   commandStore.setToggleCameraModeFunction(handleToggleCameraMode)
   getAddPositionFn.value = getAddPosition
+  if (isWebGpuActive.value) {
+    syncWebGpuViewportSize()
+    syncWebGpuSceneObjects()
+    invalidateScene()
+  }
 })
 
 // 当 3D 视图停用时，清除函数
 onDeactivated(() => {
   captureActive = false
   publishCapture()
-  commandStore.setZoomFunctions(null, null)
+  commandStore.setZoomFunctions(null, null, null)
   commandStore.setViewPresetFunction(null)
   commandStore.setToggleCameraModeFunction(null)
   getAddPositionFn.value = null
+  if (isTransformDragging.value) {
+    handleGizmoDragging(false)
+  }
+  cancelSelectionSession()
+  hideTooltip()
   clearTouchPointers()
   clearPointerRoute()
   isPointerOverGizmo.value = false
@@ -1438,10 +2294,17 @@ onDeactivated(() => {
       @contextmenu="handleNativeContextMenu"
       @wheel="handleContainerWheel"
     >
+      <canvas
+        v-show="isWebGpuActive"
+        ref="webgpuCanvasRef"
+        class="pointer-events-none absolute inset-0 h-full w-full"
+      />
       <TresCanvas
+        :alpha="true"
         :antialias="renderQuality.antialias"
         :dpr="renderDpr"
-        :clear-color="canvasClearColor"
+        :clear-color="tresClearColor"
+        :clear-alpha="tresClearAlpha"
         :shadow-map-type="PCFShadowMap"
         :render-mode="settingsStore.settings.onDemandRendering ? 'on-demand' : 'always'"
         :fps-limit="settingsStore.settings.fpsLimit || undefined"
@@ -1480,9 +2343,11 @@ onDeactivated(() => {
         />
 
         <!-- 轨道控制器：透视视图下使用中键旋转，正交视图下使用中键平移 -->
-        <!-- 使用 v-if 而非 :enabled，确保 flight 模式下完全移除控制器，避免事件竞态 -->
+        <!-- 绑定 activeCameraRef.uuid 为 key，确保 Perspective <-> Ortho 切换时重建控件并重新绑定事件监听 -->
         <OrbitControls
-          v-if="controlMode === 'orbit'"
+          v-if="controlMode === 'orbit' && activeCameraRef"
+          :key="activeCameraRef.uuid"
+          :camera="activeCameraRef"
           ref="orbitControlsRef"
           :target="cameraLookAt"
           :enabled="orbitControlsEnabled"
@@ -1526,6 +2391,7 @@ onDeactivated(() => {
               !isWorldBuildScheme &&
               (!terrainEnabled || terrainError)
             "
+            ref="backgroundMeshRef"
             :position="backgroundPosition"
             :rotation="backgroundRotation"
             :scale="[1, -1, 1]"
@@ -1549,9 +2415,10 @@ onDeactivated(() => {
           </TresMesh>
 
           <TresAxesHelper ref="axesRef" :args="[5000]" />
+          <primitive :object="webgpuAxes.group" :dispose="false" />
 
           <!-- 原点标记 - 放大以适应大场景 -->
-          <TresGroup :position="[0, 0, 0]">
+          <TresGroup ref="originMarkerRef" :position="[0, 0, 0]">
             <TresMesh>
               <TresSphereGeometry :args="[200, 16, 16]" />
               <TresMeshBasicMaterial :color="0xef4444" />
@@ -1577,23 +2444,27 @@ onDeactivated(() => {
 
         <!-- 辅助元素 - 适配大场景 - 移至世界空间 -->
         <TresGroup
-          v-if="(backgroundTexture || terrainObject) && !isWorldBuildScheme"
+          v-if="isGridMounted"
           :visible="settingsStore.settings.showGrid"
           :position="gridPosition"
           :rotation="containerRotation"
         >
           <TresGroup :rotation="innerRotation">
-            <!-- Grid 组件 -->
-            <LogDepthGrid
-              :args="[gridSize.width, gridSize.height]"
-              :cell-size="1000"
-              :section-size="1000"
-              :cell-color="gridColor"
-              :section-color="gridColor"
-              :fade-distance="50000"
-              :fade-strength="0.5"
-              :infinite-grid="false"
-            />
+            <!-- WebGL2 专用对数深度 Shader 网格（WebGPU 叠加层渲染期间隐藏） -->
+            <TresGroup ref="webglGridGroupRef">
+              <LogDepthGrid
+                :args="[gridSize.width, gridSize.height]"
+                :cell-size="1000"
+                :section-size="1000"
+                :cell-color="gridColor"
+                :section-color="gridColor"
+                :fade-distance="50000"
+                :fade-strength="0.5"
+                :infinite-grid="false"
+              />
+            </TresGroup>
+            <!-- WebGPU 深度测试网格（仅在 WebGPU pass 期间可见，由 Reverse-Z 深度缓冲正确遮挡） -->
+            <primitive :object="webgpuGrid.mesh" :dispose="false" />
           </TresGroup>
         </TresGroup>
 
@@ -1606,7 +2477,7 @@ onDeactivated(() => {
           ref="transformRef"
           :object="gizmoPivot"
           :camera="activeCameraForTransform"
-          :enabled="!isCameraMoving"
+          :enabled="!isCameraMoving || isTransformDragging"
           :mode="editorStore.gizmoMode || 'translate'"
           :space="transformSpace"
           :size="gizmoSize"
@@ -1634,7 +2505,7 @@ onDeactivated(() => {
     </div>
     <ThreeEditorOverlays
       :context-menu="contextMenuState"
-      :tooltip="{ visible: tooltipVisible, data: tooltipData }"
+      :tooltip="tooltipRefs"
       :selection="{ rect: selectionRect, lasso: lassoPoints }"
       :view-info="{ isOrthographic, controlMode, currentViewPreset }"
       :camera-debug-data="

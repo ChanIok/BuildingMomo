@@ -1546,7 +1546,8 @@ export const zhLocale = {
       label: '时间',
     },
     preview: {
-      label: '预览覆盖',
+      label: '预览',
+      hint: '临时切换灯具开关预览，不修改存档状态',
       active: '预览中',
       options: {
         saved: '按存档灯具状态显示',

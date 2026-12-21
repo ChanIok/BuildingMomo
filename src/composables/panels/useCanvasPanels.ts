@@ -4,6 +4,7 @@ import { useUIStore } from '@/stores/uiStore'
 interface CanvasPanels {
   showFurnitureLibrary: boolean
   showDyePanel: boolean
+  showLightingPanel?: boolean
 }
 
 const PANEL_MARGIN = 16
@@ -25,7 +26,10 @@ export function useCanvasPanels(panels: CanvasPanels, groupPanelWidth: Readonly<
     (open) => {
       if (!open) return
       panels.showFurnitureLibrary = false
-      if (!canShowAlongside.value) panels.showDyePanel = false
+      if (!canShowAlongside.value) {
+        panels.showDyePanel = false
+        if ('showLightingPanel' in panels) panels.showLightingPanel = false
+      }
     },
     { immediate: true, flush: 'sync' }
   )
@@ -46,11 +50,22 @@ export function useCanvasPanels(panels: CanvasPanels, groupPanelWidth: Readonly<
     { immediate: true, flush: 'sync' }
   )
 
+  watch(
+    () => panels.showLightingPanel ?? false,
+    (open) => {
+      if (open && !canShowAlongside.value) uiStore.groupPanelOpen = false
+    },
+    { immediate: true, flush: 'sync' }
+  )
+
   // 拖宽组面板或缩小画布时，保留组面板，避免打断正在进行的拖拽。
   watch(
     canShowAlongside,
     (alongside) => {
-      if (!alongside && uiStore.groupPanelOpen) panels.showDyePanel = false
+      if (!alongside && uiStore.groupPanelOpen) {
+        panels.showDyePanel = false
+        if ('showLightingPanel' in panels) panels.showLightingPanel = false
+      }
     },
     { flush: 'sync' }
   )

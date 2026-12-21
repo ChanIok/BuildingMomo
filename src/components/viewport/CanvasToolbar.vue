@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { useEditorStore } from '@/stores/editorStore'
 import { useCommandStore } from '@/stores/commandStore'
 import { useInputStore } from '@/stores/inputStore'
+import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/composables/app/useI18n'
 import { Button } from '@/components/ui/button'
@@ -26,6 +27,7 @@ import {
   ChevronDown,
   Package,
   Palette,
+  SunMedium,
   FolderTree,
 } from 'lucide-vue-next'
 import IconSelectionNew from '@/components/icons/IconSelectionNew.vue'
@@ -37,6 +39,7 @@ import IconSelectionToggle from '@/components/icons/IconSelectionToggle.vue'
 const editorStore = useEditorStore()
 const commandStore = useCommandStore()
 const input = useInputStore()
+const settingsStore = useSettingsStore()
 const uiStore = useUIStore()
 const { t } = useI18n()
 
@@ -131,6 +134,26 @@ const showDyePanel = computed({
   set: (val) => {
     if (val !== commandStore.showDyePanel) {
       commandStore.executeCommand('tool.toggleDyePanel')
+    }
+  },
+})
+
+// 光照面板入口（仅开启家园模拟光照时显示）
+const showLightingEntry = computed(
+  () => settingsStore.canUseExperimentalFeatures && settingsStore.settings.lightingMode === 'home'
+)
+
+watch(showLightingEntry, (visible) => {
+  if (!visible && commandStore.showLightingPanel) {
+    commandStore.showLightingPanel = false
+  }
+})
+
+const showLightingPanel = computed({
+  get: () => commandStore.showLightingPanel,
+  set: (val) => {
+    if (val !== commandStore.showLightingPanel) {
+      commandStore.executeCommand('tool.toggleLightingPanel')
     }
   },
 })
@@ -322,6 +345,26 @@ const showGroupPanel = computed({
           <Kbd v-if="input.bindings['tool.toggleDyePanel']" class="ml-1">{{
             input.bindings['tool.toggleDyePanel']
           }}</Kbd>
+        </TooltipContent>
+      </Tooltip>
+
+      <!-- 光照面板 Toggle（仅在模拟光照启用时显示） -->
+      <Tooltip v-if="showLightingEntry">
+        <TooltipTrigger as-child>
+          <div class="inline-flex">
+            <Toggle
+              size="sm"
+              v-model="showLightingPanel"
+              data-lighting-panel-toggle
+              :aria-label="t('command.tool.toggleLightingPanel')"
+              :aria-expanded="commandStore.showLightingPanel"
+            >
+              <SunMedium class="h-4 w-4" />
+            </Toggle>
+          </div>
+        </TooltipTrigger>
+        <TooltipContent side="top" class="text-xs">
+          {{ t('command.tool.toggleLightingPanel') }}
         </TooltipContent>
       </Tooltip>
 
