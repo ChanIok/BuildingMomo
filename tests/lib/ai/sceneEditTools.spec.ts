@@ -179,7 +179,7 @@ it('browses categories, paginates catalog by parent category, and renders catalo
   const { output } = await f.run(`
     const cats = await api.categories()
     const inParent = await api.catalog({ categoryId: 10, offset: 0, limit: 10 })
-    const atlas = await api.render([{ gameIds: [1, 2], label: '候选', kind: 'atlas' }])
+    const atlas = await api.render([{ gameIds: [1, 2], kind: 'atlas' }])
     console.log(cats.length, inParent.map((x) => x.gameId), inParent[0].colors, atlas.width)
   `)
   expect(output.ok).toBe(true)
@@ -188,7 +188,7 @@ it('browses categories, paginates catalog by parent category, and renders catalo
   })
   expect(f.scene.render).toHaveBeenCalledWith(
     null,
-    [{ label: '候选', kind: 'atlas', gameIds: [1, 2], layout: undefined }],
+    [{ label: '1', kind: 'atlas', gameIds: [1, 2], layout: undefined }],
     expect.any(AbortSignal),
     undefined
   )

@@ -27,7 +27,7 @@ vars 是会话持久化普通对象，仅支持有限数值 JSON 数据与家具
 完整数据留在 vars 中供代码筛选与计算；仅 console.log/return 的内容进入上下文，图片回执与编辑结果由宿主自动附上。
 
 ## 通用约定
-- 坐标与字段：Vector3 = {x,y,z}；position/bounds 为世界厘米、Z 向上；rotation 为视觉角度（度）；scale 为视觉 x/y/z；colors 为 {区域号:色盘编号}（未染色为 {}，写 0 或 {} 恢复默认色）。
+- 坐标与字段：Vector3 = {x,y,z}；position/bounds 为世界厘米、Z 向上，地面为 Z=0；rotation 为视觉角度（度）；scale 为视觉 x/y/z；colors 为 {区域号:色盘编号}（未染色为 {}，写 0 或 {} 恢复默认色）。
 - Furniture = {ref,instanceId,gameId,name,groupId,position,rotation,scale,colors,bounds:{min,max,source:'model-aabb'|'furniture-box'|'slide-path'}|null,load,localLoad}；load 为首件总负载，localLoad 为单件局部负载。
 - position 是家具轴点（未必在几何中心或底面），精确占空以 bounds 为准；bounds 为保守 AABB，接近不证明接触；ref 由宿主管理，须传读取到的家具对象或保留原 ref。
 - 方案目标：省略 schemeId 时使用本轮固定的默认方案（createScheme/switchScheme 不改变默认方案，操作新方案须显式传其 id）；api.camera() 与 kind:'viewport' 面板始终读取当前打开的 3D 视口。
@@ -50,7 +50,7 @@ api.load(target?,options?) → 默认统计完整方案（含隐藏、锁定）�
 ## 渲染（唯一出图入口）
 api.render(panels,layout?) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图。panels 为非空数组，支持渲染前台或任意后台方案（可跨方案拼图）：
 - scene（默认）：{items?,schemeId?,label?,focus?,camera?,todMinute?,width?,height?,color?,labels?}。items 或 schemeId 至少传其一。传 items 仅渲染指定家具，否则渲染方案全部可见家具；focus 必须是渲染对象的子集，仅控制取景，不隐藏其他家具；labels=true 标出 InstanceID；默认 ${defaultScenePanelSize}px、长边上限 ${maxScenePanelSize}px。camera={azimuth?,elevation?,fov?,distance?,target?}：azimuth 0=相机在 +X 朝内看、90=在 +Y 朝内看，elevation>0 为俯视，默认 45°/25°/45° 自动取景。实景默认跟随编辑器显示设置；todMinute 可指定家园时间（0..1440 分钟），不影响视口。回执 environment 包含实际光照模式、时间、阴影及家具灯光档位。
-- atlas：{items|gameIds,label,kind:'atlas',layout?}。items（场景家具）与 gameIds（目录候选，无需先摆放或打开方案）二选一；不接受 width/height/labels/camera；默认 4 列、240×232 单元格。
+- atlas：{items|gameIds,label?,kind:'atlas',layout?}。items（场景家具）与 gameIds（目录候选，无需先摆放或打开方案）二选一；不接受 width/height/labels/camera；默认 4 列、240×232 单元格。
 - viewport：{label?,kind:'viewport'}。捕获用户当前带地形/天空/阴影的 3D 实景画布，仅接受 label 与 kind；可与 scene/atlas 面板拼在同一张合图。
 layout={columns?,cellWidth?,cellHeight?}（面板内仅用于 atlas；外层省略时自动紧凑排版不裁切，显式指定时外层 cellHeight 须大于 32）。
 
@@ -679,9 +679,7 @@ export function createWorkbenchTools(
                 ...sceneOnlyKeys,
               ])
               const label =
-                p.label === undefined && p.kind !== 'atlas'
-                  ? String(index + 1)
-                  : readString(p.label, 'panel label')
+                p.label === undefined ? String(index + 1) : readString(p.label, 'panel label')
               if (
                 p.kind !== undefined &&
                 p.kind !== 'scene' &&
