@@ -1015,7 +1015,7 @@ export const enLocale = {
     modelGeometry: {
       label: 'Model Quality',
     },
-    quality: { low: 'Lite', medium: 'Standard' },
+    quality: { lowVram: 'Low VRAM', low: 'Lite', medium: 'Standard' },
     renderBackend: {
       label: 'Render Backend',
       options: {
@@ -1041,11 +1041,13 @@ export const enLocale = {
     antiAliasing: {
       label: 'Anti-Aliasing',
       options: {
+        auto: 'Auto (By Quality)',
         taa: 'TAA (Temporal Anti-Aliasing)',
         fxaa: 'FXAA (Fast Approximate Anti-Aliasing)',
         off: 'Off',
       },
       short: {
+        auto: 'Auto',
         taa: 'TAA',
         fxaa: 'FXAA',
         off: 'Off',
@@ -1130,6 +1132,15 @@ export const enLocale = {
       models: 'Models',
       shaders: 'Shaders',
       clear: 'Clear cache',
+    },
+    offscreenCache: {
+      limitLabel: 'Offscreen Render Pool Limit',
+      limitOff: 'Off',
+      limitCount: '{count} schemes',
+      releaseLabel: 'Offscreen Cache',
+      cachedCount: '{count} cached',
+      release: 'Clear cache',
+      released: 'Offscreen render cache released',
     },
     modelDye: {
       label: 'Model Dye',

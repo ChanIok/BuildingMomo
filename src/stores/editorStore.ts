@@ -409,6 +409,19 @@ export const useEditorStore = defineStore('editor', () => {
     triggerSelectionUpdate()
   }
 
+  function getVisibleItems(scheme: HomeScheme): AppItem[] {
+    const hiddenOwn = scheme.hiddenGroupIds.value
+    const hiddenCols = scheme.hiddenCollectionIds.value
+    if (hiddenOwn.size === 0 && hiddenCols.size === 0) return scheme.items.value
+    const allGroups = new Set(scheme.items.value.map((item) => Math.max(0, item.groupId)))
+    const hidden = new Set<number>([
+      ...hiddenOwn,
+      ...restrictedCollectionGroups(scheme.collectionTree.value, hiddenCols, allGroups),
+    ])
+    if (hidden.size === 0) return scheme.items.value
+    return scheme.items.value.filter((item) => !hidden.has(Math.max(0, item.groupId)))
+  }
+
   function getEditableItemIds(scheme: HomeScheme): Set<string> {
     const allGroups = scheme.items.value.map((item) => Math.max(0, item.groupId))
     const excluded = new Set([
@@ -624,6 +637,13 @@ export const useEditorStore = defineStore('editor', () => {
   const sceneVersion = ref(0)
   // 所有方案内容的持久化通知；后台编辑不使当前视口重建或取消加载。
   const workspaceVersion = ref(0)
+  // 按方案独立递增的版本号，使后台并发编辑不受前台或其他方案编辑干扰。
+  const schemeVersions = new WeakMap<HomeScheme, number>()
+
+  function getSchemeVersion(schemeId: string): number {
+    const scheme = getSchemeById(schemeId)
+    return scheme ? (schemeVersions.get(scheme) ?? 0) : 0
+  }
   const renderChanges: Array<{
     from: number
     to: number
@@ -683,6 +703,7 @@ export const useEditorStore = defineStore('editor', () => {
       if (scheme === activeScheme.value && constrainSelectionToEditable()) {
         triggerSelectionUpdate()
       }
+      schemeVersions.set(scheme, (schemeVersions.get(scheme) ?? 0) + 1)
       workspaceVersion.value++
       if (scheme === activeScheme.value) sceneVersion.value++
     }
@@ -746,7 +767,7 @@ export const useEditorStore = defineStore('editor', () => {
   // ========== 方案管理 ==========
 
   // 方案管理：创建新方案
-  function createScheme(name?: string): string {
+  function createScheme(name?: string, options?: { activate?: boolean }): string {
     const newScheme: HomeScheme = {
       id: generateUUID(),
       name: ref(name || t('scheme.unnamed')),
@@ -767,8 +788,8 @@ export const useEditorStore = defineStore('editor', () => {
 
     schemes.value = [...schemes.value, newScheme]
 
-    // 同步到 TabStore
-    tabStore.openSchemeTab(newScheme.id, newScheme.name.value)
+    // 同步到 TabStore；后台创建时传入 { activate: false } 不切换当前激活标签。
+    tabStore.openSchemeTab(newScheme.id, newScheme.name.value, options)
 
     return newScheme.id
   }
@@ -1104,6 +1125,7 @@ export const useEditorStore = defineStore('editor', () => {
     triggerRef(scheme.selectedItemIds)
     triggerRef(scheme.groupOrigins)
     workspaceVersion.value++
+    schemeVersions.set(scheme, (schemeVersions.get(scheme) ?? 0) + 1)
     if (scheme === activeScheme.value) sceneVersion.value++
     selectionVersion.value++
     historyVersion.value++
@@ -1496,6 +1518,7 @@ export const useEditorStore = defineStore('editor', () => {
     selectedItems,
     selectedCountByGroup,
     isItemEditable,
+    getVisibleItems,
     getEditableItemIds,
     effectiveHiddenGroupIds,
     effectiveLockedGroupIds,
@@ -1543,6 +1566,7 @@ export const useEditorStore = defineStore('editor', () => {
     // 手动触发更新 (Crucial for ShallowRef pattern)
     sceneVersion,
     workspaceVersion,
+    getSchemeVersion,
     recordRenderTransaction,
     getRenderChanges,
     selectionVersion,

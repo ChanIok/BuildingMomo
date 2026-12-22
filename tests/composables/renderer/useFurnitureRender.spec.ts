@@ -13,7 +13,12 @@ import {
   type WebGl2PreparePhase,
   type WebGpuBackendBridge,
 } from '@/composables/renderer/useFurnitureRender'
-import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
+import {
+  furnitureRender,
+  offscreenRenderPoolCount,
+  registerOffscreenRenderReleaser,
+  releaseOffscreenRenderCache,
+} from '@/composables/renderer/furnitureRenderState'
 
 const state = vi.hoisted(() => ({
   createRenderContext: vi.fn(),
@@ -503,4 +508,49 @@ it('runs staged WebGPU -> WebGL2 transition without unmounting early, cancels cl
   expect(failed).toBe(false)
   expect(failLoading).toHaveBeenCalledWith(boom, 9)
   expect(commitFallback).toHaveBeenCalledTimes(1)
+})
+
+it('passes through offscreen WebGPU bridge methods, getSharedAssets, and offscreen pool releaser state', async () => {
+  vi.stubGlobal('navigator', { gpu: { requestAdapter: vi.fn() } })
+  const sharedToken = { cacheTag: 'shared-assets' }
+  const renderOffscreenFrame = vi.fn(async () => null)
+  const releaseOffscreenResources = vi.fn()
+  const mock = createBridgeMock(true)
+  mock.bridge.renderOffscreenFrame = renderOffscreenFrame
+  mock.bridge.releaseOffscreenResources = releaseOffscreenResources
+  state.webgpu = mock.bridge
+  state.createLayer.mockReturnValue({
+    setup: vi.fn().mockResolvedValue(undefined),
+    getSharedAssets: vi.fn(() => sharedToken),
+    dispose: vi.fn(),
+  })
+
+  const owner = install()
+  await readyFurnitureRender()
+  expect(furnitureRender.value?.getSharedAssets?.()).toBe(sharedToken)
+
+  const canvas = {} as HTMLCanvasElement
+  expect(await owner.activateWebGpu('auto', canvas)).toBe('webgpu')
+  await owner.webgpu?.renderOffscreenFrame?.({
+    roots: [],
+    camera: {} as any,
+    width: 640,
+    height: 360,
+  })
+  expect(renderOffscreenFrame).toHaveBeenCalledTimes(1)
+
+  // Unmounting WebGPU releases offscreen GPU resources before unmounting the canvas.
+  owner.deactivateWebGpu()
+  expect(releaseOffscreenResources).toHaveBeenCalledTimes(1)
+
+  // Offscreen render cache registry dispatches to registered releaser and tracks count.
+  offscreenRenderPoolCount.value = 2
+  const releaser = vi.fn(() => {
+    offscreenRenderPoolCount.value = 0
+  })
+  registerOffscreenRenderReleaser(releaser)
+  releaseOffscreenRenderCache()
+  expect(releaser).toHaveBeenCalledTimes(1)
+  expect(offscreenRenderPoolCount.value).toBe(0)
+  registerOffscreenRenderReleaser(null)
 })

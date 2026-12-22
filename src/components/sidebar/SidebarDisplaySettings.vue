@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch, onMounted, onUnmounted } from 'vue'
 import {
+  AI_OFFSCREEN_POOL_LIMIT_MAX,
+  AI_OFFSCREEN_POOL_LIMIT_MIN,
   ANTI_ALIASING_MODES,
   HOME_DOCK_THEMES,
   HOME_DOCK_ZONES,
   HOME_GRASS_DISTANCES,
+  MATERIAL_ASSET_PROFILES,
   LOCAL_LIGHTING_TIERS,
   RENDER_BACKENDS,
   SHADOW_DISTANCE_TIERS,
@@ -17,7 +20,12 @@ import {
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useLoadingStore } from '@/stores/loadingStore'
 import { useI18n } from '@/composables/app/useI18n'
-import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
+import { useNotification } from '@/composables/app/useNotification'
+import {
+  furnitureRender,
+  offscreenRenderPoolCount,
+  releaseOffscreenRenderCache,
+} from '@/composables/renderer/furnitureRenderState'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -44,6 +52,7 @@ const preparingRender = computed(
   () => loadingStore.isLoading && loadingStore.loadingType !== 'icon'
 )
 const { t } = useI18n()
+const notification = useNotification()
 const resourceStats = shallowRef({ materials: 0, models: 0, shaders: 0, canClearCache: false })
 
 function refreshResourceStats() {
@@ -59,6 +68,19 @@ function clearRenderCache() {
   if (preparingRender.value || !furnitureRender.value) return
   furnitureRender.value.clearUnused()
   refreshResourceStats()
+}
+
+function updateOffscreenPoolLimit(value: number[] | undefined) {
+  if (value?.[0] !== undefined) {
+    settingsStore.settings.aiOffscreenPoolLimit = value[0]
+  }
+}
+
+function handleReleaseOffscreenCache() {
+  if (preparingRender.value) return
+  releaseOffscreenRenderCache()
+  refreshResourceStats()
+  notification.success(t('settings.offscreenCache.released'))
 }
 
 watch(furnitureRender, refreshResourceStats, { immediate: true })
@@ -243,40 +265,49 @@ function updateThreeSymbolScale(value: number[] | undefined) {
               class="inline-flex shrink-0 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
             >
               <RadioGroupButton
-                v-for="quality in qualityOptions"
+                v-for="quality in MATERIAL_ASSET_PROFILES"
                 :key="quality"
                 :value="quality"
-                :disabled="preparingEnvironment"
+                :disabled="
+                  preparingEnvironment || !gameDataStore.availableMaterialProfiles.includes(quality)
+                "
               >
-                {{ t(quality === 'lite' ? 'settings.quality.low' : 'settings.quality.medium') }}
+                {{
+                  t(
+                    quality === 'low'
+                      ? 'settings.quality.lowVram'
+                      : quality === 'lite'
+                        ? 'settings.quality.low'
+                        : 'settings.quality.medium'
+                  )
+                }}
               </RadioGroupButton>
             </RadioGroup>
           </div>
 
           <div class="flex flex-col gap-1.5">
-            <div class="flex items-center justify-between gap-2">
-              <Label class="shrink-0 text-xs">{{ t('settings.antiAliasing.label') }}</Label>
-              <RadioGroup
-                v-model="settingsStore.settings.antiAliasing"
-                :aria-label="t('settings.antiAliasing.label')"
-                orientation="horizontal"
-                class="inline-flex shrink-0 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+            <Label class="shrink-0 text-xs">{{ t('settings.antiAliasing.label') }}</Label>
+            <RadioGroup
+              v-model="settingsStore.settings.antiAliasing"
+              :aria-label="t('settings.antiAliasing.label')"
+              orientation="horizontal"
+              class="grid grid-cols-4 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
+            >
+              <RadioGroupButton
+                v-for="mode in ANTI_ALIASING_MODES"
+                :key="mode"
+                :value="mode"
+                :disabled="preparingRender || activeRenderBackend !== 'webgpu'"
+                :title="
+                  activeRenderBackend !== 'webgpu'
+                    ? t('settings.antiAliasing.webglHint')
+                    : t(`settings.antiAliasing.options.${mode}`)
+                "
+                class="w-full min-w-0 px-1"
               >
-                <RadioGroupButton
-                  v-for="mode in ANTI_ALIASING_MODES"
-                  :key="mode"
-                  :value="mode"
-                  :disabled="preparingRender || activeRenderBackend !== 'webgpu'"
-                  :title="
-                    activeRenderBackend !== 'webgpu'
-                      ? t('settings.antiAliasing.webglHint')
-                      : t(`settings.antiAliasing.options.${mode}`)
-                  "
-                >
-                  {{ t(`settings.antiAliasing.short.${mode}`) }}
-                </RadioGroupButton>
-              </RadioGroup>
-            </div>
+                {{ t(`settings.antiAliasing.short.${mode}`) }}
+              </RadioGroupButton>
+            </RadioGroup>
             <p v-if="activeRenderBackend !== 'webgpu'" class="text-[11px] text-muted-foreground">
               {{ t('settings.antiAliasing.webglHint') }}
             </p>
@@ -403,6 +434,57 @@ function updateThreeSymbolScale(value: number[] | undefined) {
               @click="clearRenderCache"
             >
               {{ t('settings.resources.clear') }}
+            </Button>
+          </div>
+
+          <div class="space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <Label for="ai-offscreen-pool-limit" class="text-xs">
+                {{ t('settings.offscreenCache.limitLabel') }}
+              </Label>
+              <span class="shrink-0 text-xs text-muted-foreground tabular-nums">
+                {{
+                  settingsStore.settings.aiOffscreenPoolLimit === 0
+                    ? t('settings.offscreenCache.limitOff')
+                    : t('settings.offscreenCache.limitCount', {
+                        count: settingsStore.settings.aiOffscreenPoolLimit,
+                      })
+                }}
+              </span>
+            </div>
+            <Slider
+              id="ai-offscreen-pool-limit"
+              :model-value="[settingsStore.settings.aiOffscreenPoolLimit]"
+              @update:model-value="updateOffscreenPoolLimit"
+              :min="AI_OFFSCREEN_POOL_LIMIT_MIN"
+              :max="AI_OFFSCREEN_POOL_LIMIT_MAX"
+              :step="1"
+              variant="thin"
+              class="w-full"
+              :aria-label="t('settings.offscreenCache.limitLabel')"
+            />
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex min-w-0 items-center gap-1.5">
+              <Label class="truncate text-xs">{{
+                t('settings.offscreenCache.releaseLabel')
+              }}</Label>
+              <span
+                class="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none whitespace-nowrap text-muted-foreground tabular-nums"
+              >
+                {{ t('settings.offscreenCache.cachedCount', { count: offscreenRenderPoolCount }) }}
+              </span>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              class="h-7 shrink-0 px-2 text-xs whitespace-nowrap"
+              :disabled="preparingRender || offscreenRenderPoolCount === 0"
+              @click="handleReleaseOffscreenCache"
+            >
+              {{ t('settings.offscreenCache.release') }}
             </Button>
           </div>
         </section>

@@ -20,10 +20,22 @@ import {
   type WebGLRenderer,
 } from 'three'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
-import type { FurnitureLayer } from '@nuan5-pro/render/furniture'
-import { buildSlidePathSegmentLocalMatrix } from '@/lib/geometry/slidePath'
+import { getActivePinia } from 'pinia'
+import type {
+  FurnitureLayer,
+  RenderContext,
+  WebGpuOffscreenRenderRequest,
+  WebGpuOffscreenRenderResult,
+} from '@nuan5-pro/render'
+import { buildSlidePathSegmentLocalMatrix, resolveFurnitureSize } from '@/lib/geometry/slidePath'
+import { resolveDisplayGeometryInfo } from '@/lib/transform/scaleRenderCompensation'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
 import { homeOutputUniforms } from '@/composables/environment/homeOutput'
+import type { GrassFlattenItemInfo } from '@/composables/environment/useHomeGrass'
+import { useEditorStore } from '@/stores/editorStore'
+import { useGameDataStore } from '@/stores/gameDataStore'
+import { useSettingsStore } from '@/stores/settingsStore'
+import { createOffscreenSchemePool, type OffscreenSchemePool } from './offscreenSchemePool'
 import {
   assertImageTask,
   canvasImage,
@@ -37,7 +49,7 @@ import {
 
 const maxViewportCaptureSize = 1024
 
-function captureBoxCorners(box: Box3, matrix = new Matrix4()) {
+export function captureBoxCorners(box: Box3, matrix = new Matrix4()): Vector3[] {
   const corners: Vector3[] = []
   for (const x of [box.min.x, box.max.x])
     for (const y of [box.min.y, box.max.y])
@@ -45,6 +57,60 @@ function captureBoxCorners(box: Box3, matrix = new Matrix4()) {
         corners.push(new Vector3(x, y, z).applyMatrix4(matrix))
       }
   return corners
+}
+
+export function appendSlidePathSegments(
+  group: Group,
+  points: readonly { readonly x: number; readonly y: number; readonly z: number }[],
+  geometry: BoxGeometry,
+  material: MeshBasicMaterial
+): boolean {
+  let rendered = false
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!
+    const b = points[i]!
+    const matrix = buildSlidePathSegmentLocalMatrix(
+      new Vector3(a.x, a.y, a.z),
+      new Vector3(b.x, b.y, b.z)
+    )
+    if (!matrix) continue
+    const segment = new Mesh(geometry, material)
+    segment.matrixAutoUpdate = false
+    segment.matrix.copy(matrix)
+    group.add(segment)
+    rendered = true
+  }
+  return rendered
+}
+
+export function drawSnapshotLabels(
+  context: CanvasRenderingContext2D,
+  snapshot: AnalysisRenderSnapshot,
+  labels: Readonly<Record<string, string>>,
+  rendered: ReadonlySet<string>,
+  camera: Camera,
+  width: number,
+  height: number
+): void {
+  context.font = '14px sans-serif'
+  for (const item of snapshot.items) {
+    if (!labels[item.itemId] || !item.bounds || !rendered.has(item.itemId)) continue
+    const point = new Vector3()
+      .addVectors(
+        new Vector3(item.bounds.min.x, item.bounds.min.y, item.bounds.min.z),
+        new Vector3(item.bounds.max.x, item.bounds.max.y, item.bounds.max.z)
+      )
+      .multiplyScalar(0.5)
+      .project(camera)
+    const x = ((point.x + 1) * width) / 2
+    const y = ((1 - point.y) * height) / 2
+    if (point.z < -1 || point.z > 1 || Math.abs(point.x) > 1 || Math.abs(point.y) > 1) continue
+    const label = labels[item.itemId]!
+    context.fillStyle = '#ffffffdd'
+    context.fillRect(x - 3, y - 15, context.measureText(label).width + 6, 19)
+    context.fillStyle = '#172333'
+    context.fillText(label, x, y)
+  }
 }
 
 export function frameAnalysisCamera(
@@ -145,20 +211,7 @@ export function buildAnalysisCaptureGroup(
           pathMaterial = new MeshBasicMaterial({ color: request.color ?? '#a7b9cf' })
           owned.push(pathMaterial)
         }
-        for (let i = 1; i < item.points.length; i++) {
-          const a = item.points[i - 1]!,
-            b = item.points[i]!
-          const matrix = buildSlidePathSegmentLocalMatrix(
-            new Vector3(a.x, a.y, a.z),
-            new Vector3(b.x, b.y, b.z)
-          )
-          if (!matrix) continue
-          const segment = new Mesh(pathGeometry, pathMaterial)
-          segment.matrixAutoUpdate = false
-          segment.matrix.copy(matrix)
-          group.add(segment)
-          rendered = true
-        }
+        rendered = appendSlidePathSegments(group, item.points, pathGeometry, pathMaterial)
       } else if (item.worldMatrix) {
         const source = layer.getInstance(item.itemId)
         if (source && source.index >= 0 && source.index < source.mesh.count) {
@@ -252,7 +305,8 @@ export function readAnalysisPixels(
   camera: Camera,
   group: Group,
   beforeRender: () => void,
-  size = { width: 1024, height: 1024 }
+  size = { width: 1024, height: 1024 },
+  background = '#edf0f4'
 ) {
   const { width, height } = size
   // Three disables tone mapping/output transfer on ordinary render targets.
@@ -324,18 +378,19 @@ export function readAnalysisPixels(
       }
       group.add(light)
     })
+    const clearHex = background === 'sky' ? '#edf0f4' : background
     group.matrixAutoUpdate = false
     group.matrix.copy(scene.matrixWorld).invert()
     group.parent = scene
     scene.children = [group]
-    scene.background = new Color('#edf0f4')
+    scene.background = new Color(clearHex)
     scene.fog = null
     scene.overrideMaterial = null
     renderer.xr.enabled = false
     renderer.autoClear = true
     renderer.setRenderTarget(hdr)
     renderer.setScissorTest(false)
-    renderer.setClearColor('#edf0f4', 1)
+    renderer.setClearColor(clearHex, 1)
     beforeRender()
     // Disable shadows after beforeRender() so shadowUpdates keeps its real enabled state.
     renderer.shadowMap.enabled = false
@@ -394,6 +449,10 @@ export interface SceneCaptureWebGpuOptions {
   isActive: () => boolean
   renderFrame: (camera: Camera) => void
   captureCanvas: () => Promise<HTMLCanvasElement | null>
+  renderOffscreenFrame?: (
+    request: WebGpuOffscreenRenderRequest
+  ) => Promise<WebGpuOffscreenRenderResult | null>
+  releaseOffscreenResources?: () => void
   /** Temporarily hide 3D world roots so the WebGL pass renders overlays only. */
   withOverlayPass?: <T>(draw: () => T) => T
   /** Optional check to skip the WebGL overlay pass when overlays are hidden. */
@@ -406,22 +465,133 @@ export function createSceneCapture(options: {
   renderer: WebGLRenderer
   scene: Scene
   getLayer: () => FurnitureLayer | null
+  getRenderContext?: () => RenderContext | null
+  getActiveSchemeId?: () => string | null
+  offscreenPool?: OffscreenSchemePool
   isReady: () => boolean
   withCamera: <T>(camera: Camera, draw: () => T) => T
   beforeRender: () => void
   invalidate: () => void
   getRevision: () => number
+  offscreenRevision?: () => number
   getViewportCamera?: () => Camera | null
   isViewportReady?: () => boolean
   waitUntilViewportReady?: (signal: AbortSignal) => Promise<void>
   waitUntilReady?: (signal: AbortSignal) => Promise<void>
   webgpu?: SceneCaptureWebGpuOptions
-}): AnalysisCaptureProvider & { dispose(): void } {
+}): AnalysisCaptureProvider & { offscreenRevision?: () => number; dispose(): void } {
   let disposed = false
   let queue = Promise.resolve()
+
+  const hasPinia = () => Boolean(getActivePinia())
+  const grassScratchItem = {
+    internalId: '',
+    gameId: 0,
+    instanceId: 0,
+    x: 0,
+    y: 0,
+    z: 0,
+    rotation: { x: 0, y: 0, z: 0 },
+    groupId: 0,
+    extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0 },
+  }
+  const defaultGetGrassItemInfo = (gameId: number): GrassFlattenItemInfo | null => {
+    if (!hasPinia()) return null
+    const gameDataStore = useGameDataStore()
+    const furniture = gameDataStore.getFurniture(gameId)
+    if (!furniture) return null
+    const size = resolveFurnitureSize(gameId, furniture.size)
+    grassScratchItem.gameId = gameId
+    const display = resolveDisplayGeometryInfo(grassScratchItem, {
+      currentMode: 'model',
+      getFurnitureSize: () => size,
+      getModelConfig: (id) => gameDataStore.getFurnitureModelConfig(id),
+      getModelBoundingBox: (id) => pool.getModelBounds(id),
+    })
+    return {
+      size,
+      categoryId: furniture.categoryId,
+      compensationSizes: { sizeX: display.sizeX, sizeY: display.sizeY },
+    }
+  }
+  const ownedPool = options.offscreenPool
+    ? null
+    : createOffscreenSchemePool({
+        getForegroundLayer: () => options.getLayer(),
+        getRenderContext: options.getRenderContext,
+        getWebGpuBridge: () => options.webgpu ?? null,
+        getPoolLimit: () => (hasPinia() ? useSettingsStore().settings.aiOffscreenPoolLimit : 2),
+        getOpenSchemeIds: () => (hasPinia() ? useEditorStore().schemes.map((s) => s.id) : []),
+        getTiers: () => {
+          if (!hasPinia()) return { model: 'full', material: 'full' }
+          const settings = useSettingsStore().settings
+          return {
+            model: settings.modelAssetProfile,
+            material: settings.materialAssetProfile,
+          }
+        },
+        getShadingQuality: () =>
+          hasPinia() ? useSettingsStore().settings.renderQuality : 'original',
+        getDefaultTodMinute: () => (hasPinia() ? useSettingsStore().settings.todMinute : 720),
+        getFurnitureSize: (gameId) =>
+          hasPinia() ? useGameDataStore().getFurnitureSize(gameId) : null,
+        getFurnitureModelConfig: (gameId) =>
+          hasPinia() ? useGameDataStore().getFurnitureModelConfig(gameId) : null,
+        getGrassItemInfo: defaultGetGrassItemInfo,
+        frameCamera: (corners, settings, aspect, visibleBounds) =>
+          frameAnalysisCamera(corners, settings, aspect, visibleBounds),
+      })
+  const pool = options.offscreenPool ?? ownedPool!
+
+  function isBackgroundSchemeRequest(request: AnalysisViewRequest): boolean {
+    if (!request.schemeId) return false
+    const activeId =
+      options.getActiveSchemeId?.() ?? (hasPinia() ? useEditorStore().activeSchemeId : null)
+    return activeId !== null && request.schemeId !== activeId
+  }
+
+  function hasExplicitOffscreenControls(request: AnalysisViewRequest): boolean {
+    return (
+      request.lights !== undefined ||
+      request.shadows !== undefined ||
+      request.ao !== undefined ||
+      request.lightingMode !== undefined ||
+      request.todMinute !== undefined ||
+      request.moundGrass !== undefined ||
+      request.background !== undefined
+    )
+  }
+
   const captureImage: AnalysisCaptureProvider['render'] = async (snapshot, request, task) => {
     assertImageTask(task)
     if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
+    const width = request.width ?? 1024
+    const height = request.height ?? 1024
+
+    // WebGPU 离屏路径：支持前台及任意后台方案、自定义光影/阴影/AO/草堆/纯色背景。
+    const canWebGpuOffscreen =
+      Boolean(options.webgpu?.isActive()) &&
+      typeof options.webgpu?.renderOffscreenFrame === 'function'
+    if (
+      canWebGpuOffscreen &&
+      (request.schemeItems ||
+        isBackgroundSchemeRequest(request) ||
+        hasExplicitOffscreenControls(request))
+    ) {
+      const needsForegroundReady = !isBackgroundSchemeRequest(request)
+      if (
+        (!options.getLayer() || (needsForegroundReady && !options.isReady())) &&
+        options.waitUntilReady
+      ) {
+        await options.waitUntilReady(task.signal)
+        assertImageTask(task)
+        if (disposed)
+          throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
+      }
+      const webgpuResult = await pool.renderWebGpuOffscreen(snapshot, request, task)
+      if (webgpuResult) return webgpuResult
+    }
+
     if (options.renderer.getContext().isContextLost()) {
       throw new SceneAnalysisError(
         'unavailable',
@@ -433,8 +603,8 @@ export function createSceneCapture(options: {
       assertImageTask(task)
       if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
     }
-    const layer = options.getLayer()
-    if (!layer || !options.isReady()) {
+    const foregroundLayer = options.getLayer()
+    if (!foregroundLayer || !options.isReady()) {
       throw new SceneAnalysisError(
         'unavailable',
         '3D viewport is not ready; wait for loading and end dragging before capturing'
@@ -449,19 +619,35 @@ export function createSceneCapture(options: {
         'This GPU does not support the HDR capture target'
       )
     }
-    const width = request.width ?? 1024,
-      height = request.height ?? 1024
     const gpuLimit = options.renderer.capabilities?.maxTextureSize
     if (gpuLimit && (width > gpuLimit || height > gpuLimit))
       throw new SceneAnalysisError(
         'unavailable',
         `Requested ${width}×${height} capture exceeds this GPU's ${gpuLimit}px texture limit`
       )
-    const capture = buildAnalysisCaptureGroup(layer, snapshot, request)
-    const rendered = new Set(capture.renderedItemIds)
+
+    const effectiveBackground =
+      request.background && request.background !== 'sky' ? request.background : '#edf0f4'
+    let renderLayer: Pick<FurnitureLayer, 'getInstance'> = foregroundLayer
+    let releaseLayer: (() => void) | null = null
+    let capture: ReturnType<typeof buildAnalysisCaptureGroup> | null = null
+    let rendered: Set<string>
     let pixels: Uint8Array
     let camera: PerspectiveCamera
     try {
+      if (isBackgroundSchemeRequest(request) && request.schemeId && request.schemeItems) {
+        const wanted = new Set(request.itemIds)
+        const panelItems = request.schemeItems.filter((item) => wanted.has(item.internalId))
+        const acquired = await pool.acquireSyncedLayer(request.schemeId, panelItems, task.signal)
+        releaseLayer = acquired.release
+        assertImageTask(task)
+        acquired.layer.flush?.()
+        renderLayer = acquired.layer
+      }
+
+      capture = buildAnalysisCaptureGroup(renderLayer, snapshot, request)
+      rendered = new Set(capture.renderedItemIds)
+
       if (capture.bounds.isEmpty())
         throw new SceneAnalysisError(
           'unavailable',
@@ -479,13 +665,15 @@ export function createSceneCapture(options: {
           options.renderer,
           options.scene,
           camera,
-          capture.group,
+          capture!.group,
           options.beforeRender,
-          { width, height }
+          { width, height },
+          effectiveBackground
         )
       )
     } finally {
-      capture.dispose()
+      capture?.dispose()
+      releaseLayer?.()
       options.invalidate()
     }
     assertImageTask(task)
@@ -499,25 +687,7 @@ export function createSceneCapture(options: {
       )
     context.putImageData(image, 0, 0)
     if (request.labels) {
-      context.font = '14px sans-serif'
-      for (const item of snapshot.items) {
-        if (!request.labels[item.itemId] || !item.bounds || !rendered.has(item.itemId)) continue
-        const point = new Vector3()
-          .addVectors(
-            new Vector3(item.bounds.min.x, item.bounds.min.y, item.bounds.min.z),
-            new Vector3(item.bounds.max.x, item.bounds.max.y, item.bounds.max.z)
-          )
-          .multiplyScalar(0.5)
-          .project(camera!)
-        const x = ((point.x + 1) * width) / 2,
-          y = ((1 - point.y) * height) / 2
-        if (point.z < -1 || point.z > 1 || Math.abs(point.x) > 1 || Math.abs(point.y) > 1) continue
-        const label = request.labels[item.itemId]!
-        context.fillStyle = '#ffffffdd'
-        context.fillRect(x - 3, y - 15, context.measureText(label).width + 6, 19)
-        context.fillStyle = '#172333'
-        context.fillText(label, x, y)
-      }
+      drawSnapshotLabels(context, snapshot, request.labels, rendered, camera, width, height)
     }
     const blob = await canvasImage(canvas)
     assertImageTask(task)
@@ -538,7 +708,11 @@ export function createSceneCapture(options: {
         renderedItemIds: capture.renderedItemIds,
         missingItemIds: capture.missingItemIds,
         lighting: 'snapshot-viewport-environment',
+        lights: false,
         shadows: false,
+        ao: false,
+        moundGrass: false,
+        background: effectiveBackground,
         slidePaths: 'schematic',
       },
     }
@@ -688,10 +862,22 @@ export function createSceneCapture(options: {
   }
   return {
     revision: options.getRevision,
+    offscreenRevision: options.offscreenRevision,
     getCamera() {
       if (disposed) return null
       const camera = options.getViewportCamera?.()
       return camera ? viewportCameraDetails(camera) : null
+    },
+    getModelBounds(gameId: number) {
+      if (disposed) return null
+      return pool.getModelBounds(gameId)
+    },
+    async ensureModelBounds(assetIds: readonly number[], signal: AbortSignal, schemeId?: string) {
+      if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
+      if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
+      await pool.ensureModelBounds(assetIds, signal, schemeId)
+      if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
+      if (disposed) throw new SceneAnalysisError('cancelled', 'Viewport capture owner was disposed')
     },
     async waitUntilReady(mode, signal) {
       if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
@@ -703,7 +889,15 @@ export function createSceneCapture(options: {
         )
       }
       if (mode === 'scene') {
-        if ((!options.getLayer() || !options.isReady()) && options.waitUntilReady)
+        const hasOffscreenWebGpu =
+          Boolean(options.webgpu?.isActive()) &&
+          typeof options.webgpu?.renderOffscreenFrame === 'function' &&
+          Boolean(options.getLayer())
+        if (
+          !hasOffscreenWebGpu &&
+          (!options.getLayer() || !options.isReady()) &&
+          options.waitUntilReady
+        )
           await options.waitUntilReady(signal)
       } else {
         const viewportReady = options.isViewportReady ?? options.isReady
@@ -734,6 +928,7 @@ export function createSceneCapture(options: {
     },
     dispose() {
       disposed = true
+      ownedPool?.dispose()
     },
   }
 }

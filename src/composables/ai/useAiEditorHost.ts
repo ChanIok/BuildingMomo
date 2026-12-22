@@ -1,4 +1,4 @@
-import { nextTick, onScopeDispose } from 'vue'
+import { getCurrentScope, nextTick, onScopeDispose } from 'vue'
 import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -27,6 +27,7 @@ import {
   validateSchemeItems,
 } from '@/lib/scheme/schemeValidation'
 import { analyzeHomeLoad, type HomeLoadItemInput } from '@/lib/scheme/homeLoad'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
 import { dataScaleToVisualScale } from '@/lib/transform/selectionScaleTransform'
 import {
@@ -90,10 +91,12 @@ export function useAiEditorHost(
   let revisions = new WeakMap<HomeScheme, { tokens: unknown[]; revision: number }>()
   let nextRevision = 0
   let disposed = false
-  onScopeDispose(() => {
-    disposed = true
-    revisions = new WeakMap()
-  })
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      disposed = true
+      revisions = new WeakMap()
+    })
+  }
   function getScheme(id: string) {
     if (disposed) throw new AiError('cancelled')
     const scheme = editor.getSchemeById(id)
@@ -112,7 +115,8 @@ export function useAiEditorHost(
   const geometry = () => ({
     getFurnitureSize: game.getFurnitureSize,
     getModelConfig: game.getFurnitureModelConfig,
-    getModelBoundingBox: (id: number) => furnitureRender.value?.getModelBounds(id) ?? null,
+    getModelBoundingBox: (id: number) =>
+      furnitureRender.value?.getModelBounds(id) ?? provider()?.getModelBounds?.(id) ?? null,
   })
   function revision(id: string) {
     const s = getScheme(id)
@@ -139,10 +143,10 @@ export function useAiEditorHost(
       title: editor.activeScheme?.name.value,
     }),
     schemes: () => editor.schemes.map(summarizeScheme),
-    async createScheme(name?: string) {
+    async createScheme(name?: string, createOptions?: { activate?: boolean }) {
       if (disposed) throw new AiError('cancelled')
       const trimmed = name?.trim()
-      const id = editor.createScheme(trimmed || undefined)
+      const id = editor.createScheme(trimmed || undefined, createOptions)
       await nextTick()
       if (disposed) throw new AiError('cancelled')
       return summarizeScheme(getScheme(id))
@@ -527,49 +531,70 @@ export function useAiEditorHost(
     async render(id, panels, signal, layout) {
       const hasViewportPanel = panels.some((panel) => panel.kind === 'viewport')
       const hasScenePanel = panels.some((panel) => panel.kind === 'scene')
-      const needsScheme = panels.some((panel) => panel.kind === 'scene' || panel.members?.length)
-      const scheme = needsScheme
-        ? getScheme(
-            id ??
-              (() => {
-                throw new AiError('scope', 'Scene or item panels require a loaded scheme')
-              })()
-          )
-        : hasViewportPanel
-          ? editor.activeScheme
-          : null
-      if (hasViewportPanel && !scheme)
+      const needsCapture = hasScenePanel || hasViewportPanel
+
+      const viewportScheme = hasViewportPanel ? editor.activeScheme : null
+      if (hasViewportPanel && !viewportScheme)
         throw new AiError(
           'image',
           'Open a scheme in the model viewport before capturing the current view.'
         )
-      // The capture provider borrows instance geometry/materials from the live
-      // viewport. Another scheme can reuse internal IDs: never borrow its slots.
-      const needsViewport = hasScenePanel || hasViewportPanel
-      const assertViewport = () => {
-        if (needsViewport && editor.activeScheme !== scheme)
-          throw new AiError(
-            'image',
-            'Open the target scheme in the model viewport before scene or viewport rendering; atlas rendering does not require it.'
-          )
-      }
-      assertViewport()
-      if (scheme) {
-        const editable = editor.getEditableItemIds(scheme)
-        for (const panel of panels) {
-          if (panel.kind === 'viewport' || (panel.kind === 'atlas' && panel.gameIds)) continue
-          const members = panel.members ?? []
-          if (members.some((memberId) => !editable.has(memberId)))
-            throw new AiError('scope', 'Members must exist and be visible and unlocked')
+
+      const panelSchemes = new Map<number, HomeScheme>()
+      const trackedSchemes = new Map<string, HomeScheme>()
+      if (viewportScheme) trackedSchemes.set(viewportScheme.id, viewportScheme)
+
+      panels.forEach((panel, index) => {
+        if (panel.kind === 'viewport' || (panel.kind === 'atlas' && panel.gameIds)) return
+        const targetId = panel.schemeId ?? id
+        if (!targetId) {
+          throw new AiError('scope', 'Scene or item panels require a loaded scheme')
         }
+        const scheme = getScheme(targetId)
+        panelSchemes.set(index, scheme)
+        trackedSchemes.set(scheme.id, scheme)
+      })
+
+      const editableByScheme = new Map<string, Set<string>>()
+      const getEditable = (scheme: HomeScheme) => {
+        let set = editableByScheme.get(scheme.id)
+        if (!set) {
+          set = editor.getEditableItemIds(scheme)
+          editableByScheme.set(scheme.id, set)
+        }
+        return set
       }
-      const version = scheme ? revision(scheme.id) : null
+
+      const resolvedMembersByPanel = new Map<number, string[]>()
+      panels.forEach((panel, index) => {
+        const scheme = panelSchemes.get(index)
+        if (!scheme) return
+        const editable = getEditable(scheme)
+        if (panel.members !== undefined) {
+          if (panel.members.some((memberId) => !editable.has(memberId)))
+            throw new AiError('scope', 'Members must exist and be visible and unlocked')
+          resolvedMembersByPanel.set(index, panel.members)
+        } else {
+          const allEditable = [...editable]
+          if (!allEditable.length)
+            throw new AiError('scope', 'Scheme has no visible editable items to render')
+          if (panel.focus?.some((focusId) => !editable.has(focusId)))
+            throw new AiError('scope', 'Focus members must exist and be visible and unlocked')
+          resolvedMembersByPanel.set(index, allEditable)
+        }
+      })
+
+      const versions = new Map<string, string>()
+      for (const schemeId of trackedSchemes.keys()) {
+        versions.set(schemeId, revision(schemeId))
+      }
       const dbRevision = game.furnitureDBRevision
-      const capture = needsViewport ? provider() : null
+      const capture = needsCapture ? provider() : null
       if (hasScenePanel && !capture)
         throw new AiError('image', 'Load the model viewport before rendering')
       if (hasViewportPanel && !capture?.captureViewport)
         throw new AiError('image', 'Load the model viewport before capturing the current view')
+
       const policy = () =>
         JSON.stringify([
           settings.settings.threeDisplayMode,
@@ -580,45 +605,111 @@ export function useAiEditorHost(
           settings.settings.todMinute,
           settings.settings.shadowsEnabled,
         ])
-      const renderPolicy = needsViewport ? policy() : null
+      const renderPolicy = hasViewportPanel ? policy() : null
+
       const assertDataCurrent = () => {
         assertNotAborted(signal)
         if (disposed) throw new AiError('cancelled')
-        assertViewport()
-        if (scheme && revision(scheme.id) !== version) throw new AiError('stale')
-        if (!scheme && game.furnitureDBRevision !== dbRevision) throw new AiError('stale')
-        if (needsViewport && (capture !== provider() || renderPolicy !== policy()))
+        if (hasViewportPanel && editor.activeScheme !== viewportScheme) {
           throw new AiError('stale')
+        }
+        for (const [schemeId, expectedVersion] of versions) {
+          if (revision(schemeId) !== expectedVersion) throw new AiError('stale')
+        }
+        if (trackedSchemes.size === 0 && game.furnitureDBRevision !== dbRevision) {
+          throw new AiError('stale')
+        }
+        if (needsCapture && capture !== provider()) throw new AiError('stale')
+        if (hasViewportPanel && renderPolicy !== policy()) throw new AiError('stale')
       }
-      if (needsViewport && capture?.waitUntilReady) {
+
+      if (needsCapture && capture?.waitUntilReady) {
         await capture.waitUntilReady(hasScenePanel ? 'scene' : 'viewport', signal)
         assertDataCurrent()
       }
-      const captureRevision = capture?.revision?.()
+
+      // 预加载后台方案中尚未缓存的家具模型，确保后续快照能拿到真实 model-aabb 而不是退化缺失。
+      if (hasScenePanel && capture?.ensureModelBounds) {
+        const missingByScheme = new Map<string, Set<number>>()
+        const geom = geometry()
+        panels.forEach((panel, index) => {
+          if (panel.kind !== 'scene') return
+          const scheme = panelSchemes.get(index)
+          const members = resolvedMembersByPanel.get(index)
+          if (!scheme || !members?.length) return
+          const memberSet = new Set(members)
+          for (const item of scheme.items.value) {
+            if (!memberSet.has(item.internalId) || item.gameId === SLIDE_PATH_GAME_ID) continue
+            if (geom.getModelBoundingBox(item.gameId)) continue
+            let set = missingByScheme.get(scheme.id)
+            if (!set) {
+              set = new Set<number>()
+              missingByScheme.set(scheme.id, set)
+            }
+            set.add(item.gameId)
+          }
+        })
+
+        for (const [schemeId, missingAssets] of missingByScheme) {
+          if (missingAssets.size === 0) continue
+          await capture.ensureModelBounds([...missingAssets], signal, schemeId)
+          assertDataCurrent()
+        }
+      }
+
+      const captureWithOffscreen = capture as
+        (AnalysisCaptureProvider & { offscreenRevision?: () => number }) | null
+      const viewportCaptureRevision = hasViewportPanel
+        ? captureWithOffscreen?.revision?.()
+        : undefined
+      const sceneCaptureRevision = hasScenePanel
+        ? (captureWithOffscreen?.offscreenRevision ?? captureWithOffscreen?.revision)?.()
+        : undefined
       const task = {
         signal,
         assertCurrent: () => {
           assertDataCurrent()
-          if (needsViewport && captureRevision !== capture?.revision?.()) throw new AiError('stale')
+          if (hasViewportPanel && viewportCaptureRevision !== captureWithOffscreen?.revision?.()) {
+            throw new AiError('stale')
+          }
+          if (
+            hasScenePanel &&
+            sceneCaptureRevision !==
+              (captureWithOffscreen?.offscreenRevision ?? captureWithOffscreen?.revision)?.()
+          ) {
+            throw new AiError('stale')
+          }
         },
       }
+
       // Preflight every member set before the first image. Repeated views share
       // one immutable data/render snapshot for this batch, never a global cache.
       const batches = new Map<
         string,
         {
+          scheme: HomeScheme
           members: readonly string[]
           snapshot: ReturnType<EditorHost['snapshot']>
           descriptor?: ReturnType<typeof createAnalysisRenderSnapshot>
         }
       >()
-      const prepared = panels.map((panel) => {
+      const visibleItemsByScheme = new Map<string, ReturnType<typeof editor.getVisibleItems>>()
+      const getVisibleItems = (scheme: HomeScheme) => {
+        let list = visibleItemsByScheme.get(scheme.id)
+        if (!list) {
+          list = editor.getVisibleItems(scheme)
+          visibleItemsByScheme.set(scheme.id, list)
+        }
+        return list
+      }
+
+      const prepared = panels.map((panel, index) => {
         if (panel.kind === 'viewport') return { panel }
         if (panel.kind === 'atlas' && panel.gameIds) {
-          const entries = panel.gameIds.map((gameId, index) => {
+          const entries = panel.gameIds.map((gameId, entryIndex) => {
             const info = game.getFurniture(gameId)
             return {
-              label: `C${index + 1}`,
+              label: `C${entryIndex + 1}`,
               gameId,
               nameZh: info?.name_cn ?? null,
               nameEn: info?.name_en ?? null,
@@ -628,15 +719,17 @@ export function useAiEditorHost(
           })
           return { panel, entries }
         }
-        const members = panel.members ?? []
-        const key = JSON.stringify(members)
+        const scheme = panelSchemes.get(index)!
+        const members = resolvedMembersByPanel.get(index) ?? []
+        const key = `${scheme.id}:${JSON.stringify(members)}`
         let batch = batches.get(key)
         if (!batch) {
-          batch = { members, snapshot: host.snapshot(scheme!.id, members) }
+          batch = { scheme, members, snapshot: host.snapshot(scheme.id, members) }
           batches.set(key, batch)
         }
         return { panel, batch }
       })
+
       const outputs: { label: string; output: AnalysisImageOutput }[] = []
       for (const item of prepared) {
         const { panel } = item
@@ -648,8 +741,8 @@ export function useAiEditorHost(
             ...captured,
             details: {
               ...captured.details,
-              schemeId: scheme!.id,
-              revision: version,
+              schemeId: viewportScheme!.id,
+              revision: versions.get(viewportScheme!.id),
             },
           }
         } else if (panel.kind === 'atlas' && item.entries) {
@@ -661,18 +754,27 @@ export function useAiEditorHost(
           const snapshot = batch.snapshot
           const descriptor = (batch.descriptor ??= createAnalysisRenderSnapshot(
             snapshot,
-            scheme!.items.value,
+            batch.scheme.items.value,
             geometry()
           ))
           output = await capture!.render(
             descriptor,
             {
+              schemeId: batch.scheme.id,
+              schemeItems: getVisibleItems(batch.scheme),
               camera: panel.camera,
               focusItemIds: panel.focus,
               width: panel.width,
               height: panel.height,
               itemIds: batch.members,
               color: panel.color,
+              lights: panel.lights,
+              shadows: panel.shadows,
+              ao: panel.ao,
+              lightingMode: panel.lightingMode,
+              todMinute: panel.todMinute,
+              moundGrass: panel.moundGrass,
+              background: panel.background,
               labels: panel.labels
                 ? Object.fromEntries(
                     snapshot.items
@@ -686,24 +788,34 @@ export function useAiEditorHost(
         }
         task.assertCurrent()
         if (panel.kind === 'scene') {
-          const snapshot = item.batch!.snapshot
+          const batch = item.batch!
+          const snapshot = batch.snapshot
           const ids = new Map(snapshot.items.map((i) => [i.id, i.instanceId]))
           const missing = output.details.missingItemIds as string[] | undefined
           output = {
             ...output,
             details: {
+              schemeId: batch.scheme.id,
               width: output.width,
               height: output.height,
               camera: output.details.camera,
               focus: panel.focus ? 'subset' : 'members',
-              requested: item.batch!.members.length,
+              requested: batch.members.length,
               rendered: Array.isArray(output.details.renderedItemIds)
                 ? output.details.renderedItemIds.length
                 : null,
               missingCount: missing?.length ?? null,
-              missingInstanceIds: missing?.slice(0, 10).map((id) => ids.get(id)),
+              missingInstanceIds: missing?.slice(0, 10).map((missingId) => ids.get(missingId)),
               lighting: output.details.lighting,
-              shadows: false,
+              shadows: output.details.shadows ?? Boolean(panel.shadows),
+              ...(output.details.lights !== undefined ? { lights: output.details.lights } : {}),
+              ...(output.details.ao !== undefined ? { ao: output.details.ao } : {}),
+              ...(output.details.moundGrass !== undefined
+                ? { moundGrass: output.details.moundGrass }
+                : {}),
+              ...(output.details.background !== undefined
+                ? { background: output.details.background }
+                : {}),
             },
           }
         }
@@ -732,7 +844,7 @@ export function useAiEditorHost(
       ) {
         const result = sceneEdit.apply(parameters, {
           schemeId: id,
-          sceneVersion: editor.sceneVersion,
+          schemeVersion: editor.getSchemeVersion(id),
         })
         return {
           // Internal item IDs stay host-side; the model re-reads via api.items().
@@ -749,7 +861,7 @@ export function useAiEditorHost(
       }
       const result = organization.organize(parameters, {
         schemeId: id,
-        sceneVersion: editor.sceneVersion,
+        schemeVersion: editor.getSchemeVersion(id),
       })
       return {
         ok: true,

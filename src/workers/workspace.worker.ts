@@ -44,7 +44,15 @@ interface CachedSchemeValidator {
   filePath?: string
 }
 
+interface LastReturnedValidation {
+  schemeId: string | null
+  validator: IncrementalSchemeValidator | null
+  revision: number
+  contextVersion: number
+}
+
 let validationContextVersion = 0
+let lastReturnedValidation: LastReturnedValidation | null = null
 const schemeItemIndexMaps = new Map<string, Map<string, number>>()
 const schemeValidators = new Map<string, CachedSchemeValidator>()
 
@@ -402,20 +410,33 @@ function emptyValidationResult(): ValidationResult {
   }
 }
 
-function runValidationOnSnapshot(): ValidationResult {
+function getActiveSchemeFromSnapshot(): HomeSchemeSnapshot | null {
   const activeSchemeId = getActiveSchemeIdFromSnapshot()
+  if (!currentSnapshot || !activeSchemeId) return null
+  return currentSnapshot.editor.schemes.find((s) => s.id === activeSchemeId) ?? null
+}
 
-  if (!currentSnapshot || !activeSchemeId) {
-    return emptyValidationResult()
-  }
-
-  const activeScheme = currentSnapshot.editor.schemes.find((s) => s.id === activeSchemeId)
-
+function runValidationOnSnapshot(): ValidationResult {
+  const activeScheme = getActiveSchemeFromSnapshot()
   if (!activeScheme) {
+    lastReturnedValidation = {
+      schemeId: null,
+      validator: null,
+      revision: -1,
+      contextVersion: validationContextVersion,
+    }
     return emptyValidationResult()
   }
 
-  return getOrCreateSchemeValidator(activeScheme).getResult(getSchemeItemIndexMap(activeScheme))
+  const validator = getOrCreateSchemeValidator(activeScheme)
+  const result = validator.getResult(getSchemeItemIndexMap(activeScheme))
+  lastReturnedValidation = {
+    schemeId: activeScheme.id,
+    validator,
+    revision: validator.getRevision(),
+    contextVersion: validationContextVersion,
+  }
+  return result
 }
 
 // --- API ---
@@ -426,6 +447,7 @@ const api = {
     currentSnapshot = snapshot
     schemeItemIndexMaps.clear()
     schemeValidators.clear()
+    lastReturnedValidation = null
     resetPersistenceState(
       typeof snapshot.walBaseSeq === 'number' ? snapshot.walBaseSeq : 0,
       typeof snapshot.walCheckpointId === 'string' ? snapshot.walCheckpointId : ''
@@ -566,6 +588,24 @@ const api = {
         (payload.selectionStates?.length ?? 0) > 0)
 
     if (shouldValidate && !hasLightweightOnly) {
+      // 当标签未切换且当前激活方案的校验器实例、版本号与环境上下文均与上次返回一致时，
+      // 跳过冗余结果序列化与跨线程拷贝，避免数万级违规 ID 在无实质变化时引发主线程卡顿。
+      const activeScheme = getActiveSchemeFromSnapshot()
+      const activeSchemeId = activeScheme?.id ?? null
+      const activeValidator = activeScheme ? getOrCreateSchemeValidator(activeScheme) : null
+      const activeRevision = activeValidator ? activeValidator.getRevision() : -1
+      const validationUnchanged =
+        !activeTabChanged &&
+        lastReturnedValidation !== null &&
+        lastReturnedValidation.schemeId === activeSchemeId &&
+        lastReturnedValidation.validator === activeValidator &&
+        lastReturnedValidation.revision === activeRevision &&
+        lastReturnedValidation.contextVersion === validationContextVersion
+
+      if (validationUnchanged) {
+        return {}
+      }
+
       // 验证结果展示的是当前方案，不是本次数组中最后一个后台方案。
       return { validation: runValidationOnSnapshot() }
     }
@@ -599,6 +639,7 @@ const api = {
       validationContextVersion += 1
       schemeValidators.clear()
     }
+    lastReturnedValidation = null
 
     const newValidation = settings.enableDuplicateDetection || settings.enableLimitDetection
 
@@ -628,6 +669,7 @@ const api = {
     buildableAreas = areas
     validationContextVersion += 1
     schemeValidators.clear()
+    lastReturnedValidation = null
 
     const shouldValidate = settings.enableDuplicateDetection || settings.enableLimitDetection
     if (shouldValidate) {
@@ -651,6 +693,7 @@ const api = {
     furnitureConstraints = constraintsObj ? new Map(Object.entries(constraintsObj)) : null
     validationContextVersion += 1
     schemeValidators.clear()
+    lastReturnedValidation = null
 
     const shouldValidate = settings.enableDuplicateDetection || settings.enableLimitDetection
     if (shouldValidate) {

@@ -5,6 +5,8 @@ import {
   type FurnitureModelConfig,
   type ModelAssetProfile,
 } from '@nuan5-pro/render/furniture'
+import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
+import type { MaterialAssetProfile } from '@/stores/settingsStore'
 import { getSafeScaleRange } from '@/lib/transform/scaleLimits'
 import { normalizeLoadNumber, repeatFurnitureLoad } from '@/lib/scheme/homeLoad'
 import type {
@@ -125,6 +127,13 @@ export const useGameDataStore = defineStore('gameData', () => {
   const availableModelProfiles = computed<ModelAssetProfile[]>(() => {
     const meshes = [...furnitureDB.value.values()].flatMap((item) => item.meshes)
     return meshes.length && meshes.every((mesh) => mesh.models.lite) ? ['full', 'lite'] : ['full']
+  })
+  const availableMaterialProfiles = computed<MaterialAssetProfile[]>(() => {
+    const tiers = furnitureRender.value?.availableTiers.material
+    if (tiers && tiers.length > 0) {
+      return [...tiers]
+    }
+    return ['low', 'lite', 'full']
   })
 
   // ========== 数据加载 (Furniture) ==========
@@ -410,6 +419,7 @@ export const useGameDataStore = defineStore('gameData', () => {
     furnitureDBRevision,
     furnitureDBError,
     availableModelProfiles,
+    availableMaterialProfiles,
 
     // 方法
     initialize,

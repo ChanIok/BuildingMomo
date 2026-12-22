@@ -191,13 +191,14 @@ it('does not let another chat cancel a task through a colliding JSON-RPC id', as
     isReady: () => true,
     language: () => 'zh',
   })
+  const ctx = await workbench.createContext()
   const request = {
     protocolVersion: '2025-11-25',
     body: {
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'execute_js', arguments: { code: 'wait' } },
+      params: { name: 'execute_js', arguments: { contextId: ctx.conversation.id, code: 'wait' } },
     },
   }
   const controller = new AbortController()

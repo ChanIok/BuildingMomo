@@ -2,6 +2,10 @@ import { Matrix4, Vector3, Quaternion, Euler, MathUtils } from 'three'
 import type { AppItem } from '@/types/editor'
 
 const DEFAULT_FURNITURE_SIZE: [number, number, number] = [100, 100, 150]
+const scratchPos = new Vector3()
+const scratchEuler = new Euler()
+const scratchQuat = new Quaternion()
+const scratchScale = new Vector3()
 
 /** 与渲染管线一致的正缩放轴解析：缺省、0、负数或非有限值均回退为 1，避免奇异矩阵。 */
 export function resolvePositiveScaleAxis(value: number | undefined): number {
@@ -26,6 +30,45 @@ export const matrixTransform = {
   parentFlipMatrix: new Matrix4().makeScale(1, -1, 1),
 
   /**
+   * 零堆分配版：将游戏物品数据写入调用方提供的世界空间矩阵 `out`。
+   */
+  buildWorldMatrixFromItemInto(
+    item: AppItem,
+    out: Matrix4,
+    hasModelConfig: boolean,
+    furnitureSize?: readonly [number, number, number]
+  ): Matrix4 {
+    // 1. Position：游戏坐标直接对应 Three.js Local Space（统一 Z-up）
+    scratchPos.set(item.x, item.y, item.z)
+
+    // 2. Rotation：对 Roll / Pitch 取反以补偿父级 Scale(1, -1, 1) 镜像
+    scratchEuler.set(
+      (-(item.rotation.x ?? 0) * Math.PI) / 180,
+      (-(item.rotation.y ?? 0) * Math.PI) / 180,
+      ((item.rotation.z ?? 0) * Math.PI) / 180,
+      'ZYX'
+    )
+    scratchQuat.setFromEuler(scratchEuler)
+
+    // 3. Scale：游戏 X/Y 与 Three.js 互换
+    const scaleData = item.extra?.Scale
+    const scaleX = resolvePositiveScaleAxis(scaleData?.Y)
+    const scaleY = resolvePositiveScaleAxis(scaleData?.X)
+    const scaleZ = resolvePositiveScaleAxis(scaleData?.Z)
+
+    if (hasModelConfig) {
+      scratchScale.set(scaleX, scaleY, scaleZ)
+    } else {
+      const [sizeX, sizeY, sizeZ] = furnitureSize ?? DEFAULT_FURNITURE_SIZE
+      scratchScale.set(scaleX * sizeX, scaleY * sizeY, scaleZ * sizeZ)
+    }
+
+    // 4-5. Compose Local Matrix 并原地应用父级 Y 轴镜像 Scale(1, -1, 1)
+    out.compose(scratchPos, scratchQuat, scratchScale)
+    return this.applyParentFlipInPlace(out)
+  },
+
+  /**
    * 从游戏数据构建世界矩阵
    *
    * @param item 游戏物品数据
@@ -38,50 +81,7 @@ export const matrixTransform = {
     hasModelConfig: boolean,
     furnitureSize?: readonly [number, number, number]
   ): Matrix4 {
-    // 1. Position
-    // 游戏坐标直接对应 Three.js Local Space（无需转换，因为已统一 Z-up）
-    const pos = new Vector3(item.x, item.y, item.z)
-
-    // 2. Rotation
-    // Z-Up Rotation: Yaw is around Z, Pitch around Y, Roll around X
-    // 由于场景父级在 Y 轴上做了镜像缩放 ([1, -1, 1])，
-    // 为了让编辑器中的 Roll / Pitch 与游戏中的方向一致，这里对 Roll 和 Pitch 取反
-    const euler = new Euler(
-      (-(item.rotation.x ?? 0) * Math.PI) / 180,
-      (-(item.rotation.y ?? 0) * Math.PI) / 180,
-      ((item.rotation.z ?? 0) * Math.PI) / 180,
-      'ZYX'
-    )
-    const quat = new Quaternion().setFromEuler(euler)
-
-    // 3. Scale
-    // 注意：游戏坐标系中 X/Y 与 Three.js 交换（游戏X=南北→Three.js Y，游戏Y=东西→Three.js X）
-    // 因此：Scale.X 应用到 World Y (即 Local Y)，Scale.Y 应用到 World X (即 Local X)
-    const scaleData = item.extra?.Scale
-    const scaleX = resolvePositiveScaleAxis(scaleData?.Y)
-    const scaleY = resolvePositiveScaleAxis(scaleData?.X)
-    const scaleZ = resolvePositiveScaleAxis(scaleData?.Z)
-
-    let scale: Vector3
-    if (hasModelConfig) {
-      // Model 模式：只使用用户的 Scale 参数（模型已包含实际尺寸）
-      scale = new Vector3(scaleX, scaleY, scaleZ)
-    } else {
-      // Box 模式：Scale * furnitureSize
-      const [sizeX, sizeY, sizeZ] = furnitureSize ?? DEFAULT_FURNITURE_SIZE
-      scale = new Vector3(
-        scaleX * sizeX, // Local X 使用 Scale.Y
-        scaleY * sizeY, // Local Y 使用 Scale.X
-        scaleZ * sizeZ
-      )
-    }
-
-    // 4. Compose Local Matrix
-    const localMatrix = new Matrix4().compose(pos, quat, scale)
-
-    // 5. Convert to World Matrix (Apply Parent Scale 1, -1, 1)
-    // World = Parent * Local
-    return this.parentFlipMatrix.clone().multiply(localMatrix)
+    return this.buildWorldMatrixFromItemInto(item, new Matrix4(), hasModelConfig, furnitureSize)
   },
 
   /**

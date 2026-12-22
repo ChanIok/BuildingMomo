@@ -1,10 +1,13 @@
+import { TERRAIN_ASSET_BASE } from './terrainAssetUrl'
+
 type Vec3 = readonly [number, number, number]
 
 // export-home-sky.ts bundles shared source glTF prototypes and embedded WebP.
 // Runtime converts geometry once to the editor's Z-up centimetres.
 // Private static asset: keep it under the guarded `/assets/terrain/` prefix
 // instead of bundling it into the public JS output with a content hash.
-export const homeSkyAsset = import.meta.env.BASE_URL + 'assets/terrain/home-sky.glb'
+export const HOME_SKY_ASSET_QUERY = '?v=2'
+export const homeSkyAsset = `${TERRAIN_ASSET_BASE}home-sky.glb${HOME_SKY_ASSET_QUERY}`
 
 interface CloudPlacement {
   mesh: number

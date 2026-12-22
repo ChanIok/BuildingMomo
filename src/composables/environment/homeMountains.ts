@@ -46,8 +46,17 @@ export function createHomeMountains() {
   }
   const instances: InstancedMesh[] = []
 
+  function clear() {
+    for (const mesh of instances) {
+      mesh.removeFromParent()
+      mesh.dispose()
+    }
+    instances.length = 0
+  }
+
   // The sky owner keeps shared geometry/material/texture resources alive.
   function setAssets(sources: ReadonlyMap<string, Mesh>) {
+    clear()
     for (const id of new Set(homeMountainPlacements.map((item) => item.mesh))) {
       const source = sources.get(`S_Nature_MountainStone_${id}`)
       if (!source || !(source.material instanceof MeshStandardMaterial))
@@ -116,6 +125,7 @@ export function createHomeMountains() {
   return {
     root,
     setAssets,
+    clear,
     update(sample: HomeTodSample) {
       const atmosphere = sample.atmosphere
       uniforms.homeFogLayer.value.fromArray(atmosphere.fog)
@@ -125,9 +135,8 @@ export function createHomeMountains() {
       uniforms.homeFogStart.value = atmosphere.fogStart
     },
     dispose() {
+      clear()
       root.removeFromParent()
-      instances.forEach((mesh) => mesh.dispose())
-      instances.length = 0
     },
   }
 }

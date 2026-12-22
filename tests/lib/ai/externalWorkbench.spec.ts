@@ -1,7 +1,12 @@
 import { expect, it, vi } from 'vitest'
 import { createExternalWorkbench } from '@/lib/ai/externalWorkbench'
 import { evaluateScript } from '@/lib/ai/scriptRuntime'
-import { aiExecutionBusy } from '@/lib/ai/executionGate'
+import {
+  acquireAiExecution,
+  aiExecutionActiveCount,
+  aiExecutionBusy,
+  isAiContextBusy,
+} from '@/lib/ai/executionGate'
 import { createScriptedRunner, workbenchFixture } from '../../fixtures/ai'
 import { createPolicy } from '@/lib/ai/context'
 
@@ -108,13 +113,16 @@ it('recovers prepared edits without replaying and requires user acknowledgement 
   expect(f.scene.apply).toHaveBeenCalledOnce()
 })
 
-it('shares a single execution slot with the built-in runner and releases it on stop', async () => {
+it('runs multiple external contexts and the built-in runner concurrently while guarding same-context reentry and exclusive barriers', async () => {
   const f = await workbenchFixture()
+  const resolvers = new Map<string, () => void>()
   const workbench = createExternalWorkbench({
     repository: f.repository,
     host: f.scene,
-    script: (_code, _values, _call, signal) =>
+    script: (code, values, _call, signal) =>
       new Promise((resolve) => {
+        const finish = () => resolve({ ok: true, values: { ...values }, logs: [[code]] })
+        resolvers.set(code, finish)
         signal.addEventListener(
           'abort',
           () => resolve({ ok: false, logs: [], error: { code: 'cancelled', message: 'Stopped' } }),
@@ -122,38 +130,73 @@ it('shares a single execution slot with the built-in runner and releases it on s
         )
       }),
   })
-  const pending = workbench.run({ code: 'wait' }, new AbortController().signal)
-  await vi.waitFor(() => expect(aiExecutionBusy.value).toBe(true))
+
+  const ctxB = (await workbench.createContext()).conversation.id
+  const ctxC = (await workbench.createContext()).conversation.id
+  const ctxIdle = (await workbench.createContext()).conversation.id
+
+  const runB = workbench.run({ code: 'task-b', contextId: ctxB }, new AbortController().signal)
+  await vi.waitFor(() => expect(resolvers.has('task-b')).toBe(true))
+  expect(aiExecutionBusy.value).toBe(true)
+  expect(aiExecutionActiveCount.value).toBe(1)
+  expect(isAiContextBusy(ctxB)).toBe(true)
+  expect(isAiContextBusy(ctxC)).toBe(false)
+
+  // Re-entering the exact same contextId must still reject with busy.
   await expect(
-    workbench.run({ code: 'other' }, new AbortController().signal)
+    workbench.run({ code: 'task-b-dup', contextId: ctxB }, new AbortController().signal)
   ).rejects.toMatchObject({ code: 'busy' })
+  await expect(workbench.remove(ctxB)).rejects.toMatchObject({ code: 'busy' })
+
+  // A different external contextId (ctxC) runs concurrently without busy.
+  const runC = workbench.run({ code: 'task-c', contextId: ctxC }, new AbortController().signal)
+  await vi.waitFor(() => expect(resolvers.has('task-c')).toBe(true))
+  expect(aiExecutionActiveCount.value).toBe(2)
+
+  // Deleting an unrelated idle context succeeds while ctxB & ctxC run.
+  await workbench.remove(ctxIdle)
+
+  // Exclusive global barrier (e.g. clear all AI history) must reject while any context runs.
+  expect(() => acquireAiExecution(undefined, { exclusive: true })).toThrow(/busy/)
+
+  // Built-in runner runs concurrently alongside external contexts.
   const generate = vi.fn(async () => ({ text: 'Done', toolCalls: [] }))
-  await expect(
-    createScriptedRunner(f.repository, generate).run({
-      records: f.records,
-      scene: f.scene,
-      connection: {
-        provider: 'compatible',
-        apiUrl: 'https://example.test/v1',
-        apiKey: '',
-        model: 'm',
-      },
-      policy: createPolicy(16000, 4000),
-      system: '',
-      onChange: () => {},
-      onProgress: () => {},
-    })
-  ).rejects.toMatchObject({ code: 'busy' })
-  expect(generate).not.toHaveBeenCalled()
-  await vi.waitFor(async () =>
-    expect(
-      (await f.repository.list()).some(
-        (entry) => entry.external && entry.lastRun?.state === 'running'
-      )
-    ).toBe(true)
-  )
-  await workbench.stop()
-  expect((await pending).tools[0]?.state).toBe('interrupted')
+  await createScriptedRunner(f.repository, generate).run({
+    records: f.records,
+    scene: f.scene,
+    connection: {
+      provider: 'compatible',
+      apiUrl: 'https://example.test/v1',
+      apiKey: '',
+      model: 'm',
+    },
+    policy: createPolicy(16000, 4000),
+    system: '',
+    onChange: () => {},
+    onProgress: () => {},
+  })
+  expect(generate).toHaveBeenCalledOnce()
+
+  // Stopping only ctxB leaves ctxC alive; resolving ctxC completes cleanly.
+  await workbench.stop(ctxB)
+  expect((await runB).tools.at(-1)?.state).toBe('interrupted')
+  expect(isAiContextBusy(ctxB)).toBe(false)
+  expect(isAiContextBusy(ctxC)).toBe(true)
+
+  resolvers.get('task-c')!()
+  expect((await runC).tools.at(-1)?.state).toBe('succeeded')
+  expect(aiExecutionBusy.value).toBe(false)
+  expect(aiExecutionActiveCount.value).toBe(0)
+
+  // Exclusive barrier blocks new contexts until released.
+  const releaseExclusive = acquireAiExecution(undefined, { exclusive: true })
+  try {
+    await expect(
+      workbench.run({ code: 'blocked', contextId: ctxB }, new AbortController().signal)
+    ).rejects.toMatchObject({ code: 'busy' })
+  } finally {
+    releaseExclusive()
+  }
   expect(aiExecutionBusy.value).toBe(false)
 })
 
@@ -246,4 +289,37 @@ it('advances nextRef on failed runs, keeps nested refs on furniture objects, and
   await expect(f.run('vars.x=1', failed.conversation.id)).rejects.toThrow('Disk full')
   expect(beforeTools).toHaveLength(refreshed.tools.length)
   expect(refreshed.conversation.nextSequence).toBe(beforeSeq)
+})
+
+it('rejects live internal chat UUIDs before repository.load and serializes remove/acknowledge against concurrent runs', async () => {
+  const f = await setup()
+  const internalConv = await f.repository.create('Live Internal Chat')
+  await f.repository.save({
+    ...internalConv,
+    lastRun: { id: 'live-run', state: 'running' },
+  })
+  const loadSpy = vi.spyOn(f.repository, 'load')
+
+  // Passing a live internal chat UUID must fail on meta check BEFORE calling repository.load (no crash recovery).
+  await expect(f.run('vars.x=1', internalConv.id)).rejects.toMatchObject({ code: 'scope' })
+  expect(loadSpy).not.toHaveBeenCalledWith(internalConv.id)
+  const metaAfter = await f.repository.meta(internalConv.id)
+  expect(metaAfter?.lastRun?.state).toBe('running')
+
+  // While remove() is mid-await on storage, concurrent run() on the same contextId must reject with busy.
+  const ctx = (await f.workbench.createContext()).conversation.id
+  let finishRemove!: () => void
+  const origRemove = f.repository.remove.bind(f.repository)
+  vi.spyOn(f.repository, 'remove').mockImplementationOnce(async (conv) => {
+    await new Promise<void>((resolve) => {
+      finishRemove = resolve
+    })
+    return origRemove(conv)
+  })
+
+  const removing = f.workbench.remove(ctx)
+  await vi.waitFor(() => expect(finishRemove).toBeTypeOf('function'))
+  await expect(f.run('vars.x=2', ctx)).rejects.toMatchObject({ code: 'busy' })
+  finishRemove()
+  await removing
 })

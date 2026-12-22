@@ -7,6 +7,11 @@ import {
   appendWorkspaceWalEntry,
   saveWorkspaceSnapshot,
 } from '@/lib/persistence/workspaceSnapshotStore'
+import {
+  BUILD_Z_RANGE,
+  IncrementalSchemeValidator,
+  MAX_GROUP_SIZE,
+} from '@/lib/scheme/schemeValidation'
 import { makeAppItem } from '../fixtures/item'
 
 vi.mock('comlink', () => ({ expose: vi.fn() }))
@@ -102,7 +107,8 @@ describe('workspace.worker incremental patches, validation & WAL checkpointing',
       meta,
       schemePatches: [{ id: 'scheme-1', upserts: [movedOnce], removals: [], lastModified: 100 }],
     })
-    expect(res1.validation?.duplicateGroups).toEqual([])
+    // 原位移动未触发重复或越界等状态变化，省略冗余 validation 传输。
+    expect(res1.validation).toBeUndefined()
 
     const res2 = await api.updateState({
       meta,
@@ -314,5 +320,177 @@ describe('workspace.worker incremental patches, validation & WAL checkpointing',
     } finally {
       errSpy.mockRestore()
     }
+  })
+
+  it('tracks validator revision accurately and omits redundant worker validation on no-op deltas', async () => {
+    const config = { enableDuplicateDetection: true, enableLimitDetection: true }
+    const areas = {
+      main: [
+        [-500, -500],
+        [500, -500],
+        [500, 500],
+        [-500, 500],
+      ],
+    }
+
+    // 1. IncrementalSchemeValidator 修订号：仅当可观察校验结果可能变化时递增。
+    const groupItems = Array.from({ length: MAX_GROUP_SIZE }, (_, i) =>
+      makeAppItem({ internalId: `g-${i}`, instanceId: 2000 + i, x: i * 5, y: 0, z: 0, groupId: 9 })
+    )
+    const itemA = makeAppItem({ internalId: 'a', instanceId: 1001, x: -100, y: 0, z: 0 })
+    const itemB = makeAppItem({ internalId: 'b', instanceId: 1002, x: -200, y: 0, z: 0 })
+    const itemOob = makeAppItem({
+      internalId: 'oob',
+      instanceId: 1003,
+      x: 0,
+      y: 0,
+      z: BUILD_Z_RANGE.max + 100,
+    })
+
+    const validator = new IncrementalSchemeValidator(config, { buildableAreas: areas })
+    validator.reset([itemA, itemB, itemOob, ...groupItems])
+    let rev = validator.getRevision()
+    expect(rev).toBe(1)
+
+    // 原位移动（仍合法、仍不重复）与越界项继续移到另一越界位置：修订号不变。
+    validator.applyPatch(
+      [
+        { ...itemA, x: -120 },
+        { ...itemOob, z: BUILD_Z_RANGE.max + 200 },
+      ],
+      []
+    )
+    expect(validator.getRevision()).toBe(rev)
+
+    // 移入越界 -> 递增；移回界内 -> 递增。
+    validator.applyPatch([{ ...itemA, x: 900 }], [])
+    expect(validator.getRevision()).toBe(++rev)
+    validator.applyPatch([{ ...itemA, x: -100 }], [])
+    expect(validator.getRevision()).toBe(++rev)
+
+    // 触发重复碰撞 -> 递增；解除重复 -> 递增。
+    validator.applyPatch([{ ...itemA, x: -200 }], [])
+    expect(validator.getRevision()).toBe(++rev)
+    // 移除并尾部重插触发重复项顺序变化 -> 递增。
+    validator.applyPatch([{ ...itemA, x: -200 }], ['a'])
+    expect(validator.getRevision()).toBe(++rev)
+    expect(validator.getResult().duplicateGroups).toEqual([['b', 'a']])
+    validator.applyPatch([{ ...itemA, x: -100 }], [])
+    expect(validator.getRevision()).toBe(++rev)
+
+    // 超大组进入（50 -> 51）、继续增长（51 -> 52）、缩减（52 -> 51）与退出（51 -> 50）均递增。
+    const extra51 = makeAppItem({
+      internalId: 'g-50',
+      instanceId: 2050,
+      x: 300,
+      y: 0,
+      z: 0,
+      groupId: 9,
+    })
+    const extra52 = makeAppItem({
+      internalId: 'g-51',
+      instanceId: 2051,
+      x: 310,
+      y: 0,
+      z: 0,
+      groupId: 9,
+    })
+    validator.applyPatch([extra51], [])
+    expect(validator.getRevision()).toBe(++rev)
+    validator.applyPatch([extra52], [])
+    expect(validator.getRevision()).toBe(++rev)
+    validator.applyPatch([], ['g-51'])
+    expect(validator.getRevision()).toBe(++rev)
+    validator.applyPatch([], ['g-50'])
+    expect(validator.getRevision()).toBe(++rev)
+
+    // 2. Worker 端：无校验变化的补丁返回 {}；状态变化、标签切换、revalidate、updateSettings 照常返回 validation。
+    const snapshot = createSnapshot()
+    snapshot.editor.schemes.push({
+      id: 'scheme-2',
+      name: 'Scheme 2',
+      items: [makeAppItem({ internalId: 's2', instanceId: 3001, x: 0, y: 0, z: 0 })],
+      selectedItemIds: new Set(),
+      groupOrigins: new Map(),
+      lastModified: 10,
+    })
+    snapshot.tab.tabs.push({ id: 'tab-2', type: 'scheme', title: 'Scheme 2', schemeId: 'scheme-2' })
+
+    const metaFor = (activeTabId: string) => ({
+      tabs: snapshot.tab.tabs,
+      activeTabId,
+      schemes: snapshot.editor.schemes.map(({ id, name, lastModified }) => ({
+        id,
+        name,
+        lastModified,
+      })),
+    })
+
+    await api.initWorkspace(snapshot)
+    api.updateBuildableAreas(areas)
+    const settingsRes = api.updateSettings({
+      enableAutoSave: false,
+      enableDuplicateDetection: true,
+      enableLimitDetection: true,
+    })
+    expect(settingsRes.validation?.limitIssues.outOfBoundsItemIds).toEqual([])
+
+    // 原位移动到合法且无重复位置：省略 validation。
+    const noopMove = await api.updateState({
+      meta: metaFor('tab-1'),
+      schemePatches: [
+        {
+          id: 'scheme-1',
+          upserts: [makeAppItem({ internalId: 'a', instanceId: 1001, x: 25, y: 0, z: 0 })],
+          removals: [],
+        },
+      ],
+    })
+    expect(noopMove).toEqual({})
+
+    // 移出可建造区：返回更新后的 validation。
+    const oobMove = await api.updateState({
+      meta: metaFor('tab-1'),
+      schemePatches: [
+        {
+          id: 'scheme-1',
+          upserts: [makeAppItem({ internalId: 'a', instanceId: 1001, x: 800, y: 0, z: 0 })],
+          removals: [],
+        },
+      ],
+    })
+    expect(oobMove.validation?.limitIssues.outOfBoundsItemIds).toEqual(['a'])
+
+    // 越界状态下继续在界外移动：状态未变，省略 validation。
+    const stillOobMove = await api.updateState({
+      meta: metaFor('tab-1'),
+      schemePatches: [
+        {
+          id: 'scheme-1',
+          upserts: [makeAppItem({ internalId: 'a', instanceId: 1001, x: 900, y: 0, z: 0 })],
+          removals: [],
+        },
+      ],
+    })
+    expect(stillOobMove).toEqual({})
+
+    // 移回界内：返回更新后的 validation。
+    const backInBounds = await api.updateState({
+      meta: metaFor('tab-1'),
+      schemePatches: [
+        {
+          id: 'scheme-1',
+          upserts: [makeAppItem({ internalId: 'a', instanceId: 1001, x: 25, y: 0, z: 0 })],
+          removals: [],
+        },
+      ],
+    })
+    expect(backInBounds.validation?.limitIssues.outOfBoundsItemIds).toEqual([])
+
+    // 标签切换、revalidate 与 updateSettings 始终返回 validation。
+    const switched = await api.updateState({ meta: metaFor('tab-2') })
+    expect(switched.validation).toBeDefined()
+    expect(api.revalidate()).not.toBeNull()
+    expect(api.updateSettings({ enableLimitDetection: true }).validation).toBeDefined()
   })
 })

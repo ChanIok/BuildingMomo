@@ -1,5 +1,5 @@
 import { defineStore, storeToRefs } from 'pinia'
-import { ref, computed, watch } from 'vue'
+import { ref, shallowRef, computed, watch } from 'vue'
 import type { ValidationResult } from '@/types/persistence'
 import { useEditorStore } from './editorStore'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
@@ -10,9 +10,9 @@ export const useValidationStore = defineStore('validation', () => {
 
   const { activeScheme } = storeToRefs(editorStore)
 
-  // 响应式状态
-  const duplicateGroups = ref<string[][]>([])
-  const limitIssues = ref<ValidationResult['limitIssues']>({
+  // 响应式状态（浅响应避免对数万级违规/重复 ID 数组进行深度 Proxy 包装）
+  const duplicateGroups = shallowRef<string[][]>([])
+  const limitIssues = shallowRef<ValidationResult['limitIssues']>({
     outOfBoundsItemIds: [],
     oversizedGroups: [],
     invalidScaleItemIds: [],
@@ -21,6 +21,8 @@ export const useValidationStore = defineStore('validation', () => {
     conflictingColorItemIds: [],
   })
   const isValidating = ref(false)
+  // 非 Worker 写入（如保存前校验或清空）递增该版本号，提醒 Worker 同步通道下次不得沿用旧缓存跳过回传。
+  const externalWriteVersion = ref(0)
 
   // 计算属性：是否存在重复物品
   const hasDuplicate = computed(() => duplicateGroups.value.length > 0)
@@ -43,12 +45,18 @@ export const useValidationStore = defineStore('validation', () => {
   })
 
   // 接收外部（Persistence/Worker）传来的验证结果
-  function setValidationResults(results: ValidationResult) {
+  function setValidationResults(
+    results: ValidationResult,
+    options?: { source?: 'worker' | 'external' }
+  ) {
     duplicateGroups.value = results.duplicateGroups
     limitIssues.value = results.limitIssues
+    if (options?.source !== 'worker') {
+      externalWriteVersion.value += 1
+    }
   }
 
-  function clearResults() {
+  function clearResults(options?: { source?: 'worker' | 'external' }) {
     duplicateGroups.value = []
     limitIssues.value = {
       outOfBoundsItemIds: [],
@@ -57,6 +65,9 @@ export const useValidationStore = defineStore('validation', () => {
       invalidRotationItemIds: [],
       invalidColorItemIds: [],
       conflictingColorItemIds: [],
+    }
+    if (options?.source !== 'worker') {
+      externalWriteVersion.value += 1
     }
   }
 
@@ -179,6 +190,7 @@ export const useValidationStore = defineStore('validation', () => {
     limitIssues,
     hasLimitIssues,
     isValidating,
+    externalWriteVersion,
     setValidationResults, // Exported action
     clearResults,
     selectDuplicateItems,

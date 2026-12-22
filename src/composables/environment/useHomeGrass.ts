@@ -1,4 +1,5 @@
 import { computed, markRaw, onScopeDispose, shallowRef, watch, type Ref } from 'vue'
+import { getActivePinia } from 'pinia'
 import {
   ClampToEdgeWrapping,
   DataArrayTexture,
@@ -42,11 +43,18 @@ import {
   hasActiveRenderContext,
   prepareSceneObject,
 } from '@/composables/renderer/useFurnitureRender'
-import type { HomeGrassDistancePreference } from '@/stores/settingsStore'
+import {
+  useSettingsStore,
+  type HomeGrassDistancePreference,
+  type MaterialAssetProfile,
+} from '@/stores/settingsStore'
+import { fetchTerrainTierArrayBuffer, TERRAIN_ASSET_BASE } from '@/lib/environment/terrainAssetUrl'
 import type { AppItem } from '@/types/editor'
 
+const HOME_GRASS_QUERY = '?v=10'
+
 // Protected static asset under stable path; Cloudflare Functions gates it alongside home-terrain.glb.
-export const HOME_GRASS_URL = import.meta.env.BASE_URL + 'assets/terrain/home-grass.glb?v=9'
+export const HOME_GRASS_URL = `${TERRAIN_ASSET_BASE}home-grass.glb${HOME_GRASS_QUERY}`
 
 export interface HomeGrassDistanceTierConfig {
   readonly lodRanges: readonly [
@@ -241,6 +249,11 @@ export interface HomeGrassPayload {
   readonly excludeBoxes?: Float32Array | null
 }
 
+export interface SharedHomeGrassAsset {
+  readonly kernels: HomeGrassPayload['kernels']
+  readonly hasMoundPatches: boolean
+}
+
 export interface HomeGrassPrototypeSpec {
   kind: string
   meshIndex: number
@@ -351,6 +364,7 @@ export interface UseHomeGrassOptions {
   items: Ref<readonly AppItem[]>
   terrainEnabled?: Ref<boolean>
   grassDistance?: Ref<HomeGrassDistancePreference>
+  materialProfile?: Ref<MaterialAssetProfile>
   webgpuActive?: Ref<boolean>
   suspended?: Ref<boolean>
   suspendedItemIds?: Ref<ReadonlySet<string> | null>
@@ -494,7 +508,34 @@ interface LoadedNativeGrassState {
   lastGrassSuspended: boolean
 }
 
+interface HomeGrassFlowerSlotTemplate {
+  readonly id: string
+  readonly geometry: BufferGeometry
+  readonly kernelKey: string
+  readonly fadeStartCm: number
+  readonly fadeEndCm: number
+}
+
+interface InternalSharedHomeGrassAsset extends SharedHomeGrassAsset {
+  readonly profile: MaterialAssetProfile
+  readonly gltf: GLTF
+  readonly extras: HomeGrassExtras
+  readonly prototypeMeshes: Object3D[]
+  readonly grassProtoMeshes: Object3D[]
+  readonly moundPatches: Map<string, DecodedMoundPatch>
+  readonly grassMoundPatches: Map<string, DecodedMoundPatch>
+  readonly terrainField: HomeGrassTerrainFieldInput | null
+  readonly terrainMinZ: number
+  readonly terrainMaxZ: number
+  readonly grassLods: readonly HomeGrassLodMeshInput[]
+  readonly flowerSlotTemplates: readonly (HomeGrassFlowerSlotTemplate | null)[]
+  readonly grassMoundBatchSpecs: readonly NativeGrassMoundLodSpec[]
+  readonly ownedGeometries: Set<BufferGeometry>
+  readonly ownedTextures: Set<Texture>
+}
+
 interface LoadedMoundRuntime {
+  sharedAsset: InternalSharedHomeGrassAsset
   extras: HomeGrassExtras
   prototypeMeshes: Object3D[]
   moundPatches: Map<string, DecodedMoundPatch>
@@ -510,7 +551,6 @@ interface LoadedMoundRuntime {
   hasActiveGrassMounds: boolean
   native: LoadedNativeGrassState | null
   ownedMaterials: Set<Material>
-  ownedGeometries: Set<BufferGeometry>
   ownedTextures: Set<Texture>
   sourceScene: Object3D
 }
@@ -1838,19 +1878,32 @@ export function buildMoundInstanceMatrix3x4(
   out[offset + 11] = m20 * x + m21 * y + m22 * z + m23
 }
 
+const scratchGrassWorldMatrix = new Matrix4()
+const scratchGrassObbMatrix = new Matrix4()
+
+/** Zero-allocation variant writing a compensated world-space item matrix into `out`. */
+export function buildGrassItemWorldMatrixInto(
+  item: AppItem,
+  out: Matrix4,
+  hasModelConfig: boolean,
+  info?: GrassFlattenItemInfo | null
+): Matrix4 {
+  const size = info?.size
+  matrixTransform.buildWorldMatrixFromItemInto(item, out, hasModelConfig, size)
+  const sizes =
+    info?.compensationSizes ??
+    (size ? { sizeX: size[0], sizeY: size[1] } : DEFAULT_COMPENSATION_SIZES)
+  applyScaleRenderCompensationToWorldMatrixInPlace(out, item, sizes)
+  return out
+}
+
 /** Builds a world-space item matrix matching useModelMode's ScaleRenderCompensation behavior. */
 export function buildGrassItemWorldMatrix(
   item: AppItem,
   hasModelConfig: boolean,
   info?: GrassFlattenItemInfo | null
 ): Matrix4 {
-  const size = info?.size
-  const worldMatrix = matrixTransform.buildWorldMatrixFromItem(item, hasModelConfig, size)
-  const sizes =
-    info?.compensationSizes ??
-    (size ? { sizeX: size[0], sizeY: size[1] } : DEFAULT_COMPENSATION_SIZES)
-  applyScaleRenderCompensationToWorldMatrixInPlace(worldMatrix, item, sizes)
-  return worldMatrix
+  return buildGrassItemWorldMatrixInto(item, new Matrix4(), hasModelConfig, info)
 }
 
 /** Projects an item's compensated box into an oriented 2D OBB + vertical interval
@@ -1871,7 +1924,7 @@ export function buildGrassFlattenObb(
     GRASS_FLATTEN_TREE_CATEGORIES.has(info.categoryId) &&
     sizeZ * scaleZ > GRASS_FLATTEN_TREE_MIN_HEIGHT_CM
 
-  const worldMatrix = buildGrassItemWorldMatrix(item, false, info)
+  const worldMatrix = buildGrassItemWorldMatrixInto(item, scratchGrassObbMatrix, false, info)
   const e = worldMatrix.elements
 
   // Local box is [-0.5, +0.5] x [-0.5, +0.5] x [0, +1.0]; center is P0 + 0.5 * Ez.
@@ -2218,15 +2271,11 @@ function extractFirstGeometry(
   return found
 }
 
-function collectMeshPrimitives(
-  dep: Object3D,
-  ownedGeometries: Set<BufferGeometry>
-): PrototypePrimitive[] {
+function collectMeshPrimitives(dep: Object3D): PrototypePrimitive[] {
   const primitives: PrototypePrimitive[] = []
   dep.traverse((node) => {
     if (!(node instanceof Mesh)) return
     const geometry = node.geometry
-    ownedGeometries.add(geometry)
     if (!geometry.boundingBox) geometry.computeBoundingBox()
     const materials = Array.isArray(node.material) ? node.material : [node.material]
     const material = materials[0]
@@ -2571,7 +2620,8 @@ function disposeTexturesAndGeometries(
 ) {
   const images = new Set<unknown>()
   for (const texture of textures) {
-    images.add(texture.source.data)
+    if (texture.source?.data) images.add(texture.source.data)
+    if (texture.image) images.add(texture.image)
     texture.dispose()
   }
   for (const image of images) {
@@ -2581,36 +2631,46 @@ function disposeTexturesAndGeometries(
   for (const geometry of geometries) geometry.dispose()
 }
 
-function disposeRuntime(runtime: LoadedMoundRuntime) {
-  const textures = new Set<Texture>(runtime.ownedTextures)
-  const materials = new Set<Material>(runtime.ownedMaterials)
-  const geometries = new Set<BufferGeometry>(runtime.ownedGeometries)
+function disposeCollectedResources(
+  ownedTextures: ReadonlySet<Texture>,
+  ownedGeometries: ReadonlySet<BufferGeometry>,
+  gltf: GLTF | null,
+  extraRoots: readonly Object3D[] = []
+) {
+  const textures = new Set<Texture>(ownedTextures)
+  const materials = new Set<Material>()
+  const geometries = new Set<BufferGeometry>(ownedGeometries)
 
-  collectObjectTextures(runtime.sourceScene, textures, materials)
-  collectObjectTextures(runtime.root, textures, materials)
-
-  for (const slots of runtime.moundSlots) {
-    for (const slot of slots) slot.mesh?.dispose()
+  const collectRoot = (root: Object3D) => {
+    collectObjectTextures(root, textures, materials)
+    root.traverse((node) => {
+      if (node instanceof Mesh) geometries.add(node.geometry)
+    })
   }
+
+  if (gltf) collectRoot(gltf.scene)
+  for (const dep of extraRoots) collectRoot(dep)
 
   disposeTexturesAndGeometries(textures, geometries, materials)
 }
 
-function disposeParsedGltf(gltf: GLTF) {
-  const textures = new Set<Texture>()
-  const materials = new Set<Material>()
-  const geometries = new Set<BufferGeometry>()
-  gltf.scene.traverse((node) => {
-    if (!(node instanceof Mesh)) return
-    geometries.add(node.geometry)
-    for (const mat of Array.isArray(node.material) ? node.material : [node.material]) {
-      materials.add(mat)
-      for (const value of Object.values(mat)) {
-        if (value instanceof Texture) textures.add(value)
-      }
-    }
-  })
-  disposeTexturesAndGeometries(textures, geometries, materials)
+function disposeSharedHomeGrassAsset(asset: InternalSharedHomeGrassAsset) {
+  disposeCollectedResources(asset.ownedTextures, asset.ownedGeometries, asset.gltf, [
+    ...asset.prototypeMeshes,
+    ...asset.grassProtoMeshes,
+  ])
+}
+
+function disposeRuntime(runtime: LoadedMoundRuntime) {
+  for (const slots of runtime.moundSlots) {
+    for (const slot of slots) slot.mesh?.dispose()
+  }
+
+  // Runtime-owned textures are cloned wrappers sharing source ImageBitmaps with sharedAsset.
+  for (const texture of runtime.ownedTextures) texture.dispose()
+  for (const material of runtime.ownedMaterials) material.dispose()
+
+  releaseForegroundSharedHomeGrassAsset(runtime.sharedAsset)
 }
 
 async function decodeTerrainField(
@@ -2848,106 +2908,52 @@ async function buildNativeKernels(
   return kernels
 }
 
-async function buildNativeGrassState(
-  gltf: GLTF,
-  extras: HomeGrassExtras,
-  prototypeMeshes: Object3D[],
-  grassProtoMeshes: Object3D[],
-  ownedGeometries: Set<BufferGeometry>,
-  ownedTextures: Set<Texture>
-): Promise<LoadedNativeGrassState | null> {
-  if (!extras.nativeKernels) return null
+function createNativeGrassStateFromShared(
+  asset: InternalSharedHomeGrassAsset
+): LoadedNativeGrassState | null {
+  if (Object.keys(asset.kernels).length === 0) return null
 
-  const [kernels, terrainField] = await Promise.all([
-    buildNativeKernels(gltf, extras.nativeKernels, ownedTextures),
-    extras.terrainField ? decodeTerrainField(gltf, extras.terrainField) : Promise.resolve(null),
-  ])
-
-  if (Object.keys(kernels).length === 0) return null
-
-  const rawGrassProtos = extras.grassPrototypes ?? []
-  const indexedGrassLods = rawGrassProtos
-    .map((spec, idx) => ({ spec, dep: grassProtoMeshes[idx] }))
-    .sort((a, b) => a.spec.lod - b.spec.lod)
-
-  const grassLods: HomeGrassLodMeshInput[] = []
-  for (const { spec, dep } of indexedGrassLods) {
-    if (!kernels[spec.kernelKey]) continue
-    const geometry = extractFirstGeometry(dep, ownedGeometries)
-    if (!geometry) continue
-    grassLods.push({
-      geometry,
-      kernelKey: spec.kernelKey,
-      minDistCm: spec.minDistCm,
-      maxDistCm: spec.maxDistCm,
-    })
-  }
-
-  const flowerBatchSlots: Array<NativeMoundBufferSlot | null> = extras.prototypes.map(
-    (proto, k) => {
-      const kernelKey = proto.kernelKey ?? proto.kind
-      if (!kernels[kernelKey]) return null
-      const geometry = extractFirstGeometry(prototypeMeshes[k], ownedGeometries)
-      if (!geometry) return null
-      return {
-        id: `flower-mound-${k}`,
-        geometry,
-        kernelKey,
-        minDistCm: 0,
-        fadeStartCm: proto.fadeStartCm,
-        fadeEndCm: proto.fadeEndCm,
-        instances: new Float32Array(0),
-        capacity: 0,
-        instanceCount: 0,
-        version: 0,
-      }
-    }
+  const flowerBatchSlots: Array<NativeMoundBufferSlot | null> = asset.flowerSlotTemplates.map(
+    (tpl) =>
+      tpl
+        ? {
+            id: tpl.id,
+            geometry: tpl.geometry,
+            kernelKey: tpl.kernelKey,
+            minDistCm: 0,
+            fadeStartCm: tpl.fadeStartCm,
+            fadeEndCm: tpl.fadeEndCm,
+            instances: new Float32Array(0),
+            capacity: 0,
+            instanceCount: 0,
+            version: 0,
+          }
+        : null
   )
 
-  const grassMoundBatchSpecs: NativeGrassMoundLodSpec[] = grassLods.map((lod, idx) => {
-    const isLast = idx === grassLods.length - 1
-    const range = GRASS_MOUND_LOD_RANGES[idx]
-    const minDistCm = range ? range[0] : lod.minDistCm
-    const fadeEndCm = range ? range[1] : lod.maxDistCm
-    // Keep fadeStartCm strictly below fadeEndCm so WGSL smoothstep(edge0, edge1, x) never divides by zero.
-    const fadeStartCm = isLast
-      ? Math.max(minDistCm, fadeEndCm - GRASS_MOUND_FINAL_FADE_BAND_CM)
-      : Math.max(minDistCm, fadeEndCm - 1)
-    return {
-      id: `grass-mound-lod-${idx}`,
-      geometry: lod.geometry,
-      kernelKey: lod.kernelKey,
-      minDistCm,
-      fadeStartCm,
-      fadeEndCm,
-    }
-  })
-
-  const { minZ: terrainMinZ, maxZ: terrainMaxZ } = computeTerrainFieldZRange(terrainField)
-
   return {
-    kernels,
-    terrainField,
-    terrainMinZ,
-    terrainMaxZ,
+    kernels: asset.kernels,
+    terrainField: asset.terrainField,
+    terrainMinZ: asset.terrainMinZ,
+    terrainMaxZ: asset.terrainMaxZ,
     terrainFieldVersion: 0,
-    activeTerrainData: terrainField?.data ?? null,
+    activeTerrainData: asset.terrainField?.data ?? null,
     terrainWorkingData: null,
     terrainModifiedAlphaCount: 0,
     terrainScratchAlpha: null,
-    terrainGrid: terrainField
-      ? new TerrainFlattenGrid(terrainField.width, terrainField.height)
+    terrainGrid: asset.terrainField
+      ? new TerrainFlattenGrid(asset.terrainField.width, asset.terrainField.height)
       : null,
     terrainGridInitialized: false,
     terrainFullRebuildNeeded: true,
     pendingTerrainDirtyRects: [],
-    grassLods,
+    grassLods: asset.grassLods,
     flowerBatchSlots,
     grassMoundInstances: new Float32Array(0),
     grassMoundCapacity: 0,
     grassMoundCount: 0,
     grassMoundVersion: 0,
-    grassMoundBatchSpecs,
+    grassMoundBatchSpecs: asset.grassMoundBatchSpecs,
     moundFlattenerGrid: new MoundFlattenerGrid(),
     moundFlattenerGridPopulated: false,
     flowerMoundsInitialized: false,
@@ -2966,6 +2972,648 @@ async function buildNativeGrassState(
     lastFlowerSuspended: false,
     lastGrassSuspended: false,
   }
+}
+
+interface SharedHomeGrassSlot {
+  readonly profile: MaterialAssetProfile
+  asset: InternalSharedHomeGrassAsset | null
+  loadPromise: Promise<InternalSharedHomeGrassAsset> | null
+  loadController: AbortController | null
+  waiters: number
+  foregroundRefs: number
+  externalAcquired: boolean
+}
+
+const sharedHomeGrassSlots = new Map<MaterialAssetProfile, SharedHomeGrassSlot>()
+
+function resolveDefaultMaterialProfile(): MaterialAssetProfile {
+  const pinia = getActivePinia()
+  if (!pinia) return 'full'
+  return useSettingsStore(pinia).settings.materialAssetProfile
+}
+
+function getOrCreateSharedSlot(profile: MaterialAssetProfile): SharedHomeGrassSlot {
+  let slot = sharedHomeGrassSlots.get(profile)
+  if (!slot) {
+    slot = {
+      profile,
+      asset: null,
+      loadPromise: null,
+      loadController: null,
+      waiters: 0,
+      foregroundRefs: 0,
+      externalAcquired: false,
+    }
+    sharedHomeGrassSlots.set(profile, slot)
+  }
+  return slot
+}
+
+function maybeDisposeSharedHomeGrassAsset(asset: InternalSharedHomeGrassAsset | null) {
+  if (!asset) return
+  const slot = sharedHomeGrassSlots.get(asset.profile)
+  if (slot && (slot.foregroundRefs > 0 || slot.externalAcquired)) return
+  if (slot && slot.asset === asset) {
+    slot.asset = null
+    if (!slot.loadPromise && slot.waiters === 0) {
+      sharedHomeGrassSlots.delete(slot.profile)
+    }
+  }
+  disposeSharedHomeGrassAsset(asset)
+}
+
+function retainForegroundSharedHomeGrassAsset(asset: InternalSharedHomeGrassAsset) {
+  const slot = getOrCreateSharedSlot(asset.profile)
+  slot.foregroundRefs++
+}
+
+function releaseForegroundSharedHomeGrassAsset(asset: InternalSharedHomeGrassAsset) {
+  const slot = sharedHomeGrassSlots.get(asset.profile)
+  if (slot && slot.foregroundRefs > 0) slot.foregroundRefs--
+  maybeDisposeSharedHomeGrassAsset(asset)
+}
+
+/** Releases the external (offscreen AI capture) lease on the shared HomeGrass GLB asset.
+ * Disposes GPU/CPU resources only when no foreground `useHomeGrass` instance still uses it. */
+export function releaseSharedHomeGrassAsset(profile?: MaterialAssetProfile): void {
+  if (profile !== undefined) {
+    const slot = sharedHomeGrassSlots.get(profile)
+    if (!slot) return
+    slot.externalAcquired = false
+    maybeDisposeSharedHomeGrassAsset(slot.asset)
+    return
+  }
+  for (const slot of [...sharedHomeGrassSlots.values()]) {
+    slot.externalAcquired = false
+    maybeDisposeSharedHomeGrassAsset(slot.asset)
+  }
+}
+
+function createAbortError(): DOMException {
+  return new DOMException('Aborted', 'AbortError')
+}
+
+async function fetchAndParseSharedHomeGrassAsset(
+  slot: SharedHomeGrassSlot,
+  signal: AbortSignal
+): Promise<InternalSharedHomeGrassAsset> {
+  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
+  let parsedGltf: GLTF | null = null
+  let extraRoots: Object3D[] = []
+  const ownedGeometries = new Set<BufferGeometry>()
+  const ownedTextures = new Set<Texture>()
+  try {
+    const { bytes } = await fetchTerrainTierArrayBuffer(
+      'home-grass',
+      slot.profile,
+      HOME_GRASS_QUERY,
+      'Home grass GLB',
+      signal
+    )
+    if (signal.aborted) throw createAbortError()
+
+    const gltf = await loader.parseAsync(bytes, '')
+    parsedGltf = gltf
+    if (signal.aborted) throw createAbortError()
+
+    const extras = (gltf.parser?.json as { extras?: { homeGrass?: HomeGrassExtras } })?.extras
+      ?.homeGrass
+    if (!extras || extras.version !== 2 || !Array.isArray(extras.prototypes)) {
+      throw new Error('Home grass GLB missing extras.homeGrass v2 metadata')
+    }
+
+    const grassPrototypes = extras.grassPrototypes ?? []
+    const rawMoundEntries = Object.entries(extras.moundPatches ?? {})
+    const rawGrassMoundEntries = Object.entries(extras.grassMoundPatches ?? {})
+    const depPromises: Promise<unknown>[] = []
+    for (const proto of extras.prototypes) {
+      depPromises.push(gltf.parser.getDependency('mesh', proto.meshIndex))
+    }
+    for (const proto of grassPrototypes) {
+      depPromises.push(gltf.parser.getDependency('mesh', proto.meshIndex))
+    }
+    for (const [, patch] of rawMoundEntries) {
+      depPromises.push(gltf.parser.getDependency('bufferView', patch.bufferView))
+    }
+    for (const [, patch] of rawGrassMoundEntries) {
+      depPromises.push(gltf.parser.getDependency('bufferView', patch.bufferView))
+    }
+
+    const deps = await Promise.all(depPromises)
+    let depOffset = 0
+    const prototypeMeshes = deps.slice(
+      depOffset,
+      (depOffset += extras.prototypes.length)
+    ) as Object3D[]
+    const grassProtoMeshes = deps.slice(
+      depOffset,
+      (depOffset += grassPrototypes.length)
+    ) as Object3D[]
+    extraRoots = [...prototypeMeshes, ...grassProtoMeshes]
+    const patchEntries = rawMoundEntries.map(([itemId, patch], idx) => {
+      const raw = deps[depOffset + idx] as ArrayBuffer | ArrayBufferView
+      return [itemId, decodeMoundPatchBuffer(raw, patch.count)] as const
+    })
+    depOffset += rawMoundEntries.length
+    const grassPatchEntries = rawGrassMoundEntries.map(([itemId, patch], idx) => {
+      const raw = deps[depOffset + idx] as ArrayBuffer | ArrayBufferView
+      return [itemId, decodeMoundPatchBuffer(raw, patch.count)] as const
+    })
+
+    if (signal.aborted) throw createAbortError()
+
+    // Build native kernels BEFORE any WebGL2 material clone mutates material.map mipmaps.
+    let kernels: Record<string, HomeGrassKernelInput> = {}
+    let terrainField: HomeGrassTerrainFieldInput | null = null
+    if (extras.nativeKernels) {
+      const [loadedKernels, loadedField] = await Promise.all([
+        buildNativeKernels(gltf, extras.nativeKernels, ownedTextures),
+        extras.terrainField ? decodeTerrainField(gltf, extras.terrainField) : Promise.resolve(null),
+      ])
+      kernels = loadedKernels
+      terrainField = loadedField
+    }
+
+    if (signal.aborted) throw createAbortError()
+
+    const hasKernels = Object.keys(kernels).length > 0
+    const grassLods: HomeGrassLodMeshInput[] = []
+    if (hasKernels) {
+      const indexedGrassLods = (extras.grassPrototypes ?? [])
+        .map((spec, idx) => ({ spec, dep: grassProtoMeshes[idx] }))
+        .sort((a, b) => a.spec.lod - b.spec.lod)
+      for (const { spec, dep } of indexedGrassLods) {
+        if (!kernels[spec.kernelKey]) continue
+        const geometry = extractFirstGeometry(dep, ownedGeometries)
+        if (!geometry) continue
+        grassLods.push({
+          geometry,
+          kernelKey: spec.kernelKey,
+          minDistCm: spec.minDistCm,
+          maxDistCm: spec.maxDistCm,
+        })
+      }
+    }
+
+    const flowerSlotTemplates: Array<HomeGrassFlowerSlotTemplate | null> = hasKernels
+      ? extras.prototypes.map((proto, k) => {
+          const kernelKey = proto.kernelKey ?? proto.kind
+          if (!kernels[kernelKey]) return null
+          const geometry = extractFirstGeometry(prototypeMeshes[k], ownedGeometries)
+          if (!geometry) return null
+          return {
+            id: `flower-mound-${k}`,
+            geometry,
+            kernelKey,
+            fadeStartCm: proto.fadeStartCm,
+            fadeEndCm: proto.fadeEndCm,
+          }
+        })
+      : []
+
+    const grassMoundBatchSpecs: NativeGrassMoundLodSpec[] = grassLods.map((lod, idx) => {
+      const isLast = idx === grassLods.length - 1
+      const range = GRASS_MOUND_LOD_RANGES[idx]
+      const minDistCm = range ? range[0] : lod.minDistCm
+      const fadeEndCm = range ? range[1] : lod.maxDistCm
+      const fadeStartCm = isLast
+        ? Math.max(minDistCm, fadeEndCm - GRASS_MOUND_FINAL_FADE_BAND_CM)
+        : Math.max(minDistCm, fadeEndCm - 1)
+      return {
+        id: `grass-mound-lod-${idx}`,
+        geometry: lod.geometry,
+        kernelKey: lod.kernelKey,
+        minDistCm,
+        fadeStartCm,
+        fadeEndCm,
+      }
+    })
+
+    const { minZ: terrainMinZ, maxZ: terrainMaxZ } = computeTerrainFieldZRange(terrainField)
+    const moundPatches = new Map<string, DecodedMoundPatch>(patchEntries)
+    const grassMoundPatches = new Map<string, DecodedMoundPatch>(grassPatchEntries)
+
+    if (slot.waiters === 0 || signal.aborted) {
+      throw createAbortError()
+    }
+
+    const asset: InternalSharedHomeGrassAsset = {
+      profile: slot.profile,
+      kernels,
+      hasMoundPatches: moundPatches.size > 0 || grassMoundPatches.size > 0,
+      gltf,
+      extras,
+      prototypeMeshes,
+      grassProtoMeshes,
+      moundPatches,
+      grassMoundPatches,
+      terrainField,
+      terrainMinZ,
+      terrainMaxZ,
+      grassLods,
+      flowerSlotTemplates,
+      grassMoundBatchSpecs,
+      ownedGeometries,
+      ownedTextures,
+    }
+    parsedGltf = null
+    slot.asset = asset
+    return asset
+  } catch (error) {
+    disposeCollectedResources(ownedTextures, ownedGeometries, parsedGltf, extraRoots)
+    throw error
+  } finally {
+    if (slot.loadController?.signal === signal) {
+      slot.loadController = null
+      slot.loadPromise = null
+    }
+  }
+}
+
+function loadSharedHomeGrassAssetInternal(
+  profile: MaterialAssetProfile,
+  signal?: AbortSignal
+): Promise<InternalSharedHomeGrassAsset> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  }
+  const slot = getOrCreateSharedSlot(profile)
+  if (slot.asset) {
+    return Promise.resolve(slot.asset)
+  }
+
+  slot.waiters++
+  if (!slot.loadPromise) {
+    const controller = new AbortController()
+    slot.loadController = controller
+    slot.loadPromise = fetchAndParseSharedHomeGrassAsset(slot, controller.signal)
+  }
+  const activeLoad = slot.loadPromise
+
+  return new Promise<InternalSharedHomeGrassAsset>((resolve, reject) => {
+    let settled = false
+    const releaseWaiter = () => {
+      slot.waiters--
+      if (slot.waiters === 0 && slot.loadController) {
+        slot.loadController.abort()
+        slot.loadController = null
+        slot.loadPromise = null
+      }
+      if (
+        !slot.asset &&
+        !slot.loadPromise &&
+        slot.waiters === 0 &&
+        slot.foregroundRefs === 0 &&
+        !slot.externalAcquired
+      ) {
+        sharedHomeGrassSlots.delete(slot.profile)
+      }
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      releaseWaiter()
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    activeLoad.then(
+      (asset) => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        releaseWaiter()
+        resolve(asset)
+      },
+      (error) => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        releaseWaiter()
+        reject(error)
+      }
+    )
+  })
+}
+
+/** Acquires the singleton shared `home-grass.glb` asset for a material profile.
+ * Shares parsed geometries, textures, kernels, and mound patches with zero duplicate fetches. */
+export async function acquireSharedHomeGrassAsset(
+  signal?: AbortSignal,
+  profile?: MaterialAssetProfile
+): Promise<SharedHomeGrassAsset | null> {
+  if (signal?.aborted) return null
+  const targetProfile = profile ?? resolveDefaultMaterialProfile()
+  try {
+    const asset = await loadSharedHomeGrassAssetInternal(targetProfile, signal)
+    if (signal?.aborted) {
+      maybeDisposeSharedHomeGrassAsset(asset)
+      return null
+    }
+    for (const other of [...sharedHomeGrassSlots.values()]) {
+      if (other.profile !== targetProfile && other.externalAcquired) {
+        other.externalAcquired = false
+        maybeDisposeSharedHomeGrassAsset(other.asset)
+      }
+    }
+    getOrCreateSharedSlot(targetProfile).externalAcquired = true
+    return asset
+  } catch (error) {
+    if (!signal?.aborted) {
+      console.warn('[HomeGrass] Failed to acquire shared asset:', error)
+    }
+    return null
+  }
+}
+
+function populateMoundFlattenerGridFromItems(
+  grid: MoundFlattenerGrid,
+  items: readonly AppItem[],
+  moundPatches: ReadonlyMap<string, DecodedMoundPatch>,
+  grassMoundPatches: ReadonlyMap<string, DecodedMoundPatch>,
+  getItemInfo: (gameId: number) => GrassFlattenItemInfo | null
+) {
+  grid.clear()
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    const gid = String(item.gameId)
+    // Do not flatten adjacent terrain hills/flower mounds against each other's 50-100m bounding boxes.
+    if (moundPatches.has(gid) || grassMoundPatches.has(gid)) continue
+    const info = getItemInfo(item.gameId)
+    if (!info) continue
+    const obb = buildGrassFlattenObb(item, info, 1)
+    if (obb) grid.upsert(obb)
+  }
+}
+
+function queryMoundFlattenersFromGrid(
+  grid: MoundFlattenerGrid,
+  moundItem: AppItem,
+  moundObb: GrassFlattenObb | null,
+  out: GrassFlattenObb[]
+) {
+  if (moundObb) {
+    grid.queryExpanded(
+      moundObb,
+      GRASS_FLATTEN_MARGIN_CM + GRASS_FLATTEN_MOUND_OVERLAP_SLACK_CM,
+      moundItem.internalId,
+      out
+    )
+  } else {
+    grid.getAll(moundItem.internalId, out)
+  }
+}
+
+function writeFlowerMoundTufts(
+  worldMatrix: Matrix4,
+  patch: DecodedMoundPatch,
+  overlapping: readonly GrassFlattenObb[],
+  buffers: readonly (Float32Array | null)[],
+  writeCounts: Uint32Array
+) {
+  const slotCount = buffers.length
+  const hasOverlap = overlapping.length > 0
+  const { count, positions, quaternions, scaleXY, scaleZ, kindIndex } = patch
+
+  for (let j = 0; j < count; j++) {
+    const k = kindIndex[j]!
+    const buf = k < slotCount ? buffers[k] : null
+    if (!buf) continue
+
+    const instIdx = writeCounts[k]!
+    const offset = instIdx * MOUND_ROW_MAJOR_FLOATS
+    const posOffset = j * 3
+    const quatOffset = j * 4
+
+    buildMoundInstanceMatrix3x4(
+      worldMatrix,
+      positions[posOffset]!,
+      positions[posOffset + 1]!,
+      positions[posOffset + 2]!,
+      quaternions[quatOffset]!,
+      quaternions[quatOffset + 1]!,
+      quaternions[quatOffset + 2]!,
+      quaternions[quatOffset + 3]!,
+      scaleXY[j]!,
+      scaleZ[j]!,
+      buf,
+      offset
+    )
+
+    if (hasOverlap && !applyMoundTuftFlatten(overlapping, buf, offset)) {
+      continue
+    }
+
+    writeCounts[k] = instIdx + 1
+  }
+}
+
+function writeGrassMoundTufts(
+  worldMatrix: Matrix4,
+  patch: DecodedMoundPatch,
+  overlapping: readonly GrassFlattenObb[],
+  dst: Float32Array,
+  startWriteIdx: number
+): number {
+  const hasOverlap = overlapping.length > 0
+  const { count, positions, quaternions, scaleXY, scaleZ } = patch
+  let writeIdx = startWriteIdx
+
+  for (let j = 0; j < count; j++) {
+    const offset = writeIdx * MOUND_ROW_MAJOR_FLOATS
+    const posOffset = j * 3
+    const quatOffset = j * 4
+
+    buildMoundInstanceMatrix3x4(
+      worldMatrix,
+      positions[posOffset]!,
+      positions[posOffset + 1]!,
+      positions[posOffset + 2]!,
+      quaternions[quatOffset]!,
+      quaternions[quatOffset + 1]!,
+      quaternions[quatOffset + 2]!,
+      quaternions[quatOffset + 3]!,
+      scaleXY[j]!,
+      scaleZ[j]!,
+      dst,
+      offset
+    )
+
+    if (hasOverlap && !applyMoundTuftFlatten(overlapping, dst, offset)) {
+      continue
+    }
+
+    writeIdx++
+  }
+
+  return writeIdx
+}
+
+/** Builds a standalone WebGPU mound-only payload for offscreen scheme captures using shared asset
+ * geometries and kernels, applying neighbor item flattening via `MoundFlattenerGrid`. */
+export function buildOffscreenSchemeMoundPayload(
+  asset: SharedHomeGrassAsset,
+  items: readonly AppItem[],
+  getItemInfo?: (gameId: number) => GrassFlattenItemInfo | null
+): HomeGrassPayload {
+  const internal = asset as Partial<InternalSharedHomeGrassAsset>
+  const moundPatches = internal.moundPatches
+  const grassMoundPatches = internal.grassMoundPatches
+  const flowerSlotTemplates = internal.flowerSlotTemplates ?? []
+  const grassMoundBatchSpecs = internal.grassMoundBatchSpecs ?? []
+
+  if (!asset.hasMoundPatches || items.length === 0 || !moundPatches || !grassMoundPatches) {
+    return markRaw({
+      terrainEnabled: false,
+      terrainField: null,
+      grassLods: [],
+      moundBatches: [],
+      kernels: asset.kernels,
+    })
+  }
+
+  const flowerItems: Array<{ item: AppItem; patch: DecodedMoundPatch }> = []
+  const grassItems: Array<{ item: AppItem; patch: DecodedMoundPatch }> = []
+  const slotCount = flowerSlotTemplates.length
+  const flowerMaxCounts = new Uint32Array(slotCount)
+  let grassMaxCount = 0
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    const gid = String(item.gameId)
+    const flowerPatch = moundPatches.get(gid)
+    if (flowerPatch && flowerPatch.count > 0 && slotCount > 0) {
+      flowerItems.push({ item, patch: flowerPatch })
+      const kinds = flowerPatch.kindIndex
+      for (let j = 0; j < flowerPatch.count; j++) {
+        const k = kinds[j]!
+        if (k < slotCount && flowerSlotTemplates[k]) {
+          flowerMaxCounts[k] = flowerMaxCounts[k]! + 1
+        }
+      }
+    }
+    const grassPatch = grassMoundPatches.get(gid)
+    if (grassPatch && grassPatch.count > 0 && grassMoundBatchSpecs.length > 0) {
+      grassItems.push({ item, patch: grassPatch })
+      grassMaxCount += grassPatch.count
+    }
+  }
+
+  if (flowerItems.length === 0 && grassItems.length === 0) {
+    return markRaw({
+      terrainEnabled: false,
+      terrainField: null,
+      grassLods: [],
+      moundBatches: [],
+      kernels: asset.kernels,
+    })
+  }
+
+  let flattenerGrid: MoundFlattenerGrid | null = null
+  if (getItemInfo) {
+    flattenerGrid = new MoundFlattenerGrid()
+    populateMoundFlattenerGridFromItems(
+      flattenerGrid,
+      items,
+      moundPatches,
+      grassMoundPatches,
+      getItemInfo
+    )
+  }
+
+  const scratchOverlap: GrassFlattenObb[] = []
+  const queryOverlap = (item: AppItem) => {
+    scratchOverlap.length = 0
+    if (!flattenerGrid || !getItemInfo) return
+    const info = getItemInfo(item.gameId)
+    const moundObb = info ? buildGrassFlattenObb(item, info, 1) : null
+    queryMoundFlattenersFromGrid(flattenerGrid, item, moundObb, scratchOverlap)
+  }
+
+  const moundBatches: HomeGrassMoundBatchInput[] = []
+
+  if (flowerItems.length > 0) {
+    const buffers: Array<Float32Array | null> = new Array(slotCount).fill(null)
+    const writeCounts = new Uint32Array(slotCount)
+    for (let k = 0; k < slotCount; k++) {
+      if (flowerMaxCounts[k]! > 0) {
+        buffers[k] = new Float32Array(flowerMaxCounts[k]! * MOUND_ROW_MAJOR_FLOATS)
+      }
+    }
+
+    for (let i = 0; i < flowerItems.length; i++) {
+      const { item, patch } = flowerItems[i]!
+      const worldMatrix = buildGrassItemWorldMatrixInto(
+        item,
+        scratchGrassWorldMatrix,
+        true,
+        getItemInfo?.(item.gameId)
+      )
+      queryOverlap(item)
+      writeFlowerMoundTufts(worldMatrix, patch, scratchOverlap, buffers, writeCounts)
+    }
+
+    for (let k = 0; k < slotCount; k++) {
+      const tpl = flowerSlotTemplates[k]
+      const buf = buffers[k]
+      const finalCount = writeCounts[k]!
+      if (!tpl || !buf || finalCount === 0) continue
+      moundBatches.push({
+        id: tpl.id,
+        geometry: tpl.geometry,
+        kernelKey: tpl.kernelKey,
+        instances: buf.subarray(0, finalCount * MOUND_ROW_MAJOR_FLOATS),
+        instanceCount: finalCount,
+        version: 1,
+        minDistCm: 0,
+        fadeStartCm: tpl.fadeStartCm,
+        fadeEndCm: tpl.fadeEndCm,
+        visible: true,
+      })
+    }
+  }
+
+  if (grassItems.length > 0 && grassMaxCount > 0) {
+    const dst = new Float32Array(grassMaxCount * MOUND_ROW_MAJOR_FLOATS)
+    let writeIdx = 0
+
+    for (let i = 0; i < grassItems.length; i++) {
+      const { item, patch } = grassItems[i]!
+      const worldMatrix = buildGrassItemWorldMatrixInto(
+        item,
+        scratchGrassWorldMatrix,
+        true,
+        getItemInfo?.(item.gameId)
+      )
+      queryOverlap(item)
+      writeIdx = writeGrassMoundTufts(worldMatrix, patch, scratchOverlap, dst, writeIdx)
+    }
+
+    if (writeIdx > 0) {
+      const packed = dst.subarray(0, writeIdx * MOUND_ROW_MAJOR_FLOATS)
+      for (const spec of grassMoundBatchSpecs) {
+        moundBatches.push({
+          id: spec.id,
+          geometry: spec.geometry,
+          kernelKey: spec.kernelKey,
+          instances: packed,
+          instanceCount: writeIdx,
+          version: 1,
+          minDistCm: spec.minDistCm,
+          fadeStartCm: spec.fadeStartCm,
+          fadeEndCm: spec.fadeEndCm,
+          visible: true,
+        })
+      }
+    }
+  }
+
+  return markRaw({
+    terrainEnabled: false,
+    terrainField: null,
+    grassLods: [],
+    moundBatches,
+    kernels: asset.kernels,
+  })
 }
 
 /** Masks framebuffer alpha writes during MSAA alpha-to-coverage so partial coverage
@@ -3006,7 +3654,6 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
   const grassObject = shallowRef<Group | null>(null)
   const webgpuGrassPayload = shallowRef<HomeGrassPayload | null>(null)
   const error = shallowRef<string | null>(null)
-  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
 
   const active = computed(() => options.enabled.value && options.shadingQuality.value !== 'economy')
   const effectiveTerrainEnabled = computed(
@@ -3195,7 +3842,7 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     for (let k = 0; k < rt.extras.prototypes.length; k++) {
       const protoSpec = rt.extras.prototypes[k]!
       const dep = rt.prototypeMeshes[k]
-      const primitives = dep ? collectMeshPrimitives(dep, rt.ownedGeometries) : []
+      const primitives = dep ? collectMeshPrimitives(dep) : []
 
       const slotsForKind: MoundPrimitiveSlot[] = []
       for (const prim of primitives) {
@@ -3317,7 +3964,12 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     const writeCursors = new Uint32Array(protoCount)
     for (let i = 0; i < matchedItems.length; i++) {
       const { item, patch } = matchedItems[i]!
-      const worldMatrix = buildGrassItemWorldMatrix(item, true, options.getItemInfo?.(item.gameId))
+      const worldMatrix = buildGrassItemWorldMatrixInto(
+        item,
+        scratchGrassWorldMatrix,
+        true,
+        options.getItemInfo?.(item.gameId)
+      )
       const { count, positions, quaternions, scaleXY, scaleZ, kindIndex } = patch
 
       for (let j = 0; j < count; j++) {
@@ -3369,23 +4021,19 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
   function populateMoundFlattenerGrid(rt: LoadedMoundRuntime, items: readonly AppItem[]) {
     const native = rt.native
     if (!native) return
-    native.moundFlattenerGrid.clear()
     const getItemInfo = options.getItemInfo
     if (!getItemInfo) {
+      native.moundFlattenerGrid.clear()
       native.moundFlattenerGridPopulated = false
       return
     }
-
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i]!
-      const gid = String(item.gameId)
-      // Do not flatten adjacent terrain hills/flower mounds against each other's 50-100m bounding boxes.
-      if (rt.moundPatches.has(gid) || rt.grassMoundPatches.has(gid)) continue
-      const info = getItemInfo(item.gameId)
-      if (!info) continue
-      const obb = buildGrassFlattenObb(item, info, 1)
-      if (obb) native.moundFlattenerGrid.upsert(obb)
-    }
+    populateMoundFlattenerGridFromItems(
+      native.moundFlattenerGrid,
+      items,
+      rt.moundPatches,
+      rt.grassMoundPatches,
+      getItemInfo
+    )
     native.moundFlattenerGridPopulated = true
   }
 
@@ -3399,16 +4047,7 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
       out.length = 0
       return
     }
-    if (moundObb) {
-      native.moundFlattenerGrid.queryExpanded(
-        moundObb,
-        GRASS_FLATTEN_MARGIN_CM + GRASS_FLATTEN_MOUND_OVERLAP_SLACK_CM,
-        moundItem.internalId,
-        out
-      )
-    } else {
-      native.moundFlattenerGrid.getAll(moundItem.internalId, out)
-    }
+    queryMoundFlattenersFromGrid(native.moundFlattenerGrid, moundItem, moundObb, out)
   }
 
   function buildCachedFlowerMound(
@@ -3420,7 +4059,7 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
   ): CachedFlowerMound {
     const slotCount = native.flowerBatchSlots.length
     const maxPerKind = new Uint32Array(slotCount)
-    const { count, positions, quaternions, scaleXY, scaleZ, kindIndex } = patch
+    const { count, kindIndex } = patch
 
     for (let j = 0; j < count; j++) {
       const k = kindIndex[j]!
@@ -3437,40 +4076,13 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
       }
     }
 
-    const worldMatrix = buildGrassItemWorldMatrix(item, true, options.getItemInfo?.(item.gameId))
-    const hasOverlap = overlapping.length > 0
-
-    for (let j = 0; j < count; j++) {
-      const k = kindIndex[j]!
-      const buf = k < slotCount ? tempBuffers[k] : null
-      if (!buf) continue
-
-      const instIdx = kindCounts[k]!
-      const offset = instIdx * MOUND_ROW_MAJOR_FLOATS
-      const posOffset = j * 3
-      const quatOffset = j * 4
-
-      buildMoundInstanceMatrix3x4(
-        worldMatrix,
-        positions[posOffset]!,
-        positions[posOffset + 1]!,
-        positions[posOffset + 2]!,
-        quaternions[quatOffset]!,
-        quaternions[quatOffset + 1]!,
-        quaternions[quatOffset + 2]!,
-        quaternions[quatOffset + 3]!,
-        scaleXY[j]!,
-        scaleZ[j]!,
-        buf,
-        offset
-      )
-
-      if (hasOverlap && !applyMoundTuftFlatten(overlapping, buf, offset)) {
-        continue
-      }
-
-      kindCounts[k] = instIdx + 1
-    }
+    const worldMatrix = buildGrassItemWorldMatrixInto(
+      item,
+      scratchGrassWorldMatrix,
+      true,
+      options.getItemInfo?.(item.gameId)
+    )
+    writeFlowerMoundTufts(worldMatrix, patch, overlapping, tempBuffers, kindCounts)
 
     const kindMatrices: Array<Float32Array | null> = new Array(slotCount).fill(null)
     for (let k = 0; k < slotCount; k++) {
@@ -3490,39 +4102,14 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     moundObb: GrassFlattenObb | null,
     overlapping: readonly GrassFlattenObb[]
   ): CachedGrassMound {
-    const { count, positions, quaternions, scaleXY, scaleZ } = patch
-    const dst = new Float32Array(count * MOUND_ROW_MAJOR_FLOATS)
-    const worldMatrix = buildGrassItemWorldMatrix(item, true, options.getItemInfo?.(item.gameId))
-    const hasOverlap = overlapping.length > 0
-
-    let writeIdx = 0
-    for (let j = 0; j < count; j++) {
-      const offset = writeIdx * MOUND_ROW_MAJOR_FLOATS
-      const posOffset = j * 3
-      const quatOffset = j * 4
-
-      buildMoundInstanceMatrix3x4(
-        worldMatrix,
-        positions[posOffset]!,
-        positions[posOffset + 1]!,
-        positions[posOffset + 2]!,
-        quaternions[quatOffset]!,
-        quaternions[quatOffset + 1]!,
-        quaternions[quatOffset + 2]!,
-        quaternions[quatOffset + 3]!,
-        scaleXY[j]!,
-        scaleZ[j]!,
-        dst,
-        offset
-      )
-
-      if (hasOverlap && !applyMoundTuftFlatten(overlapping, dst, offset)) {
-        continue
-      }
-
-      writeIdx++
-    }
-
+    const dst = new Float32Array(patch.count * MOUND_ROW_MAJOR_FLOATS)
+    const worldMatrix = buildGrassItemWorldMatrixInto(
+      item,
+      scratchGrassWorldMatrix,
+      true,
+      options.getItemInfo?.(item.gameId)
+    )
+    const writeIdx = writeGrassMoundTufts(worldMatrix, patch, overlapping, dst, 0)
     const neededFloats = writeIdx * MOUND_ROW_MAJOR_FLOATS
     const matrices = dst.length === neededFloats ? dst : dst.slice(0, neededFloats)
     return { item, patch, obb: moundObb, matrices, count: writeIdx }
@@ -4384,25 +4971,19 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
   }
 
   function buildRuntime(
-    gltf: GLTF,
-    extras: HomeGrassExtras,
-    prototypeMeshes: Object3D[],
-    decodedPatches: Map<string, DecodedMoundPatch>,
-    decodedGrassMoundPatches: Map<string, DecodedMoundPatch>,
+    sharedAsset: InternalSharedHomeGrassAsset,
     native: LoadedNativeGrassState | null,
-    ownedMaterials: Set<Material>,
-    ownedGeometries: Set<BufferGeometry>,
-    ownedTextures: Set<Texture>,
     skipLegacySlots: boolean
   ): LoadedMoundRuntime {
     const root = new Group()
     root.name = 'home-grass-root'
 
     const rt: LoadedMoundRuntime = {
-      extras,
-      prototypeMeshes,
-      moundPatches: decodedPatches,
-      grassMoundPatches: decodedGrassMoundPatches,
+      sharedAsset,
+      extras: sharedAsset.extras,
+      prototypeMeshes: sharedAsset.prototypeMeshes,
+      moundPatches: sharedAsset.moundPatches,
+      grassMoundPatches: sharedAsset.grassMoundPatches,
       root,
       moundCamUniform: { value: new Vector3() },
       moundSlots: [],
@@ -4413,10 +4994,9 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
       hasActiveFlowerMounds: false,
       hasActiveGrassMounds: false,
       native,
-      ownedMaterials,
-      ownedGeometries,
-      ownedTextures,
-      sourceScene: gltf.scene,
+      ownedMaterials: new Set<Material>(),
+      ownedTextures: new Set<Texture>(),
+      sourceScene: sharedAsset.gltf.scene,
     }
 
     if (!skipLegacySlots) {
@@ -4426,109 +5006,38 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     return rt
   }
 
+  const resolvedMaterialProfile = computed<MaterialAssetProfile>(
+    () => options.materialProfile?.value ?? resolveDefaultMaterialProfile()
+  )
+
   function startLoad() {
     if (disposed || runtime || controller) return
 
     const request = ++generation
+    const targetProfile = resolvedMaterialProfile.value
     const activeController = new AbortController()
     controller = activeController
     const { signal } = activeController
     error.value = null
 
     void (async () => {
-      let parsedGltf: GLTF | null = null
       let pendingRuntime: LoadedMoundRuntime | null = null
-      const ownedMaterials = new Set<Material>()
-      const ownedGeometries = new Set<BufferGeometry>()
-      const ownedTextures = new Set<Texture>()
+      let acquiredShared: InternalSharedHomeGrassAsset | null = null
       try {
-        const response = await fetch(HOME_GRASS_URL, { signal })
-        if (!response.ok) throw new Error(`Home grass GLB HTTP ${response.status}`)
-        const bytes = await response.arrayBuffer()
-        if (disposed || request !== generation) return
-
-        const gltf = await loader.parseAsync(bytes, '')
-        parsedGltf = gltf
-        if (disposed || request !== generation) {
-          disposeParsedGltf(gltf)
-          parsedGltf = null
+        const sharedAsset = await loadSharedHomeGrassAssetInternal(targetProfile, signal)
+        if (disposed || request !== generation || signal.aborted) {
+          maybeDisposeSharedHomeGrassAsset(sharedAsset)
           return
         }
 
-        const extras = (gltf.parser?.json as { extras?: { homeGrass?: HomeGrassExtras } })?.extras
-          ?.homeGrass
-        if (!extras || extras.version !== 2 || !Array.isArray(extras.prototypes)) {
-          throw new Error('Home grass GLB missing extras.homeGrass v2 metadata')
-        }
+        retainForegroundSharedHomeGrassAsset(sharedAsset)
+        acquiredShared = sharedAsset
 
-        const [prototypeMeshes, grassProtoMeshes, patchEntries, grassPatchEntries] =
-          await Promise.all([
-            Promise.all(
-              extras.prototypes.map(
-                (proto) => gltf.parser.getDependency('mesh', proto.meshIndex) as Promise<Object3D>
-              )
-            ),
-            Promise.all(
-              (extras.grassPrototypes ?? []).map(
-                (proto) => gltf.parser.getDependency('mesh', proto.meshIndex) as Promise<Object3D>
-              )
-            ),
-            Promise.all(
-              Object.entries(extras.moundPatches ?? {}).map(async ([itemId, patch]) => {
-                const raw = (await gltf.parser.getDependency('bufferView', patch.bufferView)) as
-                  ArrayBuffer | ArrayBufferView
-                return [itemId, decodeMoundPatchBuffer(raw, patch.count)] as const
-              })
-            ),
-            Promise.all(
-              Object.entries(extras.grassMoundPatches ?? {}).map(async ([itemId, patch]) => {
-                const raw = (await gltf.parser.getDependency('bufferView', patch.bufferView)) as
-                  ArrayBuffer | ArrayBufferView
-                return [itemId, decodeMoundPatchBuffer(raw, patch.count)] as const
-              })
-            ),
-          ])
-
-        if (disposed || request !== generation) {
-          disposeParsedGltf(gltf)
-          parsedGltf = null
-          return
-        }
-
-        // Build native kernels BEFORE createMoundMaterial mutates WebGL2 material.map mipmaps.
-        const nativeState = await buildNativeGrassState(
-          gltf,
-          extras,
-          prototypeMeshes,
-          grassProtoMeshes,
-          ownedGeometries,
-          ownedTextures
-        )
-
-        if (disposed || request !== generation) {
-          disposeTexturesAndGeometries(ownedTextures, ownedGeometries, ownedMaterials)
-          disposeParsedGltf(gltf)
-          parsedGltf = null
-          return
-        }
-
-        const decodedPatches = new Map<string, DecodedMoundPatch>(patchEntries)
-        const decodedGrassMoundPatches = new Map<string, DecodedMoundPatch>(grassPatchEntries)
+        const nativeState = createNativeGrassStateFromShared(sharedAsset)
         const useNativeWebGpuPath = Boolean(options.webgpuActive?.value) && nativeState !== null
-        const nextRuntime = buildRuntime(
-          gltf,
-          extras,
-          prototypeMeshes,
-          decodedPatches,
-          decodedGrassMoundPatches,
-          nativeState,
-          ownedMaterials,
-          ownedGeometries,
-          ownedTextures,
-          useNativeWebGpuPath
-        )
-        parsedGltf = null
+        const nextRuntime = buildRuntime(sharedAsset, nativeState, useNativeWebGpuPath)
         pendingRuntime = nextRuntime
+        acquiredShared = null
 
         syncFadeRanges(nextRuntime)
 
@@ -4565,10 +5074,9 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
       } catch (cause) {
         if (pendingRuntime) {
           disposeRuntime(pendingRuntime)
-        } else {
-          disposeTexturesAndGeometries(ownedTextures, ownedGeometries, ownedMaterials)
+        } else if (acquiredShared) {
+          releaseForegroundSharedHomeGrassAsset(acquiredShared)
         }
-        if (parsedGltf) disposeParsedGltf(parsedGltf)
         if (disposed || request !== generation || signal.aborted) return
         error.value = cause instanceof Error ? cause.message : String(cause)
         console.warn('[HomeGrass]', cause)
@@ -4629,6 +5137,34 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
 
   watch(shouldLoad, (needLoad) => {
     if (!disposed && needLoad && !runtime) startLoad()
+  })
+
+  watch(resolvedMaterialProfile, (nextProfile, prevProfile) => {
+    if (disposed || nextProfile === prevProfile) return
+    moundPrepGeneration++
+    pendingPrep = false
+    cancelDeferredTerrainFlatten()
+    if (controller) {
+      generation++
+      controller.abort()
+      controller = null
+    }
+    if (runtime) {
+      disposeRuntime(runtime)
+      runtime = null
+    }
+    legacyDirty = true
+    nativeFlowerDirty = true
+    nativeGrassDirty = true
+    terrainFlattenDirty = true
+    legacySyncedItems = null
+    nativeFlowerSyncedItems = null
+    nativeGrassSyncedItems = null
+    grassObject.value = null
+    webgpuGrassPayload.value = null
+    error.value = null
+    options.invalidate()
+    if (shouldLoad.value) startLoad()
   })
 
   watch(options.shadingQuality, () => {

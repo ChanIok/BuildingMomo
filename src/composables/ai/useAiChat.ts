@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, shallowRef, triggerRef, watch, type Ref } from 'vue'
 import { useLocalStorage, useTimestamp } from '@vueuse/core'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { aiExecutionBusy } from '@/lib/ai/executionGate'
+import { aiExecutionExclusive, isAiContextBusy } from '@/lib/ai/executionGate'
 import { resolveConnection } from '@/lib/ai/connection'
 import { resolveAiConfig } from '@/lib/ai/context'
 import { useAiEditorHost } from './useAiEditorHost'
@@ -286,7 +286,8 @@ export function useAiChat(options: {
   async function send(text: string, continueOnly = false) {
     text = text.trim()
     if (phase.value !== 'idle' || !options.enabled.value || (!text && !continueOnly)) return false
-    if (aiExecutionBusy.value) {
+    const chatContextId = records.value ? `internal:${records.value.conversation.id}` : null
+    if (aiExecutionExclusive.value || (chatContextId && isAiContextBusy(chatContextId))) {
       error.value = t('ai.errors.busy')
       return false
     }

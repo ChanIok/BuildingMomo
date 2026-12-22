@@ -574,7 +574,7 @@ export function createAgentRunner(
   return {
     async run(options: RunOptions) {
       if (active) throw new AiError('busy')
-      const release = acquireAiExecution()
+      const release = acquireAiExecution(`internal:${options.records.conversation.id}`)
       try {
         const controller = new AbortController()
         const done = execute(options, controller.signal)

@@ -19,7 +19,7 @@ import {
 import { aiChatKey, type ChatEntry } from '@/composables/ai/chatContext'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { resolveAiConfig } from '@/lib/ai/context'
-import { aiExecutionBusy } from '@/lib/ai/executionGate'
+import { aiExecutionExclusive } from '@/lib/ai/executionGate'
 import { useI18n } from '@/composables/app/useI18n'
 import { Button } from '@/components/ui/button'
 import {
@@ -108,7 +108,10 @@ let lastScrollTop = 0,
 let scrollFrame: number | undefined
 const canSend = computed(
   () =>
-    Boolean(draft.value.trim()) && !isRunning.value && !isLoading.value && !aiExecutionBusy.value
+    Boolean(draft.value.trim()) &&
+    !isRunning.value &&
+    !isLoading.value &&
+    !aiExecutionExclusive.value
 )
 const visibleEntries = computed(() =>
   entries.value.filter(

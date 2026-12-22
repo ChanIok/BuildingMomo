@@ -4,6 +4,7 @@ import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import SidebarDisplaySettings from '@/components/sidebar/SidebarDisplaySettings.vue'
+import { offscreenRenderPoolCount } from '@/composables/renderer/furnitureRenderState'
 import { useSettingsStore } from '@/stores/settingsStore'
 
 vi.mock('@/composables/app/useI18n', () => ({
@@ -104,5 +105,42 @@ describe('SidebarDisplaySettings lawn grass visibility', () => {
     })
     expect(htmlWebGl).toContain('settings.furnitureLighting.webglHint')
     expect(htmlWebGl).not.toContain('settings.lampPreview.label')
+  })
+
+  it('renders 4-column anti-aliasing selector including auto and offscreen cache pool controls', async () => {
+    offscreenRenderPoolCount.value = 3
+    try {
+      const html = await renderSidebar({
+        showBackground: false,
+        homeTerrainEnabled: false,
+        activeBackend: 'webgpu',
+      })
+      expect(html).toContain('grid-cols-4')
+      expect(html).toContain('settings.antiAliasing.short.auto')
+      expect(html).toContain('settings.antiAliasing.short.taa')
+      expect(html).toContain('settings.antiAliasing.short.fxaa')
+      expect(html).toContain('settings.antiAliasing.short.off')
+      expect(html).toContain('settings.offscreenCache.limitLabel')
+      expect(html).toContain('settings.offscreenCache.releaseLabel')
+      expect(html).toContain('settings.offscreenCache.cachedCount')
+      expect(html).toContain('settings.offscreenCache.release')
+    } finally {
+      offscreenRenderPoolCount.value = 0
+    }
+  })
+
+  it('renders 3 material quality profiles (low VRAM, lite, full) while keeping 2 model geometry profiles', async () => {
+    const html = await renderSidebar({
+      showBackground: false,
+      homeTerrainEnabled: false,
+      activeBackend: 'webgpu',
+    })
+    expect(html).toContain('settings.modelGeometry.label')
+    expect(html).toContain('settings.modelAssets.label')
+    expect(html).toContain('settings.quality.lowVram')
+    expect(html).toContain('settings.quality.low')
+    expect(html).toContain('settings.quality.medium')
+    // Only material quality exposes the lowVram option (model geometry remains 2 options).
+    expect(html.match(/settings\.quality\.lowVram/g)).toHaveLength(1)
   })
 })

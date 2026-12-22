@@ -62,11 +62,13 @@ export function useWorkspaceWorker() {
   const syncedContent = new Map<string, WorkspaceSchemeData>()
   const syncedSceneVersions = new Map<string, number>()
   let lastSyncedActiveSchemeId: string | null = null
+  let syncedExternalValidationVersion = validationStore.externalWriteVersion
 
   function resetSyncedState() {
     syncedContent.clear()
     syncedSceneVersions.clear()
     lastSyncedActiveSchemeId = null
+    syncedExternalValidationVersion = validationStore.externalWriteVersion
   }
 
   function sameMapEntries<K, V>(
@@ -228,6 +230,9 @@ export function useWorkspaceWorker() {
 
     const schemeData = schemeDataList.length ? schemeDataList : undefined
     const schemePatches = schemePatchList.length ? schemePatchList : undefined
+    const observedExternalValidationVersion = validationStore.externalWriteVersion
+    const externalValidationDirty =
+      observedExternalValidationVersion !== syncedExternalValidationVersion
 
     try {
       // 3. 发送统一指令
@@ -258,9 +263,21 @@ export function useWorkspaceWorker() {
         await syncSettings()
       }
 
-      // 4. 更新验证状态 (如果有)
-      if (result.validation && (editorStore.activeScheme?.id ?? null) === activeSchemeId) {
-        validationStore.setValidationResults(result.validation)
+      // 4. 更新验证状态：若此前有非 Worker 外部写入且本次增量同步省略了 validation，主动 revalidate 防止 UI 停留旧结果。
+      const shouldValidate =
+        settingsStore.settings.enableDuplicateDetection ||
+        settingsStore.settings.enableLimitDetection
+      if (result.validation) {
+        if ((editorStore.activeScheme?.id ?? null) === activeSchemeId) {
+          validationStore.setValidationResults(result.validation, { source: 'worker' })
+          syncedExternalValidationVersion = observedExternalValidationVersion
+        }
+      } else if (externalValidationDirty && shouldValidate) {
+        const fresh = await workerApi.revalidate()
+        if (fresh && (editorStore.activeScheme?.id ?? null) === activeSchemeId) {
+          validationStore.setValidationResults(fresh, { source: 'worker' })
+          syncedExternalValidationVersion = observedExternalValidationVersion
+        }
       }
     } catch (error) {
       console.error('[Persistence] Failed to sync workspace to worker:', error)
@@ -280,6 +297,7 @@ export function useWorkspaceWorker() {
   // 3. 同步设置 (特别是 AutoSave)
   const syncSettings = async () => {
     const s = settingsStore.settings
+    const observedExternalValidationVersion = validationStore.externalWriteVersion
     try {
       // 1. 发送命令：更新设置
       const result = await workerApi.updateSettings({
@@ -290,11 +308,12 @@ export function useWorkspaceWorker() {
 
       // 2. 更新 UI
       if (result.validation) {
-        validationStore.setValidationResults(result.validation)
+        validationStore.setValidationResults(result.validation, { source: 'worker' })
       } else {
         // 如果验证被关闭，清空验证结果
-        validationStore.clearResults()
+        validationStore.clearResults({ source: 'worker' })
       }
+      syncedExternalValidationVersion = observedExternalValidationVersion
     } catch (error) {
       console.error('[Persistence] Failed to sync settings to worker:', error)
     }
@@ -303,13 +322,15 @@ export function useWorkspaceWorker() {
   // 4. 同步可建造区域
   const syncBuildableAreas = async () => {
     if (!isBuildableAreaLoaded.value) return
+    const observedExternalValidationVersion = validationStore.externalWriteVersion
     try {
       // 1. 发送命令
       const result = await workerApi.updateBuildableAreas(toRaw(buildableAreas.value))
 
       // 2. 更新 UI
       if (result.validation) {
-        validationStore.setValidationResults(result.validation)
+        validationStore.setValidationResults(result.validation, { source: 'worker' })
+        syncedExternalValidationVersion = observedExternalValidationVersion
       }
     } catch (error) {
       console.error('[Persistence] Failed to sync buildable areas to worker:', error)
@@ -319,6 +340,7 @@ export function useWorkspaceWorker() {
   // 5. 同步家具约束
   const syncFurnitureConstraints = async () => {
     if (!gameDataStore.isInitialized) return
+    const observedExternalValidationVersion = validationStore.externalWriteVersion
     try {
       // 1. 提取约束信息
       const constraintsMap = gameDataStore.getFurnitureConstraintsMap()
@@ -332,7 +354,8 @@ export function useWorkspaceWorker() {
 
       // 3. 更新 UI
       if (result.validation) {
-        validationStore.setValidationResults(result.validation)
+        validationStore.setValidationResults(result.validation, { source: 'worker' })
+        syncedExternalValidationVersion = observedExternalValidationVersion
       }
     } catch (error) {
       console.error('[Persistence] Failed to sync furniture constraints to worker:', error)

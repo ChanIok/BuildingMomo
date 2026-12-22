@@ -134,8 +134,21 @@ it('persists directory folds without furniture validation, replacement or modifi
       collectionViewStates: [],
     })
     expect(fullUpdate.validation?.duplicateGroups).toEqual([['one', 'two']])
-    // 原有仅更新结构的调用方仍按既定契约执行校验。
-    expect((await api.updateState({ meta })).validation).toBeDefined()
+    // 校验结果与上次返回完全一致时，纯元信息同步省略冗余的 validation 回传。
+    expect(await api.updateState({ meta })).toEqual({})
+    // 路径变化使校验器重建，必须返回新校验结果。
+    expect(
+      (
+        await api.updateState({
+          meta: {
+            ...meta,
+            schemes: [
+              { id: 'scheme', name: 'Scheme', filePath: 'WORLDBUILD_1.json', lastModified: 10 },
+            ],
+          },
+        })
+      ).validation
+    ).toBeDefined()
   } finally {
     api.updateSettings({ enableAutoSave: false })
     vi.clearAllTimers()
@@ -166,11 +179,12 @@ it('saves every changed scheme but validates the focused one, not the last backg
   }
   try {
     await api.initWorkspace(snapshot)
-    api.updateSettings({
+    const initialSettings = api.updateSettings({
       enableAutoSave: true,
       enableDuplicateDetection: true,
       enableLimitDetection: false,
     })
+    expect(initialSettings.validation?.duplicateGroups).toEqual([])
     vi.mocked(saveWorkspaceSnapshot).mockClear()
     const result = await api.updateState({
       meta: {
@@ -194,7 +208,9 @@ it('saves every changed scheme but validates the focused one, not the last backg
         },
       ],
     })
-    expect(result.validation?.duplicateGroups).toEqual([])
+    // 后台方案变动不影响当前聚焦方案 b 的校验结果，不回传后台方案的重复项也不重复传输未变化的 validation。
+    expect(result).toEqual({})
+    expect(api.revalidate()?.duplicateGroups).toEqual([])
     await vi.advanceTimersByTimeAsync(2000)
     const saved = vi.mocked(saveWorkspaceSnapshot).mock.calls.at(-1)![0]
     expect(saved.editor.schemes.find((s) => s.id === 'a')!.items).toHaveLength(2)

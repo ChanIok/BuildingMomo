@@ -53,6 +53,7 @@ vi.mock('@nuan5-pro/render', () => ({
 const skyState = vi.hoisted(() => ({
   reveal: vi.fn(),
   load: vi.fn(async () => {}),
+  setMaterialProfile: vi.fn(async () => {}),
   update: vi.fn(async () => {}),
   hdrLoad: vi.fn(async () => new Texture()),
 }))
@@ -62,6 +63,7 @@ vi.mock('@/composables/environment/homeSky', () => ({
     dispose: vi.fn(),
     update: skyState.update,
     load: skyState.load,
+    setMaterialProfile: skyState.setMaterialProfile,
     reveal: skyState.reveal,
   }),
 }))

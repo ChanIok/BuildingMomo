@@ -6,6 +6,7 @@ import { useEditorStore } from '@/stores/editorStore'
 import { useWorkspaceWorker } from '@/composables/workspace/useWorkspaceWorker'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTabStore } from '@/stores/tabStore'
+import { useValidationStore } from '@/stores/validationStore'
 import { makeAppItem, groupNamesOf, setGroupNames } from '../../fixtures/item'
 import type { WorkspaceSnapshot } from '@/types/persistence'
 import type { WorkspaceWorkerApi } from '@/workers/workspace.worker'
@@ -24,6 +25,7 @@ const state = vi.hoisted(() => ({
       .mockResolvedValue(undefined),
     updateState: vi.fn<WorkspaceWorkerApi['updateState']>().mockResolvedValue({}),
     updateSettings: vi.fn().mockResolvedValue({}),
+    revalidate: vi.fn<WorkspaceWorkerApi['revalidate']>().mockResolvedValue(null),
   },
 }))
 vi.mock('vue', async (original) => ({
@@ -528,4 +530,60 @@ it('preserves has_unsaved_session and blocks empty autosave overwrite when all c
   expect(state.api.updateSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({ enableAutoSave: true })
   )
+})
+
+it('revalidates when an external validationStore write occurs and a subsequent worker updateState omits validation', async () => {
+  const settingsStore = useSettingsStore()
+  settingsStore.settings.enableDuplicateDetection = true
+  settingsStore.settings.enableLimitDetection = true
+  const store = useEditorStore()
+  const validationStore = useValidationStore()
+  const workspace = scope.run(() => useWorkspaceWorker())!
+
+  const authoritative = {
+    duplicateGroups: [['a', 'b']],
+    limitIssues: {
+      outOfBoundsItemIds: [],
+      oversizedGroups: [],
+      invalidScaleItemIds: [],
+      invalidRotationItemIds: [],
+      invalidColorItemIds: [],
+      conflictingColorItemIds: [],
+    },
+  }
+  const staleExternal = {
+    duplicateGroups: [],
+    limitIssues: {
+      outOfBoundsItemIds: ['stale-id'],
+      oversizedGroups: [],
+      invalidScaleItemIds: [],
+      invalidRotationItemIds: [],
+      invalidColorItemIds: [],
+      conflictingColorItemIds: [],
+    },
+  }
+
+  store.createScheme('s1')
+  state.api.updateSettings.mockResolvedValueOnce({ validation: authoritative })
+  await workspace.startMonitoring()
+  expect(validationStore.duplicateGroups).toEqual([['a', 'b']])
+
+  // Normal no-op updateState returning {} does NOT trigger revalidate while no external write occurred.
+  state.api.updateState.mockResolvedValueOnce({})
+  store.triggerSelectionUpdate()
+  await vi.advanceTimersByTimeAsync(400)
+  expect(state.api.revalidate).not.toHaveBeenCalled()
+
+  // External write (e.g. save-time validation) bumps externalWriteVersion; next updateState omitting validation reconciles via revalidate().
+  validationStore.setValidationResults(staleExternal)
+  expect(validationStore.limitIssues.outOfBoundsItemIds).toEqual(['stale-id'])
+
+  state.api.updateState.mockResolvedValueOnce({})
+  state.api.revalidate.mockResolvedValueOnce(authoritative)
+  store.triggerSelectionUpdate()
+  await vi.advanceTimersByTimeAsync(400)
+
+  expect(state.api.revalidate).toHaveBeenCalledOnce()
+  expect(validationStore.duplicateGroups).toEqual([['a', 'b']])
+  expect(validationStore.limitIssues.outOfBoundsItemIds).toEqual([])
 })

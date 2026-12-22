@@ -194,7 +194,7 @@ export function useEditorHistory() {
     )
     if (reconciled !== scheme.collectionTree.value) {
       scheme.collectionTree.value = reconciled
-      toast.info(t('groups.originCleared'))
+      if (scheme === activeScheme.value) toast.info(t('groups.originCleared'))
     }
 
     // [第③步]：零开销缓存这之后的引用状态

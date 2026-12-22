@@ -11,6 +11,7 @@ import {
   Mesh,
   MeshStandardMaterial,
   NoColorSpace,
+  ShaderMaterial,
   SRGBColorSpace,
   Texture,
   type Object3D,
@@ -22,7 +23,8 @@ import {
   disposeTerrain,
   useHomeTerrain,
 } from '@/composables/environment/useHomeTerrain'
-import { HOME_DOCK_ZONES, type HomeDockSelection } from '@/stores/settingsStore'
+import { resolveTerrainTierUrls } from '@/lib/environment/terrainAssetUrl'
+import { HOME_DOCK_ZONES, useSettingsStore, type HomeDockSelection } from '@/stores/settingsStore'
 
 const mocks = vi.hoisted(() => ({
   dracoSetDecoderPath: vi.fn(),
@@ -173,7 +175,7 @@ function makeDockGlowupScene() {
 
 async function flushAsync() {
   await nextTick()
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 10; i++) {
     await Promise.resolve()
   }
   await nextTick()
@@ -190,6 +192,8 @@ beforeEach(() => {
   })
   pinia = createPinia()
   setActivePinia(pinia)
+  // Default existing base-URL assertions to full profile; dedicated tests below exercise lite/low tiers.
+  useSettingsStore().settings.materialAssetProfile = 'full'
 
   mocks.dracoSetDecoderPath.mockClear()
   mocks.dracoDispose.mockClear()
@@ -209,10 +213,20 @@ afterEach(() => {
 })
 
 describe('useHomeTerrain', () => {
-  it('uses v6 cache-busted terrain and dock URLs', () => {
-    expect(BASE_TERRAIN_URL).toContain('home-terrain.glb?v=6')
-    expect(DOCK_DEFAULT_URL).toContain('home-dock-default.glb?v=6')
-    expect(DOCK_GLOWUP_URL).toContain('home-dock-glowup.glb?v=6')
+  it('uses v7 cache-busted terrain and dock URLs', () => {
+    expect(BASE_TERRAIN_URL).toContain('home-terrain.glb?v=7')
+    expect(DOCK_DEFAULT_URL).toContain('home-dock-default.glb?v=7')
+    expect(DOCK_GLOWUP_URL).toContain('home-dock-glowup.glb?v=7')
+    expect(resolveTerrainTierUrls('home-terrain', 'full', '?v=7')).toEqual([BASE_TERRAIN_URL])
+    expect(resolveTerrainTierUrls('home-terrain', 'lite', '?v=7')).toEqual([
+      BASE_TERRAIN_URL.replace('home-terrain.glb', 'home-terrain-lite.glb'),
+      BASE_TERRAIN_URL,
+    ])
+    expect(resolveTerrainTierUrls('home-terrain', 'low', '?v=7')).toEqual([
+      BASE_TERRAIN_URL.replace('home-terrain.glb', 'home-terrain-low.glb'),
+      BASE_TERRAIN_URL.replace('home-terrain.glb', 'home-terrain-lite.glb'),
+      BASE_TERRAIN_URL,
+    ])
   })
 
   it('loads base, dock-default, and dock-glowup lazily on demand and disposes unused slots on toggle or theme switch', async () => {
@@ -418,14 +432,17 @@ describe('useHomeTerrain', () => {
     expect(state.combinedBounds.value?.min.x).toBe(-10)
     expect(state.combinedBounds.value?.max.x).toBe(3605)
 
-    // Switching ground from prismatic -> journey shrinks combinedBounds to dock-2 / group-2 max (2605) and bumps decorRevision.
+    // Switching ground from prismatic -> journey shrinks combinedBounds to dock-2 / group-2 max (2605),
+    // bumps decorRevision, and invalidates shadows on the already-loaded glowup GLB.
     const prevRevision = state.decorRevision.value
+    mocks.invalidateScene.mockClear()
     selection.value = { ...selection.value, ground: 'journey' }
     await flushAsync()
     expect(state.decorRevision.value).toBeGreaterThan(prevRevision)
     expect(dock3.visible).toBe(false)
     expect(state.combinedBounds.value?.min.x).toBe(-10)
     expect(state.combinedBounds.value?.max.x).toBe(2605)
+    expect(mocks.invalidateScene).toHaveBeenCalledWith({ shadows: true })
 
     // Switching to simple/off background clears decorObjects and combinedBounds completely.
     baseEnabled.value = false
@@ -455,7 +472,9 @@ describe('useHomeTerrain', () => {
     const scope = effectScope()
     const state = scope.run(() => useHomeTerrain(baseEnabled, selection))!
 
-    await nextTick()
+    await vi.waitFor(() => {
+      expect(mocks.parseAsync).toHaveBeenCalled()
+    })
     expect(signals).toHaveLength(2)
     expect(signals[0]!.aborted).toBe(false)
 
@@ -526,12 +545,23 @@ describe('useHomeTerrain', () => {
 
     const sharedBitmap = new MockImageBitmap()
     const sharedTexture = new Texture(sharedBitmap as unknown as HTMLImageElement)
+    const uniformBitmap = new MockImageBitmap()
+    const uniformTexture = new Texture(uniformBitmap as unknown as HTMLImageElement)
     const sharedGeometry = new BoxGeometry(4, 4, 4)
     const sharedMaterial = new MeshStandardMaterial({ map: sharedTexture })
+    const shaderMaterial = new ShaderMaterial({
+      uniforms: {
+        uWaterNormal: { value: uniformTexture },
+        uShared: { value: sharedTexture },
+        uScalar: { value: 1 },
+      },
+    })
 
     const texDispose = vi.spyOn(sharedTexture, 'dispose')
+    const uniformTexDispose = vi.spyOn(uniformTexture, 'dispose')
     const geoDispose = vi.spyOn(sharedGeometry, 'dispose')
     const matDispose = vi.spyOn(sharedMaterial, 'dispose')
+    const shaderMatDispose = vi.spyOn(shaderMaterial, 'dispose')
 
     const instA = new InstancedMesh(sharedGeometry, sharedMaterial, 2)
     instA.setMatrixAt(0, new Matrix4())
@@ -547,15 +577,22 @@ describe('useHomeTerrain', () => {
     dock2.add(new Mesh(sharedGeometry, sharedMaterial), instA)
     const dock3 = new Group()
     dock3.name = 'dock-3'
-    dock3.add(new Mesh(sharedGeometry, sharedMaterial), instB)
+    dock3.add(
+      new Mesh(sharedGeometry, sharedMaterial),
+      new Mesh(sharedGeometry, shaderMaterial),
+      instB
+    )
     root.add(dock2, dock3)
 
     disposeTerrain(root)
 
     expect(geoDispose).toHaveBeenCalledTimes(1)
     expect(matDispose).toHaveBeenCalledTimes(1)
+    expect(shaderMatDispose).toHaveBeenCalledTimes(1)
     expect(texDispose).toHaveBeenCalledTimes(1)
+    expect(uniformTexDispose).toHaveBeenCalledTimes(1)
     expect(sharedBitmap.close).toHaveBeenCalledTimes(1)
+    expect(uniformBitmap.close).toHaveBeenCalledTimes(1)
     expect(instADispose).toHaveBeenCalledTimes(1)
     expect(instBDispose).toHaveBeenCalledTimes(1)
   })
@@ -676,6 +713,71 @@ describe('useHomeTerrain', () => {
 
     expect(state.baseObject.value).toBeNull()
     expect(geoDispose).toHaveBeenCalledTimes(1)
+
+    scope.stop()
+  })
+
+  it('loads tier-matched terrain/dock GLBs, falls back on 404, and disposes previous tier on materialAssetProfile switch', async () => {
+    const settingsStore = useSettingsStore()
+    settingsStore.settings.materialAssetProfile = 'low'
+
+    const lowBaseUrl = BASE_TERRAIN_URL.replace('home-terrain.glb', 'home-terrain-low.glb')
+    const liteBaseUrl = BASE_TERRAIN_URL.replace('home-terrain.glb', 'home-terrain-lite.glb')
+    const lowDockUrl = DOCK_DEFAULT_URL.replace(
+      'home-dock-default.glb',
+      'home-dock-default-low.glb'
+    )
+
+    const fetchMock = vi.fn(async (url: string) => {
+      // Simulate home-terrain-low.glb missing (404) -> falls back to home-terrain-lite.glb.
+      if (url === lowBaseUrl) {
+        return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => encodeUrlTag(url) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const scenesByUrl = new Map<string, Object3D>()
+    mocks.parseAsync.mockImplementation(async (bytes) => {
+      const url = decodeUrlTag(bytes)
+      const scene = url.includes('home-dock-default') ? makeDockDefaultScene() : makeBaseScene()
+      scenesByUrl.set(url, scene)
+      return { scene }
+    })
+
+    const baseEnabled = ref(true)
+    const selection = ref<HomeDockSelection>(defaultSelection())
+    const scope = effectScope()
+    const state = scope.run(() => useHomeTerrain(baseEnabled, selection, 'original'))!
+    await flushAsync()
+
+    // Base terrain tried -low (404) then fell back to -lite; dock-default succeeded directly on -low.
+    expect(fetchMock).toHaveBeenCalledWith(lowBaseUrl, expect.any(Object))
+    expect(fetchMock).toHaveBeenCalledWith(liteBaseUrl, expect.any(Object))
+    expect(fetchMock).toHaveBeenCalledWith(lowDockUrl, expect.any(Object))
+    expect(fetchMock).not.toHaveBeenCalledWith(BASE_TERRAIN_URL, expect.any(Object))
+
+    const initialBase = scenesByUrl.get(liteBaseUrl)!
+    const initialDock = scenesByUrl.get(lowDockUrl)!
+    expect(state.baseObject.value).toBe(initialBase)
+    expect(state.decorObjects.value).toEqual([initialDock])
+
+    const initialBaseGeoDispose = vi.spyOn((initialBase.children[0] as Mesh).geometry, 'dispose')
+    const initialDockGeoDispose = vi.spyOn(
+      (initialDock.getObjectByName('group-1')!.children[0] as Mesh).geometry,
+      'dispose'
+    )
+
+    // Switching materialAssetProfile from low -> full disposes old tier and loads full GLBs.
+    settingsStore.settings.materialAssetProfile = 'full'
+    await flushAsync()
+
+    expect(initialBaseGeoDispose).toHaveBeenCalledTimes(1)
+    expect(initialDockGeoDispose).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith(BASE_TERRAIN_URL, expect.any(Object))
+    expect(fetchMock).toHaveBeenCalledWith(DOCK_DEFAULT_URL, expect.any(Object))
+    expect(state.baseObject.value).toBe(scenesByUrl.get(BASE_TERRAIN_URL))
+    expect(state.decorObjects.value).toEqual([scenesByUrl.get(DOCK_DEFAULT_URL)])
 
     scope.stop()
   })

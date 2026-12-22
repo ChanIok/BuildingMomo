@@ -22,6 +22,27 @@ const profiles: Record<RenderQuality, RenderQualityOptions> = {
   },
 }
 
+const TIER_DPR_CAPS: Record<RenderQuality, { maxDpr: number; scale: number }> = {
+  original: { maxDpr: 2.0, scale: 1.0 },
+  performance: { maxDpr: 1.25, scale: 0.9 },
+  economy: { maxDpr: 1.0, scale: 0.75 },
+}
+
 export function getRenderQuality(quality: RenderQuality): RenderQualityOptions {
   return profiles[quality] ?? profiles.original
+}
+
+/** Computes effective 3D render DPR for a quality tier and resolution percentage (50..100). */
+export function computeTierRenderDpr(
+  devicePixelRatio: number,
+  renderResolutionPercent: number,
+  quality: RenderQuality
+): number {
+  const safeDpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1
+  const safeRes =
+    Number.isFinite(renderResolutionPercent) && renderResolutionPercent > 0
+      ? renderResolutionPercent / 100
+      : 1
+  const { maxDpr, scale } = TIER_DPR_CAPS[quality] ?? TIER_DPR_CAPS.original
+  return Math.min(safeDpr, maxDpr) * scale * safeRes
 }

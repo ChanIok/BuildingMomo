@@ -29,14 +29,17 @@ import {
   type HomeDockGroupName,
   type HomeDockSelection,
   type HomeDockTheme,
+  type MaterialAssetProfile,
 } from '@/stores/settingsStore'
+import { fetchTerrainTierArrayBuffer, TERRAIN_ASSET_BASE } from '@/lib/environment/terrainAssetUrl'
 import { installHomeTerrainWater } from './homeTerrainWater'
 
+const TERRAIN_ASSET_QUERY = '?v=7'
+
 // Protected static assets under stable paths; Cloudflare Functions gates them.
-export const BASE_TERRAIN_URL = import.meta.env.BASE_URL + 'assets/terrain/home-terrain.glb?v=6'
-export const DOCK_DEFAULT_URL =
-  import.meta.env.BASE_URL + 'assets/terrain/home-dock-default.glb?v=6'
-export const DOCK_GLOWUP_URL = import.meta.env.BASE_URL + 'assets/terrain/home-dock-glowup.glb?v=6'
+export const BASE_TERRAIN_URL = `${TERRAIN_ASSET_BASE}home-terrain.glb${TERRAIN_ASSET_QUERY}`
+export const DOCK_DEFAULT_URL = `${TERRAIN_ASSET_BASE}home-dock-default.glb${TERRAIN_ASSET_QUERY}`
+export const DOCK_GLOWUP_URL = `${TERRAIN_ASSET_BASE}home-dock-glowup.glb${TERRAIN_ASSET_QUERY}`
 
 type DockRootName = 'dock-1' | 'dock-2' | 'dock-3'
 
@@ -49,7 +52,7 @@ interface DockThemeEntry {
 interface AssetSlot {
   object: Ref<Object3D | null>
   error: Ref<string | null>
-  sync: (needed: boolean) => void
+  sync: (needed: boolean, profile: MaterialAssetProfile) => void
   dispose: () => void
 }
 
@@ -75,6 +78,13 @@ export function disposeTerrain(root: Object3D) {
       materials.add(material)
       for (const value of Object.values(material)) {
         if (value instanceof Texture) textures.add(value)
+      }
+      if ('uniforms' in material && material.uniforms && typeof material.uniforms === 'object') {
+        for (const uniform of Object.values(
+          material.uniforms as Record<string, { value?: unknown } | null | undefined>
+        )) {
+          if (uniform?.value instanceof Texture) textures.add(uniform.value)
+        }
       }
       const transmissionMask = material.userData.foliageTransmissionMask
       if (transmissionMask instanceof Texture) textures.add(transmissionMask)
@@ -239,42 +249,61 @@ export function useHomeTerrain(
   function applyThemeGroupVisibility(theme: HomeDockTheme, selection: HomeDockSelection) {
     const entry = dockIndex[theme]
     let anyVisible = false
+    let changed = false
 
     for (const { id, groupName } of HOME_DOCK_ZONES) {
       const visible = selection[id] === theme
       const groupNode = entry.groups.get(groupName)
-      if (groupNode) groupNode.visible = visible
-      if (visible && groupNode) anyVisible = true
+      if (!groupNode) continue
+      if (groupNode.visible !== visible) {
+        groupNode.visible = visible
+        changed = true
+      }
+      if (visible) anyVisible = true
     }
 
-    if (entry.root) entry.root.visible = anyVisible
-    return anyVisible
+    if (entry.root && entry.root.visible !== anyVisible) {
+      entry.root.visible = anyVisible
+      changed = true
+    }
+    return { anyVisible, changed }
   }
 
   function syncDockVisibility() {
     if (!baseEnabled.value) {
-      if (decorObjects.value.length > 0) decorObjects.value = []
+      const hadObjects = decorObjects.value.length > 0
+      if (hadObjects) decorObjects.value = []
       recomputeCombinedBounds()
       decorRevision.value++
+      if (hadObjects) invalidateScene({ shadows: true })
       return
     }
 
     const selection = dockSelection.value
     const nextObjects: Object3D[] = []
+    let visibilityChanged = false
 
     const defaultScene = dockDefaultSlot.object.value
     if (defaultScene) {
-      const visible = applyThemeGroupVisibility('default', selection)
-      defaultScene.visible = visible
-      if (visible) nextObjects.push(defaultScene)
+      const result = applyThemeGroupVisibility('default', selection)
+      if (defaultScene.visible !== result.anyVisible) {
+        defaultScene.visible = result.anyVisible
+        visibilityChanged = true
+      }
+      if (result.changed) visibilityChanged = true
+      if (result.anyVisible) nextObjects.push(defaultScene)
     }
 
     const glowupScene = dockGlowupSlot.object.value
     if (glowupScene) {
-      const journeyVisible = applyThemeGroupVisibility('journey', selection)
-      const prismaticVisible = applyThemeGroupVisibility('prismatic', selection)
-      const visible = journeyVisible || prismaticVisible
-      glowupScene.visible = visible
+      const journey = applyThemeGroupVisibility('journey', selection)
+      const prismatic = applyThemeGroupVisibility('prismatic', selection)
+      const visible = journey.anyVisible || prismatic.anyVisible
+      if (glowupScene.visible !== visible) {
+        glowupScene.visible = visible
+        visibilityChanged = true
+      }
+      if (journey.changed || prismatic.changed) visibilityChanged = true
       if (visible) nextObjects.push(glowupScene)
     }
 
@@ -286,11 +315,14 @@ export function useHomeTerrain(
 
     recomputeCombinedBounds()
     decorRevision.value++
+    if (visibilityChanged || listChanged) {
+      invalidateScene({ shadows: true })
+    }
   }
 
   function createAssetSlot(config: {
     name: string
-    url: string
+    stem: string
     errorPrefix: string
     waterLighting?: () => { mode: 'home' | 'studio'; minute: number }
     onLoaded: (scene: Object3D) => void
@@ -300,44 +332,60 @@ export function useHomeTerrain(
     const error = shallowRef<string | null>(null)
     let controller: AbortController | null = null
     let generation = 0
+    let loadedProfile: MaterialAssetProfile | null = null
+    let loadingProfile: MaterialAssetProfile | null = null
 
-    function sync(needed: boolean) {
+    function teardownCurrent() {
+      if (controller) {
+        generation++
+        controller.abort()
+        controller = null
+        loadingProfile = null
+      }
+      if (object.value) {
+        disposeTerrain(object.value)
+        object.value = null
+        loadedProfile = null
+        config.onDisposed?.()
+        invalidateScene({ shadows: true })
+      }
+    }
+
+    function sync(needed: boolean, profile: MaterialAssetProfile) {
       if (disposed) return
 
       if (!needed) {
-        if (controller) {
-          generation++
-          controller.abort()
-          controller = null
-        }
-        if (object.value) {
-          disposeTerrain(object.value)
-          object.value = null
-          config.onDisposed?.()
-          invalidateScene({ shadows: true })
-        }
+        teardownCurrent()
         error.value = null
         return
       }
 
-      if (object.value) {
+      if (object.value && loadedProfile === profile) {
         error.value = null
         return
       }
-      if (controller) return
+      if (controller && loadingProfile === profile) return
+
+      // Tear down any previous tier before fetching the new tier so peak VRAM never overlaps.
+      teardownCurrent()
 
       const request = ++generation
       const activeController = new AbortController()
       controller = activeController
+      loadingProfile = profile
       const { signal } = activeController
       error.value = null
 
       void (async () => {
         let pendingScene: Object3D | null = null
         try {
-          const resource = await fetch(config.url, { signal })
-          if (!resource.ok) throw new Error(`${config.errorPrefix} HTTP ${resource.status}`)
-          const bytes = await resource.arrayBuffer()
+          const { bytes } = await fetchTerrainTierArrayBuffer(
+            config.stem,
+            profile,
+            TERRAIN_ASSET_QUERY,
+            config.errorPrefix,
+            signal
+          )
           if (disposed || request !== generation) return
 
           const gltf = await loader.parseAsync(bytes, '')
@@ -358,6 +406,7 @@ export function useHomeTerrain(
           }
           const rawScene = markRaw(gltf.scene)
           object.value = rawScene
+          loadedProfile = profile
           pendingScene = null
           config.onLoaded(rawScene)
           invalidateScene({ shadows: true })
@@ -370,6 +419,7 @@ export function useHomeTerrain(
         } finally {
           if (request === generation && controller === activeController) {
             controller = null
+            loadingProfile = null
           }
         }
       })()
@@ -379,8 +429,10 @@ export function useHomeTerrain(
       generation++
       controller?.abort()
       controller = null
+      loadingProfile = null
       if (object.value) disposeTerrain(object.value)
       object.value = null
+      loadedProfile = null
       error.value = null
     }
 
@@ -389,7 +441,7 @@ export function useHomeTerrain(
 
   const baseSlot = createAssetSlot({
     name: 'home-terrain',
-    url: BASE_TERRAIN_URL,
+    stem: 'home-terrain',
     errorPrefix: 'Terrain GLB',
     waterLighting: () => ({
       mode: settings.settings.lightingMode,
@@ -408,7 +460,7 @@ export function useHomeTerrain(
 
   const dockDefaultSlot = createAssetSlot({
     name: 'home-dock-default',
-    url: DOCK_DEFAULT_URL,
+    stem: 'home-dock-default',
     errorPrefix: 'Dock Default GLB',
     onLoaded: (scene) => {
       dockIndex.default = indexDockTheme(scene, 'dock-1')
@@ -422,7 +474,7 @@ export function useHomeTerrain(
 
   const dockGlowupSlot = createAssetSlot({
     name: 'home-dock-glowup',
-    url: DOCK_GLOWUP_URL,
+    stem: 'home-dock-glowup',
     errorPrefix: 'Dock Glow-Up GLB',
     onLoaded: (scene) => {
       dockIndex.journey = indexDockTheme(scene, 'dock-2')
@@ -436,6 +488,9 @@ export function useHomeTerrain(
     },
   })
 
+  const materialProfile = computed<MaterialAssetProfile>(
+    () => settings.settings.materialAssetProfile
+  )
   const needsDockDefault = computed(
     () =>
       baseEnabled.value && HOME_DOCK_ZONES.some(({ id }) => dockSelection.value[id] === 'default')
@@ -453,16 +508,24 @@ export function useHomeTerrain(
   )
 
   watch(
-    baseEnabled,
-    (active) => {
-      baseSlot.sync(active)
+    [baseEnabled, materialProfile],
+    ([active, profile]) => {
+      baseSlot.sync(active, profile)
       syncDockVisibility()
     },
     { immediate: true }
   )
 
-  watch(needsDockDefault, (needed) => dockDefaultSlot.sync(needed), { immediate: true })
-  watch(needsDockGlowup, (needed) => dockGlowupSlot.sync(needed), { immediate: true })
+  watch(
+    [needsDockDefault, materialProfile],
+    ([needed, profile]) => dockDefaultSlot.sync(needed, profile),
+    { immediate: true }
+  )
+  watch(
+    [needsDockGlowup, materialProfile],
+    ([needed, profile]) => dockGlowupSlot.sync(needed, profile),
+    { immediate: true }
+  )
 
   watch(
     () => HOME_DOCK_ZONES.map(({ id }) => dockSelection.value[id]),

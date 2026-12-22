@@ -34,8 +34,8 @@ vars 是会话持久化普通对象，仅支持有限数值 JSON 数据与家具
 
 ## 读取与方案
 api.schemes() → [{id,name,active,source,itemCount}]，列出已加载方案。
-api.createScheme(name?) → 新建本地空方案并立即切为前台激活标签，返回方案摘要。
-api.switchScheme(schemeId) → 将前台激活标签切到指定已加载方案（scene 渲染要求目标方案在前台），返回方案摘要。
+api.createScheme(name?,options?) → 新建本地空方案，默认切为前台激活标签；传 {activate:false} 可在后台静默创建不打断用户当前视口。
+api.switchScheme(schemeId) → 将前台激活标签切到指定已加载方案（仅 viewport 截屏要求前台视口，scene 渲染支持任意后台方案）。
 api.items(schemeId?) → 可见、未锁定家具的完整数组。
 api.selection(schemeId?) → 当前选区家具数组，空选区返回 []。
 api.structure(schemeId?) → {groups:[{...,originInstanceId}],collections}，现有分组（含组原点）与分类树（含空分类），通过 groupId 对应家具。
@@ -51,8 +51,8 @@ api.load(target?,options?) → 计算总负载与分层 5×5 局部负载，可�
   - 返回 {mode,scope,abilityLevel,totalFurniture,hiddenOrLockedFurniture,uniqueSpecies,totalLoad,maxTotalLoad,totalPercent,totalOverLimit,overLimit,local:{limit,warningThreshold,occupiedCells,peakAreaLoad,peakCell,overLimitCellCount,nearLimitCellCount,overLimit,bands,hotCells}|null,topSpecies}；hotCells 含世界空间 worldBounds 与 5×5 windowWorldBounds。
 
 ## 渲染（唯一出图入口）
-api.render(panels,layout?) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图。panels 为非空数组，所有场景/物品面板家具须来自同一方案：
-- scene（默认）：{items,label,focus?,camera?,width?,height?,color?,labels?}。items 须非空且目标方案须在前台打开模型视图；focus 为 items 的非空子集，仅控制取景；labels=true 标出 InstanceID；默认 ${defaultScenePanelSize}px、长边上限 ${maxScenePanelSize}px。camera={azimuth?,elevation?,fov?,distance?,target?}：azimuth 0=相机在 +X 朝内看、90=在 +Y 朝内看，elevation>0 为俯视，默认 45°/25°/45° 自动取景；可直接复用 api.camera() 的 azimuth/elevation 对齐用户当前朝向。
+api.render(panels,layout?) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图。panels 为非空数组，支持渲染前台或任意后台方案（可跨方案拼图）：
+- scene（默认）：{items?,schemeId?,label,focus?,camera?,width?,height?,color?,labels?,lights?,shadows?,ao?,lightingMode?,todMinute?,moundGrass?,background?}。items（家具数组）或 schemeId（渲染整套方案全部可见家具）至少传其一；focus 为取景子集；labels=true 标出 InstanceID；默认 ${defaultScenePanelSize}px、长边上限 ${maxScenePanelSize}px。camera={azimuth?,elevation?,fov?,distance?,target?}：azimuth 0=相机在 +X 朝内看、90=在 +Y 朝内看，elevation>0 为俯视，默认 45°/25°/45° 自动取景。光影选项默认关闭 lights/shadows/ao、moundGrass=true、background='#edf0f4'；详见 api.help("render")。
 - atlas：{items|gameIds,label,kind:'atlas',layout?}。items（场景家具）与 gameIds（目录候选，无需先摆放或打开方案）二选一；不接受 width/height/labels/camera；默认 4 列、240×232 单元格。
 - viewport：{label,kind:'viewport'}。捕获用户当前带地形/天空/阴影的 3D 实景画布，仅接受 label 与 kind；可与 scene/atlas 面板拼在同一张合图。
 layout={columns?,cellWidth?,cellHeight?}（面板内仅用于 atlas；外层省略时自动紧凑排版不裁切，显式指定时外层 cellHeight 须大于 32）。
@@ -67,7 +67,7 @@ api.duplicate(items,{offsets}) → 按多个世界坐标偏移复制家具（保
 api.organize(groups,collections=[]) → 重新编组并可选新建分类。groups:[{name,items,collectionId?,order?,origin?}]；collections:[{id,name,parentId:string|null,order?}]。collections 仅放新建分类（id 自拟局部名且须被新组引用），已有分类直接引用原 id；origin 可选，须为该组 items 中一件家具，用于指定预制组原点；成员不可重复分配，未提及家具保持原状。
 api.history({id?,offset?,limit?}) → 无 id 列执行目录；有 id 按字符 offset/limit（默认 0/10000）分段读完整记录 JSON。
 api.showImage(imageId) → 重新附上本会话的历史原图。
-api.help(topic) → 读取按需任务指南，如 api.help("guide:organization")。
+api.help(topic) → 读取按需任务指南，如 api.help("render") 或 api.help("guide:organization")。
 
 ## 数学与统计（api.math.*，同步无需 await）
 api.math.groupBy<T>(values,keyFn) → Record<string,T[]>，按 keyFn 返回值分组。
@@ -90,6 +90,40 @@ await api.render(panels);
 const cam=await api.camera();
 vars.cand=(cam?api.math.inViewport(await api.items(),cam):[]).slice(0,24).map(v=>v.item);
 if(cam&&vars.cand.length) await api.render([{items:vars.cand,label:"当前视角标注",labels:true,camera:{azimuth:cam.azimuth,elevation:cam.elevation}},{items:vars.cand,label:"俯视",camera:{azimuth:cam.azimuth,elevation:75}}]);`
+
+const renderHelpGuide = `# api.render 场景离屏渲染选项指南
+
+\`kind: "scene"\` 支持前台与任意后台已加载方案（无需切换用户当前视口），支持一次调用混合多个方案面板对比。
+
+## 渲染目标
+- \`items\`: 传入 \`api.items()\` / \`api.selection()\` / 筛选后的家具数组，仅渲染该子集。
+- \`schemeId\`: 省略 \`items\` 时，直接渲染该方案全部可见可编辑家具（无需传递数千个引用）。
+- \`focus\`: 仅用于自动取景的家具子集，其余家具仍完整显示在画面中。
+
+## 光影与背景控制（均为可选，仅 \`kind: "scene"\`）
+- \`lightingMode\`: \`"studio"\`（中性影棚光，清晰查验几何与配色）或 \`"home"\`（家园 TOD 真实光影）；省略时若提供 \`todMinute\` 或 \`background: "sky"\` 则自动使用 \`"home"\`，否则使用 \`"studio"\`。
+- \`todMinute\`: \`0..1440\` 分钟（例如日出 360、正午 720、日落 1230、午夜 0），用于 \`"home"\` 光照时间。
+- \`lights\`: \`boolean\`（默认 \`false\`），设为 \`true\` 开启家具自带局域点光/聚光（夜景灯光查验推荐搭配 \`todMinute: 1230\` 或 \`0\`）。
+- \`shadows\`: \`boolean\`（默认 \`false\`），设为 \`true\` 开启主光方向阴影贴图。
+- \`ao\`: \`boolean\`（默认 \`false\`），设为 \`true\` 开启 GTAO / 接触阴影。
+- \`moundGrass\`: \`boolean\`（默认 \`true\`），渲染地形类家具自带的草堆/花丛（离屏渲染始终跳过家园岛地形、码头与大草坪）。
+- \`background\`: \`"#rrggbb"\` 纯色背景（默认 \`"#edf0f4"\`）或 \`"sky"\`（在 \`"home"\` 模式下使用家园天空大气背景）。
+
+## 示例
+\`\`\`js
+// 后台整套方案夜景灯光预览（不切前台标签）
+await api.render([{
+  schemeId: vars.bgSchemeId,
+  label: "夜景灯光",
+  lightingMode: "home",
+  todMinute: 1260,
+  lights: true,
+  shadows: true,
+  background: "sky",
+}])
+\`\`\``
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
 
 export const workbenchTools = {
   execute_js: {
@@ -387,10 +421,35 @@ export function createWorkbenchTools(
           readString(args[0] ?? defaultSchemeId, 'schemeId (no default scheme; call api.schemes())')
         if (method === 'schemes') return serializeData(host.schemes())
         if (method === 'createScheme') {
-          if (args.length > 1)
-            throw new AiError('invalid_input', 'createScheme accepts at most one optional name')
-          const name = args[0] === undefined ? undefined : readString(args[0], 'scheme name', 200)
-          const created = await host.createScheme(name)
+          if (args.length > 2)
+            throw new AiError('invalid_input', 'createScheme accepts at most (name?, options?)')
+          let name: string | undefined
+          let rawOptions: unknown
+          if (
+            args.length === 1 &&
+            args[0] !== undefined &&
+            typeof args[0] === 'object' &&
+            args[0] !== null
+          ) {
+            const spec = readObject(args[0], ['name', 'activate'])
+            if (spec.name !== undefined) name = readString(spec.name, 'scheme name', 200)
+            rawOptions = spec.activate !== undefined ? { activate: spec.activate } : undefined
+          } else {
+            name = args[0] === undefined ? undefined : readString(args[0], 'scheme name', 200)
+            rawOptions = args[1]
+          }
+          const parsedOptions =
+            rawOptions === undefined ? undefined : readObject(rawOptions, ['activate'])
+          if (
+            parsedOptions?.activate !== undefined &&
+            typeof parsedOptions.activate !== 'boolean'
+          ) {
+            throw new AiError('invalid_input', 'createScheme activate must be boolean')
+          }
+          const created =
+            parsedOptions?.activate !== undefined
+              ? await host.createScheme(name, { activate: parsedOptions.activate as boolean })
+              : await host.createScheme(name)
           assertNotAborted(controller.signal)
           return serializeData(created)
         }
@@ -401,11 +460,14 @@ export function createWorkbenchTools(
           return serializeData(switched)
         }
         if (method === 'help') {
+          if (args[0] === 'render' || args[0] === 'guide:render') {
+            return renderHelpGuide
+          }
           const guide = scenarioGuides.find((g) => `guide:${g.id}` === args[0])
           if (!guide)
             throw new AiError(
               'invalid_input',
-              'Choose a guide topic, e.g. api.help("guide:organization"). Basic API usage is in the execute_js tool description.'
+              'Choose a guide topic, e.g. api.help("render") or api.help("guide:organization"). Basic API usage is in the execute_js tool description.'
             )
           return guide.content
         }
@@ -635,8 +697,24 @@ export function createWorkbenchTools(
               'render expects a nonempty panels array, e.g. [{items:vars.selected,label:"Selection"}]'
             )
           const layout = readLayout(args[1], true)
-          let scheme: string | undefined
+          const referencedSchemes = new Set<string>()
           let knownGameIds: Set<number> | null = null
+          const sceneOnlyKeys = [
+            'schemeId',
+            'focus',
+            'camera',
+            'width',
+            'height',
+            'color',
+            'labels',
+            'lights',
+            'shadows',
+            'ao',
+            'lightingMode',
+            'todMinute',
+            'moundGrass',
+            'background',
+          ] as const
           // Validate the entire batch before rendering its first panel.
           const panels = args[0].map((value, index) => {
             try {
@@ -645,13 +723,8 @@ export function createWorkbenchTools(
                 'gameIds',
                 'label',
                 'kind',
-                'focus',
-                'camera',
-                'width',
-                'height',
-                'color',
-                'labels',
                 'layout',
+                ...sceneOnlyKeys,
               ])
               const label = readString(p.label, 'panel label')
               if (
@@ -669,32 +742,20 @@ export function createWorkbenchTools(
                     : ('scene' as const)
               if (
                 kind === 'viewport' &&
-                [
-                  'items',
-                  'gameIds',
-                  'focus',
-                  'camera',
-                  'width',
-                  'height',
-                  'color',
-                  'labels',
-                  'layout',
-                ].some((key) => p[key] !== undefined)
+                ['items', 'gameIds', 'layout', ...sceneOnlyKeys].some((key) => p[key] !== undefined)
               )
                 throw new AiError('invalid_input', 'viewport only accepts label and kind')
               if (kind === 'viewport') return { label, kind }
-              if (
-                kind === 'atlas' &&
-                ['focus', 'camera', 'width', 'height', 'color', 'labels'].some(
-                  (key) => p[key] !== undefined
-                )
-              )
+              if (kind === 'atlas' && sceneOnlyKeys.some((key) => p[key] !== undefined))
                 throw new AiError(
                   'invalid_input',
                   'atlas only accepts items/gameIds, label, kind and layout'
                 )
               if (kind === 'scene' && p.gameIds !== undefined)
-                throw new AiError('invalid_input', 'scene panels require items, not gameIds')
+                throw new AiError(
+                  'invalid_input',
+                  'scene panels require items or schemeId, not gameIds'
+                )
               if (kind === 'scene' && p.layout !== undefined)
                 throw new AiError(
                   'invalid_input',
@@ -731,11 +792,34 @@ export function createWorkbenchTools(
                   layout: atlasLayout,
                 }
               }
-              const refs = references(p.items),
-                id = oneScheme(refs)
-              if (scheme !== undefined && scheme !== id)
-                throw new AiError('invalid_input', 'All panels must use furniture from one scheme')
-              scheme = id
+
+              let panelSchemeId: string
+              let members: string[] | undefined
+              if (p.items !== undefined) {
+                const refs = references(p.items)
+                panelSchemeId = oneScheme(refs)
+                if (p.schemeId !== undefined) {
+                  const explicitSchemeId = readString(p.schemeId, 'schemeId')
+                  if (explicitSchemeId !== panelSchemeId)
+                    throw new AiError(
+                      'invalid_input',
+                      'panel.schemeId must match the scheme of panel.items'
+                    )
+                }
+                members = [...new Set(refs.map((r) => r.internalId))]
+              } else if (kind === 'scene' && p.schemeId !== undefined) {
+                panelSchemeId = readString(p.schemeId, 'schemeId')
+                members = undefined
+              } else {
+                throw new AiError(
+                  'invalid_input',
+                  kind === 'scene'
+                    ? 'scene panels require items or schemeId'
+                    : 'atlas requires items or gameIds'
+                )
+              }
+              referencedSchemes.add(panelSchemeId)
+
               for (const key of ['width', 'height']) {
                 const n = p[key]
                 if (n !== undefined && (!Number.isSafeInteger(n) || (n as number) < 1))
@@ -744,6 +828,33 @@ export function createWorkbenchTools(
               if (p.labels !== undefined && typeof p.labels !== 'boolean')
                 throw new AiError('invalid_input', 'labels must be boolean')
               if (p.color !== undefined) readString(p.color, 'color')
+              for (const key of ['lights', 'shadows', 'ao', 'moundGrass'] as const) {
+                if (p[key] !== undefined && typeof p[key] !== 'boolean')
+                  throw new AiError('invalid_input', `${key} must be boolean`)
+              }
+              if (
+                p.lightingMode !== undefined &&
+                p.lightingMode !== 'studio' &&
+                p.lightingMode !== 'home'
+              )
+                throw new AiError('invalid_input', 'lightingMode must be "studio" or "home"')
+              if (
+                p.todMinute !== undefined &&
+                (typeof p.todMinute !== 'number' ||
+                  !Number.isFinite(p.todMinute) ||
+                  p.todMinute < 0 ||
+                  p.todMinute > 1440)
+              )
+                throw new AiError('invalid_input', 'todMinute must be a finite number in 0..1440')
+              if (p.background !== undefined) {
+                const bg = readString(p.background, 'background')
+                if (bg !== 'sky' && !HEX_COLOR_RE.test(bg))
+                  throw new AiError(
+                    'invalid_input',
+                    'background must be "sky" or a #rrggbb hex color'
+                  )
+              }
+
               const camera =
                 p.camera === undefined
                   ? undefined
@@ -767,8 +878,12 @@ export function createWorkbenchTools(
               const focus = p.focus === undefined ? undefined : references(p.focus)
               if (focus && !focus.length)
                 throw new AiError('invalid_input', 'focus must be nonempty when provided')
-              const members = new Set(refs.map((r) => r.internalId))
-              if (focus?.some((r) => r.schemeId !== id || !members.has(r.internalId)))
+              const memberSet = members ? new Set(members) : null
+              if (
+                focus?.some(
+                  (r) => r.schemeId !== panelSchemeId || (memberSet && !memberSet.has(r.internalId))
+                )
+              )
                 throw new AiError(
                   'invalid_input',
                   'focus must be a subset of the rendered furniture'
@@ -779,13 +894,25 @@ export function createWorkbenchTools(
               return {
                 label,
                 kind,
-                members: [...members],
+                schemeId: panelSchemeId,
+                ...(members !== undefined ? { members } : {}),
                 focus: focus?.map((r) => r.internalId),
                 camera: camera as AnalysisCamera | undefined,
                 ...(kind === 'scene'
                   ? {
                       width: Math.max(1, Math.round(width * scale)),
                       height: Math.max(1, Math.round(height * scale)),
+                      ...(p.lights !== undefined ? { lights: p.lights as boolean } : {}),
+                      ...(p.shadows !== undefined ? { shadows: p.shadows as boolean } : {}),
+                      ...(p.ao !== undefined ? { ao: p.ao as boolean } : {}),
+                      ...(p.lightingMode !== undefined
+                        ? { lightingMode: p.lightingMode as 'studio' | 'home' }
+                        : {}),
+                      ...(p.todMinute !== undefined ? { todMinute: p.todMinute as number } : {}),
+                      ...(p.moundGrass !== undefined
+                        ? { moundGrass: p.moundGrass as boolean }
+                        : {}),
+                      ...(p.background !== undefined ? { background: p.background as string } : {}),
                     }
                   : {}),
                 color: p.color as string | undefined,
@@ -799,7 +926,8 @@ export function createWorkbenchTools(
               )
             }
           })
-          const image = await host.render(scheme ?? null, panels, controller.signal, layout)
+          const singleSchemeId = referencedSchemes.size === 1 ? [...referencedSchemes][0]! : null
+          const image = await host.render(singleSchemeId, panels, controller.signal, layout)
           assertNotAborted(controller.signal)
           const imageId = `asset:${records.conversation.id}:${crypto.randomUUID()}`
           attachments.push({
@@ -807,7 +935,7 @@ export function createWorkbenchTools(
             blob: image.blob,
             width: image.width,
             height: image.height,
-            details: { ...(scheme ? { schemeId: scheme } : {}), ...image.details },
+            details: { ...(singleSchemeId ? { schemeId: singleSchemeId } : {}), ...image.details },
           })
           return data({ imageId, width: image.width, height: image.height, details: image.details })
         }

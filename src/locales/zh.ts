@@ -964,7 +964,7 @@ export const zhLocale = {
     modelGeometry: {
       label: '模型质量',
     },
-    quality: { low: '轻量', medium: '常规' },
+    quality: { lowVram: '低显存', low: '轻量', medium: '常规' },
     renderBackend: {
       label: '渲染后端',
       options: {
@@ -990,11 +990,13 @@ export const zhLocale = {
     antiAliasing: {
       label: '抗锯齿',
       options: {
+        auto: '自动 (随画质)',
         taa: 'TAA 时域抗锯齿',
         fxaa: 'FXAA 快速抗锯齿',
         off: '关闭抗锯齿',
       },
       short: {
+        auto: '自动',
         taa: 'TAA',
         fxaa: 'FXAA',
         off: '关闭',
@@ -1079,6 +1081,15 @@ export const zhLocale = {
       models: '模型',
       shaders: '着色器',
       clear: '释放缓存',
+    },
+    offscreenCache: {
+      limitLabel: '离屏渲染缓存上限',
+      limitOff: '不缓存',
+      limitCount: '{count} 个方案',
+      releaseLabel: '离屏渲染缓存',
+      cachedCount: '已缓存 {count} 个',
+      release: '释放缓存',
+      released: '已释放离屏渲染缓存',
     },
     modelDye: {
       label: '模型染色显示',

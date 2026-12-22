@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { useLocalStorage } from '@vueuse/core'
 import { computed, ref, watchEffect } from 'vue'
 import { DEFAULT_AI_PREFERENCES, DEFAULT_AI_SETTINGS, type AiSettings } from '@/lib/ai/connection'
-import type { ModelAssetProfile } from '@nuan5-pro/render/furniture'
+import type { MaterialAssetProfile, ModelAssetProfile } from '@nuan5-pro/render/furniture'
 import type { RenderQuality } from '@/lib/viewport/renderQuality'
 
 import type { Locale } from '@/composables/app/useI18n'
@@ -16,6 +16,17 @@ import {
 
 export { LOCAL_LIGHTING_TIERS, isLocalLightingTier, type LocalLightingTier }
 
+export const MATERIAL_ASSET_PROFILES = [
+  'low',
+  'lite',
+  'full',
+] as const satisfies readonly MaterialAssetProfile[]
+export type { MaterialAssetProfile }
+
+export function isMaterialAssetProfile(value: unknown): value is MaterialAssetProfile {
+  return value === 'low' || value === 'lite' || value === 'full'
+}
+
 export const RENDER_BACKENDS = ['auto', 'webgpu', 'webgl2'] as const
 export type RenderBackendPreference = (typeof RENDER_BACKENDS)[number]
 export type ActiveRenderBackend = 'webgpu' | 'webgl2'
@@ -24,11 +35,25 @@ export function isRenderBackendPreference(value: unknown): value is RenderBacken
   return value === 'auto' || value === 'webgpu' || value === 'webgl2'
 }
 
-export const ANTI_ALIASING_MODES = ['taa', 'fxaa', 'off'] as const
+export const ANTI_ALIASING_MODES = ['auto', 'taa', 'fxaa', 'off'] as const
 export type AntiAliasingPreference = (typeof ANTI_ALIASING_MODES)[number]
 
 export function isAntiAliasingPreference(value: unknown): value is AntiAliasingPreference {
-  return value === 'taa' || value === 'fxaa' || value === 'off'
+  return value === 'auto' || value === 'taa' || value === 'fxaa' || value === 'off'
+}
+
+export const AI_OFFSCREEN_POOL_LIMIT_MIN = 0
+export const AI_OFFSCREEN_POOL_LIMIT_MAX = 6
+export const DEFAULT_AI_OFFSCREEN_POOL_LIMIT = 2
+
+export function normalizeAiOffscreenPoolLimit(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_AI_OFFSCREEN_POOL_LIMIT
+  }
+  return Math.min(
+    AI_OFFSCREEN_POOL_LIMIT_MAX,
+    Math.max(AI_OFFSCREEN_POOL_LIMIT_MIN, Math.round(value))
+  )
 }
 
 export const SHADOW_DISTANCE_TIERS = ['standard', 'far', 'ultra'] as const
@@ -118,7 +143,7 @@ export interface AppSettings {
   // 3D 视图设置
   threeDisplayMode: 'box' | 'icon' | 'simple-box' | 'model' // 3D 显示模式：立方体、图标、简化方块或模型
   modelAssetProfile: ModelAssetProfile // Geometry quality; unavailable assets are never aliased.
-  materialAssetProfile: ModelAssetProfile
+  materialAssetProfile: MaterialAssetProfile
   renderBackend: RenderBackendPreference
   antiAliasing: AntiAliasingPreference
   renderQuality: RenderQuality
@@ -141,6 +166,7 @@ export interface AppSettings {
   threeSymbolScale: number // 图标/方块缩放比例 (1.0 = 100%)
   onDemandRendering: boolean
   fpsLimit: 0 | 30 | 60 | 120 | 240
+  aiOffscreenPoolLimit: number // 离屏 AI 渲染保留方案数上限 (0-6；0 表示拍完即释放)
 
   // 相机设置
   cameraFov: number // 透视相机视场角 (30-90)
@@ -192,7 +218,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   modelAssetProfile: 'lite',
   materialAssetProfile: 'lite',
   renderBackend: 'auto',
-  antiAliasing: 'taa',
+  antiAliasing: 'auto',
   renderQuality: 'economy',
   renderResolution: 100,
   lightingMode: 'home',
@@ -213,6 +239,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   threeSymbolScale: 1.0,
   onDemandRendering: true,
   fpsLimit: 0,
+  aiOffscreenPoolLimit: DEFAULT_AI_OFFSCREEN_POOL_LIMIT,
   cameraFov: 50,
   cameraBaseSpeed: 1000,
   cameraShiftMultiplier: 4,
@@ -284,6 +311,9 @@ export const useSettingsStore = defineStore('settings', () => {
   watchEffect(
     () => {
       const s = settings.value
+      if (!isMaterialAssetProfile(s.materialAssetProfile)) {
+        s.materialAssetProfile = DEFAULT_SETTINGS.materialAssetProfile
+      }
       if (!isRenderBackendPreference(s.renderBackend)) {
         s.renderBackend = DEFAULT_SETTINGS.renderBackend
       }
@@ -298,6 +328,10 @@ export const useSettingsStore = defineStore('settings', () => {
       }
       if (!isHomeGrassDistancePreference(s.homeGrassDistance)) {
         s.homeGrassDistance = DEFAULT_SETTINGS.homeGrassDistance
+      }
+      const normalizedPoolLimit = normalizeAiOffscreenPoolLimit(s.aiOffscreenPoolLimit)
+      if (s.aiOffscreenPoolLimit !== normalizedPoolLimit) {
+        s.aiOffscreenPoolLimit = normalizedPoolLimit
       }
       if (canUseExperimentalFeatures.value) return
       if (s.threeDisplayMode === 'model') s.threeDisplayMode = 'simple-box'

@@ -1,3 +1,5 @@
+import type { Box3 } from 'three'
+import type { AppItem } from '@/types/editor'
 import type { AnalysisBounds, AnalysisVector3 } from './types'
 import { SceneAnalysisError } from './types'
 
@@ -14,6 +16,16 @@ export interface ImageLayout {
   cellWidth?: number
   cellHeight?: number
 }
+export type SceneLightingMode = 'studio' | 'home'
+export interface SceneRenderControls {
+  readonly lights?: boolean
+  readonly shadows?: boolean
+  readonly ao?: boolean
+  readonly lightingMode?: SceneLightingMode
+  readonly todMinute?: number
+  readonly moundGrass?: boolean
+  readonly background?: string
+}
 export interface AnalysisRenderItem {
   readonly itemId: string
   readonly gameId: number
@@ -25,7 +37,9 @@ export interface AnalysisRenderSnapshot {
   readonly snapshotId: string
   readonly items: readonly AnalysisRenderItem[]
 }
-export interface AnalysisViewRequest {
+export interface AnalysisViewRequest extends SceneRenderControls {
+  readonly schemeId?: string
+  readonly schemeItems?: readonly AppItem[]
   readonly camera?: AnalysisCamera
   readonly focusItemIds?: readonly string[]
   readonly width?: number
@@ -59,6 +73,14 @@ export interface AnalysisCaptureProvider {
   revision?: () => number
   getCamera?(): ViewportCameraInfo | null
   waitUntilReady?(mode: 'scene' | 'viewport', signal: AbortSignal): Promise<void>
+  /** Ensure model geometry/AABBs for unseen asset IDs are loaded into shared cache before framing. */
+  ensureModelBounds?(
+    assetIds: readonly number[],
+    signal: AbortSignal,
+    schemeId?: string
+  ): Promise<void>
+  /** Look up loaded model local AABB across foreground and offscreen pooled layers. */
+  getModelBounds?(gameId: number): Box3 | null
   render(
     snapshot: AnalysisRenderSnapshot,
     request: AnalysisViewRequest,

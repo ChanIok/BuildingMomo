@@ -23,9 +23,11 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { homeCloudPlacements, homeSkyAsset } from '@/lib/environment/homeSkyData'
+import { HOME_SKY_ASSET_QUERY, homeCloudPlacements } from '@/lib/environment/homeSkyData'
 import type { HomeTodSample } from '@/lib/environment/homeTod'
+import { fetchTerrainTierArrayBuffer } from '@/lib/environment/terrainAssetUrl'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
+import type { MaterialAssetProfile } from '@/stores/settingsStore'
 import { homeOutputUniforms } from './homeOutput'
 import { sampleAtmosphere } from '@/lib/environment/homeAtmosphere'
 import { createHomeMountains } from './homeMountains'
@@ -108,12 +110,24 @@ function disposePackedAssets(root: Group, curve: Texture | null) {
       material.dispose()
     }
   })
-  textures.forEach((texture) => texture.dispose())
+  const images = new Set<unknown>()
+  for (const texture of textures) {
+    if (texture.source?.data) images.add(texture.source.data)
+    if (texture.image) images.add(texture.image)
+    texture.dispose()
+  }
+  for (const image of images) {
+    if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) image.close()
+  }
 }
 
 /** Source cloud meshes and masks, without volumetric raymarch/OIT or animation.
  * Background directions are camera-relative; editor objects keep real coordinates. */
-export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
+export function createHomeSky(
+  renderer: WebGLRenderer,
+  deferReveal = false,
+  initialProfile: MaterialAssetProfile = 'full'
+) {
   const root = new Group()
   root.name = 'home-sky'
   const mountains = createHomeMountains()
@@ -179,6 +193,11 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
   let disposed = false
   let revealed = !deferReveal
   let assetsLoaded = false
+  let loadRequested = false
+  let materialProfile: MaterialAssetProfile = initialProfile
+  let loadedProfile: MaterialAssetProfile | null = null
+  let loadGeneration = 0
+  let loadController: AbortController | null = null
   let pending: Promise<void> | null = null
   let packedScene: Group | null = null
   let packedCurve: Texture | null = null
@@ -192,13 +211,58 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
     cloudMeshes.forEach((mesh) => (mesh.visible = show))
   }
 
+  function clearLoadedAssets() {
+    for (const mesh of cloudMeshes) mesh.removeFromParent()
+    cloudMeshes.length = 0
+    for (const geometry of cloudGeometries) geometry.dispose()
+    cloudGeometries.length = 0
+    mountains.clear()
+    cloudUniforms.cloudAtlas.value = null
+    todCurve.editorCloudTODCurve.value = null
+    todCurve.editorCloudTODReady.value = false
+    if (packedScene) {
+      disposePackedAssets(packedScene, packedCurve)
+      packedScene = null
+      packedCurve = null
+    }
+    assetsLoaded = false
+    loadedProfile = null
+  }
+
   function load() {
+    if (disposed) return Promise.resolve()
+    loadRequested = true
     if (pending) return pending
-    pending = (async () => {
+    if (assetsLoaded && loadedProfile === materialProfile) return Promise.resolve()
+
+    const targetProfile = materialProfile
+    const request = ++loadGeneration
+    const activeController = new AbortController()
+    loadController = activeController
+    const { signal } = activeController
+
+    const task = (async () => {
       const draco = new DRACOLoader().setDecoderPath(import.meta.env.BASE_URL + 'draco/')
       const loader = new GLTFLoader().setDRACOLoader(draco).setMeshoptDecoder(MeshoptDecoder)
       const meshIds = [...new Set(homeCloudPlacements.map((value) => value.mesh))]
-      const model = await loader.loadAsync(homeSkyAsset).finally(() => draco.dispose())
+      let model: Awaited<ReturnType<GLTFLoader['parseAsync']>>
+      try {
+        const { bytes } = await fetchTerrainTierArrayBuffer(
+          'home-sky',
+          targetProfile,
+          HOME_SKY_ASSET_QUERY,
+          'Home sky GLB',
+          signal
+        )
+        if (disposed || request !== loadGeneration || signal.aborted) return
+        model = await loader.parseAsync(bytes, '')
+      } catch (error) {
+        if (disposed || request !== loadGeneration || signal.aborted) return
+        throw error
+      } finally {
+        draco.dispose()
+      }
+
       let curve: Texture | null = null
       const sources = new Map<string, Mesh>()
       model.scene.traverse((object) => {
@@ -215,17 +279,25 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
         disposePackedAssets(model.scene, curve)
         throw error
       }
-      if (disposed) {
+      if (disposed || request !== loadGeneration || signal.aborted) {
         disposePackedAssets(model.scene, curve)
         return
+      }
+      if (packedScene || cloudMeshes.length > 0) {
+        clearLoadedAssets()
       }
       packedScene = model.scene
       packedCurve = curve
       const cloudSource = sources.get('S_StaticClouds_01')!
-      if (!(cloudSource.material instanceof MeshBasicMaterial))
+      if (!(cloudSource.material instanceof MeshBasicMaterial)) {
+        clearLoadedAssets()
         throw new Error('Invalid home cloud material')
+      }
       const atlas = cloudSource.material.map
-      if (!atlas) throw new Error('Missing home cloud atlas')
+      if (!atlas) {
+        clearLoadedAssets()
+        throw new Error('Missing home cloud atlas')
+      }
       atlas.colorSpace = SRGBColorSpace
       atlas.flipY = false
       cloudUniforms.cloudAtlas.value = atlas
@@ -271,9 +343,30 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
       })
       mountains.setAssets(sources)
       assetsLoaded = true
+      loadedProfile = targetProfile
       syncVisibility()
-    })()
-    return pending
+    })().finally(() => {
+      if (request === loadGeneration) {
+        pending = null
+        loadController = null
+      }
+    })
+    pending = task
+    return task
+  }
+
+  function setMaterialProfile(nextProfile: MaterialAssetProfile): Promise<void> {
+    if (disposed || nextProfile === materialProfile) return Promise.resolve()
+    materialProfile = nextProfile
+    if (!loadRequested && !assetsLoaded && !pending) return Promise.resolve()
+
+    loadGeneration++
+    loadController?.abort()
+    loadController = null
+    pending = null
+    clearLoadedAssets()
+    syncVisibility()
+    return load()
   }
 
   function prepareAtmosphere(sample: HomeTodSample) {
@@ -343,6 +436,7 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
   return {
     root,
     load,
+    setMaterialProfile,
     reveal() {
       if (disposed || revealed) return
       revealed = true
@@ -391,17 +485,14 @@ export function createHomeSky(renderer: WebGLRenderer, deferReveal = false) {
     },
     dispose() {
       disposed = true
+      loadGeneration++
+      loadController?.abort()
+      loadController = null
+      pending = null
+      clearLoadedAssets()
       mountains.dispose()
       root.removeFromParent()
-      cloudGeometries.forEach((geometry) => geometry.dispose())
-      cloudMeshes.length = 0
       dome.geometry.dispose()
-      if (packedScene) disposePackedAssets(packedScene, packedCurve)
-      packedScene = null
-      packedCurve = null
-      cloudUniforms.cloudAtlas.value = null
-      todCurve.editorCloudTODCurve.value = null
-      todCurve.editorCloudTODReady.value = false
       atmosphere.dispose()
       sky.dispose()
       materials.forEach((material) => material.dispose())

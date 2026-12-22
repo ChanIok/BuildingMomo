@@ -16,7 +16,10 @@ import {
   withWebGpuHelpersVisible,
   type DualCanvasSceneRoots,
 } from '@/composables/renderer/dualCanvasRoots'
-import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
+import {
+  furnitureRender,
+  releaseOffscreenRenderCache,
+} from '@/composables/renderer/furnitureRenderState'
 import type { LampCapableFurnitureLayer } from '@/lib/scheme/lampState'
 import { createSceneCapture } from '@/composables/viewport/sceneCapture'
 import { analysisCaptureBridgeKey } from '@/lib/sceneAnalysis/captureBridge'
@@ -116,7 +119,7 @@ import {
   recordPhase,
   setPerfWebGpuStatsGetter,
 } from '@/lib/perf/renderProfiler'
-import { getRenderQuality } from '@/lib/viewport/renderQuality'
+import { computeTierRenderDpr, getRenderQuality } from '@/lib/viewport/renderQuality'
 import { useDevicePixelRatio } from '@vueuse/core'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
 
@@ -145,6 +148,7 @@ const captureBridge = inject(analysisCaptureBridgeKey, null)
 let releaseCapture: (() => void) | null = null
 let captureActive = true
 const captureRevision = ref(0)
+const offscreenCaptureRevision = ref(0)
 let captureOwner: ReturnType<typeof createSceneCapture> | null = null
 let captureCamera: Camera | null = null
 
@@ -171,19 +175,24 @@ const { width: containerWidth, height: containerHeight } = useElementSize(threeC
 
 const MAX_PERFORMANCE_PHYSICAL_PIXELS = 3840 * 2160
 const renderDpr = computed(() => {
-  const resolutionScale = settingsStore.settings.renderResolution / 100
-  const baseDpr = Math.max(1, pixelRatio.value || 1)
-  if (renderQuality.shadingQuality === 'original') {
-    return Math.min(baseDpr, 2) * resolutionScale
-  }
-  let effectiveDpr = Math.min(baseDpr, 1.5) * resolutionScale
-  const w = containerWidth.value
-  const h = containerHeight.value
-  if (w > 0 && h > 0 && w * h * effectiveDpr * effectiveDpr > MAX_PERFORMANCE_PHYSICAL_PIXELS) {
-    effectiveDpr = Math.max(0.5, Math.sqrt(MAX_PERFORMANCE_PHYSICAL_PIXELS / (w * h)))
+  let effectiveDpr = computeTierRenderDpr(
+    pixelRatio.value,
+    settingsStore.settings.renderResolution,
+    settingsStore.settings.renderQuality
+  )
+  if (renderQuality.shadingQuality !== 'original') {
+    const w = containerWidth.value
+    const h = containerHeight.value
+    if (w > 0 && h > 0 && w * h * effectiveDpr * effectiveDpr > MAX_PERFORMANCE_PHYSICAL_PIXELS) {
+      effectiveDpr = Math.max(0.5, Math.sqrt(MAX_PERFORMANCE_PHYSICAL_PIXELS / (w * h)))
+    }
   }
   return effectiveDpr
 })
+// WebGPU 激活时 WebGL2 画布仅承担 Gizmo / 选区描边 / 网格叠加层，保持原生 DPR 上限确保矢量边缘锐利
+const tresCanvasDpr = computed(() =>
+  isWebGpuActive.value ? Math.min(Math.max(pixelRatio.value || 1, 1), 2) : renderDpr.value
+)
 
 let pendingResizeWidth = 0
 let pendingResizeHeight = 0
@@ -473,6 +482,7 @@ const grassTerrainEnabled = computed(
     Boolean(terrainObject.value) &&
     currentViewPreset.value !== 'top'
 )
+const grassMaterialProfile = computed(() => settingsStore.settings.materialAssetProfile)
 const { grassObject, webgpuGrassPayload } = useHomeGrass({
   enabled: grassEnabled,
   shadingQuality: grassShadingQuality,
@@ -480,6 +490,7 @@ const { grassObject, webgpuGrassPayload } = useHomeGrass({
   items: visibleSchemeItems,
   terrainEnabled: grassTerrainEnabled,
   grassDistance,
+  materialProfile: grassMaterialProfile,
   webgpuActive: isWebGpuActive,
   suspended: isTransformDragging,
   suspendedItemIds: selectedSchemeItemIds,
@@ -1136,6 +1147,10 @@ function applyWebGpuActiveState(active: boolean): void {
   const changed = isWebGpuActive.value !== active
   isWebGpuActive.value = active
   settingsStore.setActiveRenderBackend(active ? 'webgpu' : 'webgl2')
+  if (changed) {
+    offscreenCaptureRevision.value++
+    releaseOffscreenRenderCache()
+  }
   lastWebGpuViewport = { width: 0, height: 0, dpr: 0 }
   lastWebGpuSyncRoots = []
   lastWebGpuSkyChildCount = -1
@@ -1276,6 +1291,7 @@ onUnmounted(() => {
   settingsStore.setActiveRenderBackend('webgl2')
   activeWebGlRenderer = null
   activeThreeScene = null
+  offscreenCaptureRevision.value++
   disposeCapture()
   gpuFrameTimer?.dispose()
   gpuFrameTimer = null
@@ -1303,6 +1319,7 @@ function handleTresReady(context: any) {
   settingsStore.setActiveRenderBackend('webgl2')
   activeWebGlRenderer = null
   activeThreeScene = null
+  offscreenCaptureRevision.value++
   disposeCapture()
   gpuFrameTimer?.dispose()
   gpuFrameTimer = null
@@ -1410,6 +1427,7 @@ function handleTresReady(context: any) {
         prepareObject: (root, stale) =>
           furnitureContext?.prepareObject(root, stale, { shadows: false }) ?? Promise.resolve(true),
         onEnvironmentReady: warmCurrentScene,
+        materialProfile: settingsStore.settings.materialAssetProfile,
       }
     )
     sceneEnvironment.update(settingsStore.settings.lightingMode, settingsStore.settings.todMinute)
@@ -1427,6 +1445,7 @@ function handleTresReady(context: any) {
         localLighting: settingsStore.settings.furnitureLighting,
         onContextRestored: () => {
           captureRevision.value++
+          offscreenCaptureRevision.value++
           sceneEnvironment?.reset()
           return environmentTransition?.request()
         },
@@ -1440,52 +1459,69 @@ function handleTresReady(context: any) {
     )
     const environment = sceneEnvironment
     const furniture = furnitureContext
-    captureOwner = createSceneCapture({
-      renderer,
-      scene,
-      getLayer: () => furnitureRender.value,
-      isReady: () => isCaptureReady('scene'),
-      waitUntilReady: (signal) => waitUntilCaptureReady('scene', signal),
-      beforeRender: () => {
-        furniture.beforeRender()
-        environment.beforeRender()
-      },
-      invalidate: requestWorldRender,
-      getRevision: () => captureRevision.value,
-      getViewportCamera: () => activeCameraRef.value,
-      isViewportReady: () => isCaptureReady('viewport'),
-      waitUntilViewportReady: (signal) => waitUntilCaptureReady('viewport', signal),
-      webgpu: {
-        isActive: () => getActiveWebGpuBridge() !== null,
-        renderFrame: (camera) => {
-          const bridge = getActiveWebGpuBridge()
-          if (!bridge) return
-          renderWebGpuWorldFrame(bridge, camera)
+    captureOwner = Object.assign(
+      createSceneCapture({
+        renderer,
+        scene,
+        getLayer: () => furnitureRender.value,
+        getRenderContext: () => furniture.getRenderContext(),
+        isReady: () => isCaptureReady('scene'),
+        waitUntilReady: (signal) => waitUntilCaptureReady('scene', signal),
+        beforeRender: () => {
+          furniture.beforeRender()
+          environment.beforeRender()
         },
-        captureCanvas: async () => {
-          const bridge = getActiveWebGpuBridge()
-          if (!bridge) return null
-          return bridge.captureCanvas()
+        invalidate: requestWorldRender,
+        getRevision: () => captureRevision.value,
+        getViewportCamera: () => activeCameraRef.value,
+        isViewportReady: () => isCaptureReady('viewport'),
+        waitUntilViewportReady: (signal) => waitUntilCaptureReady('viewport', signal),
+        webgpu: {
+          isActive: () => getActiveWebGpuBridge() !== null,
+          renderFrame: (camera) => {
+            const bridge = getActiveWebGpuBridge()
+            if (!bridge) return
+            renderWebGpuWorldFrame(bridge, camera)
+          },
+          captureCanvas: async () => {
+            const bridge = getActiveWebGpuBridge()
+            if (!bridge) return null
+            return bridge.captureCanvas()
+          },
+          renderOffscreenFrame: async (request) => {
+            const bridge = getActiveWebGpuBridge()
+            if (!bridge?.renderOffscreenFrame) return null
+            return bridge.renderOffscreenFrame(request)
+          },
+          releaseOffscreenResources: () => {
+            const bridge = furnitureContext?.webgpu ?? null
+            if (bridge?.active) {
+              bridge.releaseOffscreenResources?.()
+            }
+          },
+          withOverlayPass: (draw) => {
+            webglOverlayTracker.markDirty()
+            webglOverlayTracker.markPainted()
+            return withWebGlWorldHidden(collectWebGlHiddenRoots(readDualCanvasSceneRoots()), draw)
+          },
+          markOverlayDirty: () => {
+            webglOverlayTracker.markDirty()
+          },
         },
-        withOverlayPass: (draw) => {
-          webglOverlayTracker.markDirty()
-          webglOverlayTracker.markPainted()
-          return withWebGlWorldHidden(collectWebGlHiddenRoots(readDualCanvasSceneRoots()), draw)
+        withCamera(camera, draw) {
+          const previous = captureCamera
+          captureCamera = camera
+          try {
+            return draw()
+          } finally {
+            captureCamera = previous
+          }
         },
-        markOverlayDirty: () => {
-          webglOverlayTracker.markDirty()
-        },
-      },
-      withCamera(camera, draw) {
-        const previous = captureCamera
-        captureCamera = camera
-        try {
-          return draw()
-        } finally {
-          captureCamera = previous
-        }
-      },
-    })
+      }),
+      {
+        offscreenRevision: () => offscreenCaptureRevision.value,
+      }
+    )
     publishCapture()
     const loading = useLoadingStore()
     let session: number | undefined
@@ -1902,6 +1938,31 @@ function handleTresReady(context: any) {
   void syncRenderBackend()
 }
 
+watch(
+  () => [
+    settingsStore.settings.renderQuality,
+    settingsStore.settings.modelAssetProfile,
+    settingsStore.settings.materialAssetProfile,
+  ],
+  () => {
+    offscreenCaptureRevision.value++
+    releaseOffscreenRenderCache()
+  }
+)
+watch(
+  () => settingsStore.settings.materialAssetProfile,
+  (profile) => {
+    const env = sceneEnvironment
+    if (!env) return
+    const reload = env.setMaterialProfile(profile)
+    syncWebGpuSceneObjects(true)
+    void reload.then(() => {
+      if (isEditorDisposed || sceneEnvironment !== env) return
+      syncWebGpuSceneObjects(true)
+      invalidateScene()
+    })
+  }
+)
 watch(
   () => settingsStore.settings.renderBackend,
   () => {
@@ -2508,7 +2569,7 @@ onDeactivated(() => {
       <TresCanvas
         :alpha="true"
         :antialias="renderQuality.antialias"
-        :dpr="renderDpr"
+        :dpr="tresCanvasDpr"
         :clear-color="tresClearColor"
         :clear-alpha="tresClearAlpha"
         :shadow-map-type="PCFShadowMap"

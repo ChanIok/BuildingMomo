@@ -129,12 +129,133 @@ export function homeLumenSkyBoost(dayWeight: number): number {
   return 1 + 0.1 * dayWeight
 }
 
+const SH_C0 = 0.886227
+const SH_C1 = 1.023328
+const SH_C2 = 0.495417
+const SH0_HEMI = Math.PI / (2 * SH_C0)
+const SH2_HEMI = Math.PI / (2 * SH_C1)
+const SH0_COS2 = Math.PI / (3 * SH_C0)
+const SH6_COS2 = Math.PI / (6 * SH_C2)
+const GROUND_LOBE_COS2_WEIGHT = 0.4
+const LUMEN_DIFFUSE_BOOST_EXP = 1 / 1.5
+const LUMEN_SUN_INDIRECT_INTENSITY = 1.5
+const LUMEN_TERRAIN_BOUNCE_ALBEDO = homeTerrainReflectionAlbedo.map(
+  (channel) => channel ** LUMEN_DIFFUSE_BOOST_EXP
+) as [number, number, number]
+const LUMEN_SURROUND_ALBEDO = LUMEN_TERRAIN_BOUNCE_ALBEDO.map(
+  (channel) => 0.5 * channel + 0.5 * 0.18
+) as [number, number, number]
+
+export interface HomeBounceEnvironment {
+  readonly dayWeight: number
+  readonly skyVisibility: number
+  readonly lumenSkyBoost: number
+  readonly paperCharSunScale: number
+  readonly paperCharFillScale: number
+  readonly sunIntensity: number
+  readonly probeIntensity: number
+  readonly envIntensity: number
+  readonly groundColor: readonly [number, number, number]
+  readonly shCoefficients: Float32Array
+}
+
+/** Computes aligned sky SH9 + lower-hemisphere terrain/surround Lumen bounce matching `useThreeEnvironment`. */
+export function computeHomeBounceEnvironment(sample: HomeTodSample): HomeBounceEnvironment {
+  const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
+  const skyVisibility = homeSkyVisibility(dayWeight)
+  const lumenSkyBoost = homeLumenSkyBoost(dayWeight)
+  const paperCharSunScale = computeHomePaperCharSunScale(sample.sunIntensityMultiply)
+  const paperCharFillScale = computeHomePaperCharFillScale(dayWeight)
+  const sunIntensity =
+    (sample.sunIntensity * Math.max(sample.sunIntensityMultiply, 0)) / HOME_LIGHT_UNIT_SCALE
+  const probeIntensity =
+    (sample.skyIntensity * lumenSkyBoost * skyVisibility) / HOME_LIGHT_UNIT_SCALE
+  const envIntensity =
+    (sample.skyIntensity * (0.9 + 0.08 * (1 - dayWeight))) / HOME_LIGHT_UNIT_SCALE
+
+  const alignedSkySH = buildAlignedHomeSkySH(sample.skyColor, sample.sunDirectionWorld)
+  const sh = new Float32Array(27)
+  for (let i = 0; i < 9; i++) {
+    const coeff = alignedSkySH[i]!
+    sh[i * 3] = coeff[0] * probeIntensity
+    sh[i * 3 + 1] = coeff[1] * probeIntensity
+    sh[i * 3 + 2] = coeff[2] * probeIntensity
+  }
+
+  // Exact Three.js SphericalHarmonics3.getIrradianceAt((0, 0, 1)) * probeIntensity including L20.
+  const skyUpR = Math.max(0, sh[0]! * SH_C0 + sh[6]! * SH_C1 + sh[18]! * SH_C2)
+  const skyUpG = Math.max(0, sh[1]! * SH_C0 + sh[7]! * SH_C1 + sh[19]! * SH_C2)
+  const skyUpB = Math.max(0, sh[2]! * SH_C0 + sh[8]! * SH_C1 + sh[20]! * SH_C2)
+
+  const sunCos = Math.max(0, sample.sunDirectionWorld[2])
+  const directEnvR = sample.directSunColor[0] * sunIntensity * sunCos
+  const directEnvG = sample.directSunColor[1] * sunIntensity * sunCos
+  const directEnvB = sample.directSunColor[2] * sunIntensity * sunCos
+  const surfaceSunIntensity = sunIntensity * paperCharSunScale
+  const directSurroundR = sample.directSunColor[0] * surfaceSunIntensity * sunCos
+  const directSurroundG = sample.directSunColor[1] * surfaceSunIntensity * sunCos
+  const directSurroundB = sample.directSunColor[2] * surfaceSunIntensity * sunCos
+
+  const groundBounceScale = 0.28 / Math.PI
+  const groundLeakScale = (1.54 * sample.lumenSkylightLeaking) / Math.PI
+  const groundR =
+    (skyUpR + directEnvR * LUMEN_SUN_INDIRECT_INTENSITY) *
+      LUMEN_TERRAIN_BOUNCE_ALBEDO[0] *
+      groundBounceScale +
+    skyUpR * groundLeakScale
+  const groundG =
+    (skyUpG + directEnvG * LUMEN_SUN_INDIRECT_INTENSITY) *
+      LUMEN_TERRAIN_BOUNCE_ALBEDO[1] *
+      groundBounceScale +
+    skyUpG * groundLeakScale
+  const groundB =
+    (skyUpB + directEnvB * LUMEN_SUN_INDIRECT_INTENSITY) *
+      LUMEN_TERRAIN_BOUNCE_ALBEDO[2] *
+      groundBounceScale +
+    skyUpB * groundLeakScale
+
+  const surroundScale = (0.42 * (0.45 * dayWeight + (1 - dayWeight))) / Math.PI
+  const surroundR =
+    directSurroundR * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[0] * surroundScale
+  const surroundG =
+    directSurroundG * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[1] * surroundScale
+  const surroundB =
+    directSurroundB * LUMEN_SUN_INDIRECT_INTENSITY * LUMEN_SURROUND_ALBEDO[2] * surroundScale
+
+  if (probeIntensity > 0) {
+    const sh0Ground = (1 - GROUND_LOBE_COS2_WEIGHT) * SH0_HEMI + GROUND_LOBE_COS2_WEIGHT * SH0_COS2
+    const sh6Ground = GROUND_LOBE_COS2_WEIGHT * SH6_COS2
+    sh[0] = sh[0]! + groundR * sh0Ground + surroundR * SH0_HEMI
+    sh[1] = sh[1]! + groundG * sh0Ground + surroundG * SH0_HEMI
+    sh[2] = sh[2]! + groundB * sh0Ground + surroundB * SH0_HEMI
+    sh[6] = sh[6]! + (surroundR - groundR) * SH2_HEMI
+    sh[7] = sh[7]! + (surroundG - groundG) * SH2_HEMI
+    sh[8] = sh[8]! + (surroundB - groundB) * SH2_HEMI
+    sh[18] = sh[18]! + groundR * sh6Ground
+    sh[19] = sh[19]! + groundG * sh6Ground
+    sh[20] = sh[20]! + groundB * sh6Ground
+  }
+
+  return {
+    dayWeight,
+    skyVisibility,
+    lumenSkyBoost,
+    paperCharSunScale,
+    paperCharFillScale,
+    sunIntensity,
+    probeIntensity,
+    envIntensity,
+    groundColor: [groundR, groundG, groundB],
+    shCoefficients: sh,
+  }
+}
+
 // Upward (+Z) unit irradiance of the unscaled source sky SH (Three.js getIrradianceAt((0,0,1))).
 const RAW_SKY_UP_IRRADIANCE: HomeTodColor = [0, 1, 2].map(
   (c) =>
-    0.886227 * homeEnvironmentSH[0][c]! * homeEnvironmentSHSigns[0] +
-    1.023328 * homeEnvironmentSH[2][c]! * homeEnvironmentSHSigns[2] +
-    0.495417 * homeEnvironmentSH[6][c]! * homeEnvironmentSHSigns[6]
+    SH_C0 * homeEnvironmentSH[0][c]! * homeEnvironmentSHSigns[0] +
+    SH_C1 * homeEnvironmentSH[2][c]! * homeEnvironmentSHSigns[2] +
+    SH_C2 * homeEnvironmentSH[6][c]! * homeEnvironmentSHSigns[6]
 ) as HomeTodColor
 
 // Viewport metering weights approximating UE5 AEM_Histogram + EM_Mask across

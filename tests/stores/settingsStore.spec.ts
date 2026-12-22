@@ -2,19 +2,25 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import {
+  AI_OFFSCREEN_POOL_LIMIT_MAX,
+  AI_OFFSCREEN_POOL_LIMIT_MIN,
   ANTI_ALIASING_MODES,
+  DEFAULT_AI_OFFSCREEN_POOL_LIMIT,
   HOME_DOCK_ZONES,
   HOME_GRASS_DISTANCES,
   LOCAL_LIGHTING_TIERS,
+  MATERIAL_ASSET_PROFILES,
   RENDER_BACKENDS,
   SHADOW_DISTANCE_TIERS,
   isAntiAliasingPreference,
   isHomeDockTheme,
   isHomeGrassDistancePreference,
   isLocalLightingTier,
+  isMaterialAssetProfile,
   isRenderBackendPreference,
   isShadowDistancePreference,
   isWebGpuSupported,
+  normalizeAiOffscreenPoolLimit,
   useSettingsStore,
 } from '@/stores/settingsStore'
 
@@ -261,8 +267,9 @@ it('restores valid persisted renderBackend and detects navigator.gpu availabilit
   expect(isWebGpuSupported()).toBe(true)
 })
 
-it('persists, validates, defaults to taa, and resets antiAliasing preference', async () => {
-  expect(ANTI_ALIASING_MODES).toEqual(['taa', 'fxaa', 'off'])
+it('persists, validates, defaults to auto, preserves legacy persisted values, and resets antiAliasing preference', async () => {
+  expect(ANTI_ALIASING_MODES).toEqual(['auto', 'taa', 'fxaa', 'off'])
+  expect(isAntiAliasingPreference('auto')).toBe(true)
   expect(isAntiAliasingPreference('taa')).toBe(true)
   expect(isAntiAliasingPreference('fxaa')).toBe(true)
   expect(isAntiAliasingPreference('off')).toBe(true)
@@ -271,7 +278,13 @@ it('persists, validates, defaults to taa, and resets antiAliasing preference', a
 
   localStorage.setItem('buildingmomo_settings', JSON.stringify({ antiAliasing: 'invalid-aa' }))
   const store = useSettingsStore()
-  expect(store.settings.antiAliasing).toBe('taa')
+  expect(store.settings.antiAliasing).toBe('auto')
+
+  store.settings.antiAliasing = 'taa'
+  await nextTick()
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    antiAliasing: 'taa',
+  })
 
   store.settings.antiAliasing = 'fxaa'
   await nextTick()
@@ -284,11 +297,11 @@ it('persists, validates, defaults to taa, and resets antiAliasing preference', a
   expect(store.settings.antiAliasing).toBe('off')
 
   ;(store.settings as { antiAliasing: string }).antiAliasing = 'corrupted'
-  expect(store.settings.antiAliasing).toBe('taa')
+  expect(store.settings.antiAliasing).toBe('auto')
 
   store.settings.antiAliasing = 'off'
   store.resetSettings()
-  expect(store.settings.antiAliasing).toBe('taa')
+  expect(store.settings.antiAliasing).toBe('auto')
 })
 
 it('persists, validates, defaults to far, and resets shadowDistance preference', async () => {
@@ -386,4 +399,64 @@ it('persists, validates, defaults to standard, and resets furnitureLighting pref
   store.settings.furnitureLighting = 'high'
   store.resetSettings()
   expect(store.settings.furnitureLighting).toBe('standard')
+})
+
+it('persists, clamps 0..6, defaults to 2, and resets aiOffscreenPoolLimit', async () => {
+  expect(AI_OFFSCREEN_POOL_LIMIT_MIN).toBe(0)
+  expect(AI_OFFSCREEN_POOL_LIMIT_MAX).toBe(6)
+  expect(DEFAULT_AI_OFFSCREEN_POOL_LIMIT).toBe(2)
+  expect(normalizeAiOffscreenPoolLimit(NaN)).toBe(2)
+  expect(normalizeAiOffscreenPoolLimit(-3)).toBe(0)
+  expect(normalizeAiOffscreenPoolLimit(2.6)).toBe(3)
+  expect(normalizeAiOffscreenPoolLimit(99)).toBe(6)
+
+  localStorage.setItem('buildingmomo_settings', JSON.stringify({ aiOffscreenPoolLimit: 99 }))
+  const store = useSettingsStore()
+  expect(store.settings.aiOffscreenPoolLimit).toBe(6)
+
+  store.settings.aiOffscreenPoolLimit = 0
+  await nextTick()
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    aiOffscreenPoolLimit: 0,
+  })
+
+  store.settings.aiOffscreenPoolLimit = -5
+  expect(store.settings.aiOffscreenPoolLimit).toBe(0)
+
+  store.settings.aiOffscreenPoolLimit = 4
+  store.resetSettings()
+  expect(store.settings.aiOffscreenPoolLimit).toBe(2)
+})
+
+it('persists, validates, defaults to lite, and resets materialAssetProfile including low VRAM', async () => {
+  expect(MATERIAL_ASSET_PROFILES).toEqual(['low', 'lite', 'full'])
+  expect(isMaterialAssetProfile('low')).toBe(true)
+  expect(isMaterialAssetProfile('lite')).toBe(true)
+  expect(isMaterialAssetProfile('full')).toBe(true)
+  expect(isMaterialAssetProfile('ultra')).toBe(false)
+  expect(isMaterialAssetProfile(null)).toBe(false)
+
+  localStorage.setItem(
+    'buildingmomo_settings',
+    JSON.stringify({ materialAssetProfile: 'invalid-tier' })
+  )
+  const store = useSettingsStore()
+  expect(store.settings.materialAssetProfile).toBe('lite')
+
+  store.settings.materialAssetProfile = 'low'
+  await nextTick()
+  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
+    materialAssetProfile: 'low',
+  })
+
+  store.settings.materialAssetProfile = 'full'
+  await nextTick()
+  expect(store.settings.materialAssetProfile).toBe('full')
+
+  ;(store.settings as { materialAssetProfile: string }).materialAssetProfile = 'corrupted'
+  expect(store.settings.materialAssetProfile).toBe('lite')
+
+  store.settings.materialAssetProfile = 'low'
+  store.resetSettings()
+  expect(store.settings.materialAssetProfile).toBe('lite')
 })

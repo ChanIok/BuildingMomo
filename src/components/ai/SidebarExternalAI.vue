@@ -13,7 +13,7 @@ import {
 } from 'lucide-vue-next'
 import { externalAiKey } from '@/composables/ai/useExternalAi'
 import { useI18n } from '@/composables/app/useI18n'
-import { aiExecutionBusy } from '@/lib/ai/executionGate'
+import { aiExecutionExclusive, isAiContextBusy } from '@/lib/ai/executionGate'
 import { publicEdit } from '@/lib/ai/tools'
 import type { ImageReference, ToolRecord } from '@/lib/ai/types'
 import { Button } from '@/components/ui/button'
@@ -205,7 +205,7 @@ function confirmAcknowledge() {
         <Button
           variant="ghost"
           size="icon-sm"
-          :disabled="aiExecutionBusy || !supported"
+          :disabled="aiExecutionExclusive || !supported"
           :title="t('ai.external.newContext')"
           :aria-label="t('ai.external.newContext')"
           @click="service.newContext"
@@ -238,7 +238,7 @@ function confirmAcknowledge() {
             <DropdownMenuSeparator />
             <DropdownMenuItem
               class="text-destructive focus:text-destructive"
-              :disabled="aiExecutionBusy || !selected"
+              :disabled="!selected || isAiContextBusy(selected.conversation.id)"
               @click="deleteOpen = true"
             >
               <Trash2 class="mr-2 size-4" />

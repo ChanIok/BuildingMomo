@@ -951,3 +951,174 @@ it('composites WebGPU canvas beneath the transparent WebGL overlay during captur
 
   provider.dispose()
 })
+
+it('routes background schemes through offscreenPool in both WebGPU (without blocking on foreground readiness) and WebGL2 fallback, and delegates model bounds', async () => {
+  const { renderer, state } = rendererMock()
+  const { geometry, material, mesh, snapshot } = fixture()
+  const scene = new Scene()
+  const glRenderer = {
+    ...renderer,
+    domElement: { width: 800, height: 600 },
+  }
+
+  const context = {
+    font: '',
+    fillStyle: '',
+    createImageData: (w: number, h: number) => ({
+      width: w,
+      height: h,
+      data: new Uint8ClampedArray(w * h * 4),
+    }),
+    putImageData: vi.fn(),
+    measureText: () => ({ width: 20 }),
+    fillRect: vi.fn(),
+    fillText: vi.fn(),
+  }
+  vi.stubGlobal('document', {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => context,
+      toBlob: (callback: (blob: Blob) => void) =>
+        callback(new Blob(['png'], { type: 'image/png' })),
+    }),
+  })
+
+  const releaseLayer = vi.fn()
+  const flushLayer = vi.fn()
+  const acquiredLayer = {
+    getInstance: (id: string) => (id === 'a' ? { mesh, index: 2 } : undefined),
+    flush: flushLayer,
+  }
+  const webgpuOffscreenResult = {
+    blob: new Blob(['png'], { type: 'image/png' }),
+    width: 320,
+    height: 240,
+    details: { backend: 'webgpu-offscreen', itemIds: ['a'], renderedItemIds: ['a'] },
+  }
+  const offscreenPool = {
+    poolCount: { value: 0 } as never,
+    getModelBounds: vi.fn((id: number) =>
+      id === 99 ? new Box3(new Vector3(0, 0, 0), new Vector3(10, 10, 10)) : null
+    ),
+    ensureModelBounds: vi.fn(async () => {}),
+    acquireSyncedLayer: vi.fn(async () => ({
+      layer: acquiredLayer as never,
+      release: releaseLayer,
+    })),
+    renderWebGpuOffscreen: vi.fn(async () => webgpuOffscreenResult),
+    clearAll: vi.fn(),
+    dispose: vi.fn(),
+  }
+
+  let webgpuActive = true
+  let foregroundReady = false
+  const waitUntilReady = vi.fn(async () => {})
+  const foregroundLayer = {
+    getInstance: () => undefined,
+  } as never
+
+  const provider = createSceneCapture({
+    renderer: glRenderer as never,
+    scene,
+    getLayer: () => foregroundLayer,
+    getActiveSchemeId: () => 'fg-scheme',
+    offscreenPool: offscreenPool as never,
+    isReady: () => foregroundReady,
+    waitUntilReady,
+    beforeRender() {},
+    invalidate() {},
+    getRevision: () => 0,
+    webgpu: {
+      isActive: () => webgpuActive,
+      renderFrame: vi.fn(),
+      captureCanvas: vi.fn(async () => null),
+      renderOffscreenFrame: vi.fn(async () => null),
+    },
+    withCamera(_cam, draw) {
+      return draw()
+    },
+  })
+
+  const signal = new AbortController().signal
+  await provider.ensureModelBounds!([99], signal, 'bg-scheme')
+  expect(offscreenPool.ensureModelBounds).toHaveBeenCalledWith([99], signal, 'bg-scheme')
+  expect(provider.getModelBounds!(99)?.max.x).toBe(10)
+
+  // 1. WebGPU active + background scheme: renders via offscreenPool without waiting on foreground isReady().
+  const bgItem = {
+    internalId: 'a',
+    gameId: 1,
+    instanceId: 1,
+    x: 0,
+    y: 0,
+    z: 0,
+    rotation: { x: 0, y: 0, z: 0 },
+    groupId: 0,
+    extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0 },
+  }
+  const gpuOut = await provider.render(
+    snapshot,
+    { schemeId: 'bg-scheme', schemeItems: [bgItem], itemIds: ['a'], width: 320, height: 240 },
+    { signal, assertCurrent() {} }
+  )
+  expect(gpuOut).toBe(webgpuOffscreenResult)
+  expect(offscreenPool.renderWebGpuOffscreen).toHaveBeenCalledOnce()
+  expect(waitUntilReady).not.toHaveBeenCalled()
+
+  // 2. WebGL2 fallback + background scheme: flushes layer before borrow, reports honest effective controls, and releases.
+  webgpuActive = false
+  foregroundReady = true
+  const glOut = await provider.render(
+    snapshot,
+    {
+      schemeId: 'bg-scheme',
+      schemeItems: [bgItem],
+      itemIds: ['a'],
+      width: 128,
+      height: 128,
+      lights: true,
+      shadows: true,
+      ao: true,
+      lightingMode: 'home',
+      background: 'sky',
+    },
+    { signal, assertCurrent() {} }
+  )
+  expect(offscreenPool.acquireSyncedLayer).toHaveBeenCalledWith('bg-scheme', [bgItem], signal)
+  expect(flushLayer).toHaveBeenCalledOnce()
+  expect(releaseLayer).toHaveBeenCalledOnce()
+  expect(glOut.width).toBe(128)
+  expect(glOut.details).toMatchObject({
+    lighting: 'snapshot-viewport-environment',
+    lights: false,
+    shadows: false,
+    ao: false,
+    moundGrass: false,
+    background: '#edf0f4',
+  })
+  // Original renderer clear color restored.
+  expect(state.color.getHexString()).toBe('123456')
+
+  // 3. Cancellation right after acquireSyncedLayer still releases the acquired layer in finally.
+  let assertCall = 0
+  await expect(
+    provider.render(
+      snapshot,
+      { schemeId: 'bg-scheme', schemeItems: [bgItem], itemIds: ['a'], width: 128, height: 128 },
+      {
+        signal,
+        assertCurrent() {
+          assertCall += 1
+          if (assertCall >= 2) throw new Error('stale mid-acquire')
+        },
+      }
+    )
+  ).rejects.toThrow('stale mid-acquire')
+  expect(releaseLayer).toHaveBeenCalledTimes(2)
+
+  provider.dispose()
+  geometry.dispose()
+  material.dispose()
+  mesh.dispose()
+})

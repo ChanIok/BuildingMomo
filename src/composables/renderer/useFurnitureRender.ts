@@ -7,6 +7,8 @@ import {
   type RenderContextOptions,
   type FurnitureLayer,
   type FurnitureLayerOptions,
+  type WebGpuOffscreenRenderRequest,
+  type WebGpuOffscreenRenderResult,
 } from '@nuan5-pro/render'
 import type { HomeGrassPayload } from '@/composables/environment/useHomeGrass'
 import type {
@@ -44,6 +46,10 @@ export interface WebGpuBackendBridge {
     listener: ((milliseconds: number | null, sampledAt: number) => void) | null
   ): void
   captureCanvas(): Promise<HTMLCanvasElement | null>
+  renderOffscreenFrame?(
+    request: WebGpuOffscreenRenderRequest
+  ): Promise<WebGpuOffscreenRenderResult | null>
+  releaseOffscreenResources?(): void
 }
 
 export type WebGl2PreparePhase = 'network' | 'shaders' | 'shadows'
@@ -233,6 +239,7 @@ export function installFurnitureRender(
 
   function unmountWebGpu(): void {
     if (webgpuBridge && webgpuMounted) {
+      webgpuBridge.releaseOffscreenResources?.()
       webgpuBridge.unmountCanvas()
     }
     webgpuMounted = false
@@ -341,6 +348,7 @@ export function installFurnitureRender(
     prepareScene: context.prepareScene,
     prepareForWebGl2,
     webgpu: webgpuBridge,
+    getRenderContext: () => (disposed || context.disposed ? null : context),
     activateWebGpu,
     deactivateWebGpu,
     getActiveBackend,

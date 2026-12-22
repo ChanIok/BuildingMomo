@@ -18,7 +18,7 @@ export function useAiHistory() {
 
   async function clear() {
     if (busy.value) return false
-    const release = acquireAiExecution()
+    const release = acquireAiExecution(undefined, { exclusive: true })
     try {
       await repository.clear()
       external.resetHistory()

@@ -23,7 +23,7 @@ Worker 不接收 API Key、Pinia Store 或渲染器对象，不降级到主线�
 - [mcp.ts](mcp.ts) 只适配协议、工具说明、输入校验、文本与图片返回；支持 `2026-07-28` 及 `2025-11-25`、`2025-06-18`、`2025-03-26` 的无传输会话 HTTP 模式。新协议显式校验请求元数据与头部一致性，旧协议支持 `initialize`，不分配 `Mcp-Session-Id`。取消绑定原生 HTTP 请求编号，不按可能跨客户端重复的 JSON-RPC id 取消其他任务。
 - [externalWorkbench.ts](externalWorkbench.ts) 通过 `Conversation.external` 标识外部执行上下文，复用原 IndexedDB 和正式事务。内部聊天列表不显示这些上下文。工具调用不伪造助手消息，也不产生模型请求记录；只有用户核对不确定编辑时保留确认消息。
 - `execute_js({code,contextId?})` 首次省略编号时创建独立上下文；后续显式携带。默认方案在创建时固定，显式方案参数仍沿用现有宿主能力。未知、已删除或内置聊天的编号不回退到其他上下文。
-- [execution.ts](execution.ts) 共用变量、图片及执行结果的保存边界。[executionGate.ts](executionGate.ts) 让内置 runner 和外部调用共用一个执行槽，不同时借用渲染器或交错执行脚本；用户手动编辑不受锁定。
+- [execution.ts](execution.ts) 共用变量、图片及执行结果的保存边界。[executionGate.ts](executionGate.ts) 按 `contextId` 隔离并发执行槽：内置对话与多个外部 MCP 会话可并行操作各自方案，同一 `contextId` 重入仍返回 `busy`，清空全部历史等破坏性操作使用全局独占屏障；用户手动编辑不受锁定。
 - [useExternalAi.ts](../../composables/ai/useExternalAi.ts) 在应用级持有服务，关闭侧栏不终止任务。页面刷新或导航会停用原生服务，旧回执不进入新页面。开启偏好和端口保存在本机；启动鉴权、方案恢复和 WebView2 握手完成后按偏好启动，运行状态以原生回执为准。
 - [SidebarExternalAI.vue](../../components/ai/SidebarExternalAI.vue) 展示连接、上下文、脚本回执和图片，提供停止、删除及人工核对入口。客户端只需本地 MCP 地址，不使用连接令牌；端口保存在网站设置中。
 
@@ -55,35 +55,35 @@ await api.render([{ items: vars.selected, label: '选区' }])
 
 通用工作原则放在系统提示，接口契约与示例放在工具说明，整理方法放在按需指南，三者各述其职。基础 API 契约与可执行示例直接由 `tools.ts` 的 `execute_js.description` 随工具声明发送，计入工具上下文预算，不再先执行帮助调用，也不在系统提示词中重复整份说明。`api.help(topic)` 只读取较长的场景指南，例如 `console.log(await api.help("guide:organization"))`。
 
-| API                                  | 职责                                                          |
-| ------------------------------------ | ------------------------------------------------------------- |
-| `api.schemes()`                      | 已加载方案的 `{id,name,active,source,itemCount}` 目录         |
-| `api.createScheme(name?)`            | 新建本地空方案并立即切为前台激活标签                          |
-| `api.switchScheme(schemeId)`         | 切换前台激活标签到指定已加载方案（供 3D 场景截图等）          |
-| `api.items(schemeId?)`               | 读取可见、未锁定家具的完整快照到执行环境                      |
-| `api.selection(schemeId?)`           | 捕获调用时的精确选区；空选区就是空数组                        |
-| `api.structure(schemeId?)`           | 现有分组元信息（含 `originInstanceId`）和分类树，包含空分类   |
-| `api.refresh(items)`                 | 保持成员及顺序，重新取得当前家具数据                          |
-| `api.camera()`                       | 纯数据读取当前 3D 视口相机状态，不截图                        |
-| `api.render(panels, layout?)`        | 唯一出图入口：多视角场景、目录/场景图册或当前实景视口合图     |
-| `api.categories()`                   | 背包家具分类树（含子分类累计数量）                            |
-| `api.catalog(filter)`                | 按名称、分类、gameId 与分页查询目录，含染色与规则信息         |
-| `api.buildArea()`                    | 世界空间可建造多边形、Z 范围与单组上限                        |
-| `api.validate(schemeId?, options?)`  | 实时校验越界、缩放、染色、重复及可选的旋转/50组上限           |
-| `api.load(target?, options?)`        | 计算方案或候选列表的总负载与 40×40×4 层 5×5 局部区块负载      |
-| `api.edit(items)`                    | 把改过字段（含染色）的家具数组写回场景，一次调用一笔事务      |
-| `api.place(items, schemeId?)`        | 按 gameId 与世界坐标新增家具（支持染色/组合预设），返回新引用 |
-| `api.remove(items)`                  | 删除给定家具数组，一次调用一笔正式事务                        |
-| `api.rotate(items, options)`         | 围绕世界坐标 Pivot 做视觉角度组合旋转                         |
-| `api.translate(items, options)`      | 按世界厘米做组合平移                                          |
-| `api.scale(items, options)`          | 围绕世界坐标 Pivot 做视觉轴组合缩放                           |
-| `api.duplicate(items, options)`      | 按世界坐标偏移复制家具并返回新引用                            |
-| `api.organize(groups, collections?)` | 用家具数组创建分类、重新编组（支持指定组原点），一笔正式事务  |
-| `api.history({id?,offset?,limit?})`  | 当前会话的执行记录目录或完整 JSON 分段读取（字符偏移）        |
-| `api.showImage(imageId)`             | 重新展示本对话的历史原图                                      |
-| `api.math.*`                         | 共享坐标、统计和保守几何计算；其他计算使用普通 JS             |
+| API                                  | 职责                                                                     |
+| ------------------------------------ | ------------------------------------------------------------------------ |
+| `api.schemes()`                      | 已加载方案的 `{id,name,active,source,itemCount}` 目录                    |
+| `api.createScheme(name?, options?)`  | 新建本地空方案；默认切为前台激活标签，传 `{activate:false}` 后台静默创建 |
+| `api.switchScheme(schemeId)`         | 切换前台激活标签到指定已加载方案（供实景 viewport 截图等）               |
+| `api.items(schemeId?)`               | 读取可见、未锁定家具的完整快照到执行环境                                 |
+| `api.selection(schemeId?)`           | 捕获调用时的精确选区；空选区就是空数组                                   |
+| `api.structure(schemeId?)`           | 现有分组元信息（含 `originInstanceId`）和分类树，包含空分类              |
+| `api.refresh(items)`                 | 保持成员及顺序，重新取得当前家具数据                                     |
+| `api.camera()`                       | 纯数据读取当前 3D 视口相机状态，不截图                                   |
+| `api.render(panels, layout?)`        | 唯一出图入口：多视角场景、目录/场景图册或当前实景视口合图                |
+| `api.categories()`                   | 背包家具分类树（含子分类累计数量）                                       |
+| `api.catalog(filter)`                | 按名称、分类、gameId 与分页查询目录，含染色与规则信息                    |
+| `api.buildArea()`                    | 世界空间可建造多边形、Z 范围与单组上限                                   |
+| `api.validate(schemeId?, options?)`  | 实时校验越界、缩放、染色、重复及可选的旋转/50组上限                      |
+| `api.load(target?, options?)`        | 计算方案或候选列表的总负载与 40×40×4 层 5×5 局部区块负载                 |
+| `api.edit(items)`                    | 把改过字段（含染色）的家具数组写回场景，一次调用一笔事务                 |
+| `api.place(items, schemeId?)`        | 按 gameId 与世界坐标新增家具（支持染色/组合预设），返回新引用            |
+| `api.remove(items)`                  | 删除给定家具数组，一次调用一笔正式事务                                   |
+| `api.rotate(items, options)`         | 围绕世界坐标 Pivot 做视觉角度组合旋转                                    |
+| `api.translate(items, options)`      | 按世界厘米做组合平移                                                     |
+| `api.scale(items, options)`          | 围绕世界坐标 Pivot 做视觉轴组合缩放                                      |
+| `api.duplicate(items, options)`      | 按世界坐标偏移复制家具并返回新引用                                       |
+| `api.organize(groups, collections?)` | 用家具数组创建分类、重新编组（支持指定组原点），一笔正式事务             |
+| `api.history({id?,offset?,limit?})`  | 当前会话的执行记录目录或完整 JSON 分段读取（字符偏移）                   |
+| `api.showImage(imageId)`             | 重新展示本对话的历史原图                                                 |
+| `api.math.*`                         | 共享坐标、统计和保守几何计算；其他计算使用普通 JS                        |
 
-省略方案 ID 时使用本轮用户消息开始时固定的默认方案；切换标签不改变默认目标。`api.camera()` 与 `kind: "viewport"` 面板是例外，始终读取调用时当前打开的 3D 视口。显式方案 ID 可读取和编辑后台方案。渲染和一次编组的成员必须来自同一方案。场景图借用目标方案已打开的模型视口，不能在后台任意加载模型；图册可直接读取后台方案或目录 `gameIds`，不自动切换用户视口。
+省略方案 ID 时使用本轮用户消息开始时固定的默认方案；切换标签不改变默认目标。`api.camera()` 与 `kind: "viewport"` 面板是例外，始终读取调用时当前打开的 3D 视口。显式方案 ID 可读取、编辑并离屏渲染任意后台方案；`kind: "scene"` 通过共享资产的离屏方案池渲染（支持 `schemeId` 整套方案渲染与多方案合图），不切换用户视口，并支持 `lights`、`shadows`、`ao`、`lightingMode`、`todMinute`、`moundGrass`、`background` 控制项。图册同样可直接读取后台方案或目录 `gameIds`。
 
 读取不强制分页、不自动输出全量家具。执行输出过大时，完整结果保存在执行记录中，请求投影提供标记预览和 recordId，模型可通过 `api.history` 回查；这不截断 Worker 内的数据。历史查询不是重新执行。图片使用 Blob 附件，脚本不用处理 Base64。
 
@@ -93,7 +93,7 @@ await api.render([{ items: vars.selected, label: '选区' }])
 
 ## 多面板一次合图
 
-每个面板传入 `{items,label,kind?,camera?,focus?,width?,height?,color?,labels?,layout?}`。默认为场景图，`focus` 只控制取景，必须是 `items` 的子集。所有面板来自同一方案。
+每个面板传入 `{items?,schemeId?,label,kind?,camera?,focus?,width?,height?,color?,labels?,layout?,lights?,shadows?,ao?,lightingMode?,todMinute?,moundGrass?,background?}`。默认为场景图（`items` 或 `schemeId` 至少传其一），`focus` 只控制取景，必须是目标家具的子集；不同面板可分别指向不同方案进行跨方案对比。光影选项与离屏池说明见 `api.help("render")`。
 
 分析外观、建筑结构、组合用途和空间关系时，通过图片建立认识，围绕待判断的问题组织互补的整体、局部、拆分或多视角观察。观察范围、视角和数量由任务决定，不限制面板数量；省略外层布局时由宿主自动排版。
 

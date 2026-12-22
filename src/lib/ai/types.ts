@@ -8,6 +8,7 @@ import type {
   CallWarning,
 } from 'ai'
 import type { AiProvider, AiReasoning } from './connection'
+import type { SceneRenderControls } from '@/lib/sceneAnalysis/images'
 
 export interface ImageReference {
   id: string
@@ -292,8 +293,9 @@ export interface SchemeLoadOptions {
   topCells?: number
   topSpecies?: number
 }
-export interface RenderPanel {
+export interface RenderPanel extends SceneRenderControls {
   label: string
+  schemeId?: string
   members?: string[]
   gameIds?: number[]
   kind: 'scene' | 'atlas' | 'viewport'
@@ -312,10 +314,13 @@ export interface SchemeSummary {
   source: 'local' | 'cloud'
   itemCount: number
 }
+export interface CreateSchemeOptions {
+  activate?: boolean
+}
 export interface EditorHost {
   context(): { schemeId: string | null; title?: string }
   schemes(): SchemeSummary[]
-  createScheme(name?: string): Promise<SchemeSummary>
+  createScheme(name?: string, options?: CreateSchemeOptions): Promise<SchemeSummary>
   switchScheme(schemeId: string): Promise<SchemeSummary>
   revision(schemeId: string): string
   selection(schemeId: string): string[]

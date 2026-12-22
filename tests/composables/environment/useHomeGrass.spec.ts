@@ -29,15 +29,19 @@ import {
 import {
   HOME_GRASS_DISTANCE_CONFIGS,
   HOME_GRASS_URL,
+  acquireSharedHomeGrassAsset,
   buildDataArrayTextureFromSlices,
   buildGrassItemWorldMatrix,
+  buildGrassItemWorldMatrixInto,
   buildMoundInstanceMatrix,
   buildMoundInstanceMatrix3x4,
+  buildOffscreenSchemeMoundPayload,
   createGrassItemInfoCache,
   decodeMoundPatchBuffer,
   generateCoveragePreservingMipChain,
   inflateDeflateRaw,
   rasterizeTerrainFlattenMask,
+  releaseSharedHomeGrassAsset,
   useHomeGrass,
   type GrassFlattenItemInfo,
   type HomeGrassExtras,
@@ -47,7 +51,7 @@ import {
   SCALE_RENDER_COMPENSATION_X_GAME_IDS,
   applyScaleRenderCompensationToPositionInPlace,
 } from '@/lib/transform/scaleRenderCompensation'
-import type { HomeGrassDistancePreference } from '@/stores/settingsStore'
+import type { HomeGrassDistancePreference, MaterialAssetProfile } from '@/stores/settingsStore'
 import type { AppItem } from '@/types/editor'
 import type { ShadingQuality } from '@nuan5-pro/render'
 import { makeAppItem } from '../../fixtures/item'
@@ -228,7 +232,7 @@ void main() {
 
 async function flushAsync() {
   await nextTick()
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 10; i++) {
     await Promise.resolve()
   }
   await nextTick()
@@ -250,8 +254,8 @@ afterEach(() => {
 })
 
 describe('home grass flower-mound pure helpers (v2)', () => {
-  it('uses the v9 cache-busted native grass asset URL', () => {
-    expect(HOME_GRASS_URL).toContain('home-grass.glb?v=9')
+  it('uses the v10 cache-busted native grass asset URL', () => {
+    expect(HOME_GRASS_URL).toContain('home-grass.glb?v=10')
   })
 
   it('builds alpha-weighted linear RGB + coverage-preserving mipmaps without background bleed', () => {
@@ -2316,6 +2320,7 @@ describe('useHomeGrass composable lifecycle', () => {
       extentXY?: number
       cellStepCm?: number
       withFlowerMound?: boolean
+      withGrassMound?: boolean
       withFlowerMap?: boolean
       onMipCanvasDraw?: (...args: unknown[]) => void
     } = {}
@@ -2350,6 +2355,19 @@ describe('useHomeGrass composable lifecycle', () => {
             x: 0,
             y: 0,
             z: 10,
+            quat: new Quaternion(),
+            scaleXYByte: 109,
+            scaleZByte: 109,
+            kindIndex: 0,
+          },
+        ])
+      : null
+    const grassPatchBuf = options.withGrassMound
+      ? packMoundRecordsV2([
+          {
+            x: 0,
+            y: 0,
+            z: 12,
             quat: new Quaternion(),
             scaleXYByte: 109,
             scaleZByte: 109,
@@ -2430,7 +2448,7 @@ describe('useHomeGrass composable lifecycle', () => {
         },
       ],
       moundPatches: options.withFlowerMound ? { '2001': { bufferView: 4, count: 1 } } : {},
-      grassMoundPatches: {},
+      grassMoundPatches: options.withGrassMound ? { '2002': { bufferView: 5, count: 1 } } : {},
       terrainField: {
         width: fieldW,
         height: fieldH,
@@ -2510,6 +2528,7 @@ describe('useHomeGrass composable lifecycle', () => {
             if (index === 2) return paramsBuf
             if (index === 3) return terrainBytes.buffer
             if (index === 4 && flowerPatchBuf) return flowerPatchBuf
+            if (index === 5 && grassPatchBuf) return grassPatchBuf
           }
           if (type === 'texture') return tex
           throw new Error(`Unexpected ${type}:${index}`)
@@ -2819,5 +2838,187 @@ describe('useHomeGrass composable lifecycle', () => {
       vi.useRealTimers()
       scope.stop()
     }
+  })
+
+  it('shares a single home-grass.glb fetch between foreground useHomeGrass and acquireSharedHomeGrassAsset and builds flattened offscreen mound payloads', async () => {
+    setupNativeTerrainGrassFixture({
+      fieldSize: 16,
+      extentXY: 800,
+      cellStepCm: 100,
+      withFlowerMound: true,
+      withGrassMound: true,
+    })
+
+    const fetchSpy = vi.mocked(globalThis.fetch)
+    const moundA = makeAppItem({ internalId: 'mound-a', gameId: 2001, x: -300, y: 0, z: 0 })
+    const moundB = makeAppItem({ internalId: 'mound-b', gameId: 2001, x: 400, y: 0, z: 0 })
+    const grassMound = makeAppItem({
+      internalId: 'grass-mound-1',
+      gameId: 2002,
+      x: 0,
+      y: 400,
+      z: 0,
+    })
+    const coveringChair = makeAppItem({
+      internalId: 'chair-cover',
+      gameId: 1001,
+      x: -300,
+      y: 0,
+      z: 0,
+    })
+
+    // Verify buildGrassItemWorldMatrixInto matches buildGrassItemWorldMatrix bit-for-bit.
+    const scratch = new Matrix4()
+    const info: GrassFlattenItemInfo = { size: [120, 120, 60] }
+    const expectedMat = buildGrassItemWorldMatrix(moundA, true, info)
+    expect(buildGrassItemWorldMatrixInto(moundA, scratch, true, info)).toBe(scratch)
+    expect(Array.from(scratch.elements)).toEqual(Array.from(expectedMat.elements))
+
+    const items = ref<readonly AppItem[]>([moundA, moundB])
+    const scope = effectScope()
+    const fg = scope.run(() =>
+      useHomeGrass({
+        enabled: ref(true),
+        shadingQuality: ref<ShadingQuality>('original'),
+        antialias: ref(true),
+        items,
+        terrainEnabled: ref(true),
+        webgpuActive: ref(true),
+        invalidate: vi.fn(),
+      })
+    )!
+
+    try {
+      await vi.waitFor(() => {
+        expect(fg.webgpuGrassPayload.value?.moundBatches?.[0]?.instanceCount).toBe(2)
+      })
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+
+      // Acquiring the shared asset reuses the exact same parsed GLB without a second fetch.
+      const shared = await acquireSharedHomeGrassAsset()
+      expect(shared).not.toBeNull()
+      expect(shared!.hasMoundPatches).toBe(true)
+      expect(shared!.kernels).toBe(fg.webgpuGrassPayload.value!.kernels)
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+
+      // Build offscreen mound-only payload for another scheme where coveringChair overlaps moundA.
+      const offscreenPayload = buildOffscreenSchemeMoundPayload(
+        shared!,
+        [moundA, moundB, grassMound, coveringChair],
+        (gameId) => ({
+          size: (gameId === 2001 || gameId === 2002 ? [120, 120, 60] : [160, 160, 80]) as [
+            number,
+            number,
+            number,
+          ],
+        })
+      )
+      expect(offscreenPayload.terrainEnabled).toBe(false)
+      expect(offscreenPayload.terrainField).toBeNull()
+      expect(offscreenPayload.grassLods).toEqual([])
+      expect(offscreenPayload.kernels).toBe(shared!.kernels)
+      expect(offscreenPayload.moundBatches).toHaveLength(2)
+
+      const flowerBatch = offscreenPayload.moundBatches!.find((b) => b.id === 'flower-mound-0')
+      const grassBatch = offscreenPayload.moundBatches!.find((b) => b.id === 'grass-mound-lod-0')
+      expect(flowerBatch?.geometry).toBe(fg.webgpuGrassPayload.value!.moundBatches![0]!.geometry)
+      // moundA's tuft is culled by coveringChair; moundB's tuft remains visible.
+      expect(flowerBatch?.instanceCount).toBe(1)
+      expect(flowerBatch?.visible).toBe(true)
+      // Grass mound batch uses the shared grass LOD geometry and stays visible.
+      expect(grassBatch?.geometry).toBe(fg.webgpuGrassPayload.value!.grassLods[0]!.geometry)
+      expect(grassBatch?.instanceCount).toBe(1)
+      expect(grassBatch?.visible).toBe(true)
+    } finally {
+      scope.stop()
+      releaseSharedHomeGrassAsset()
+    }
+  })
+
+  it('switches home-grass tier on materialProfile change, falls back on 404, closes old ImageBitmaps, and keys shared leases by profile', async () => {
+    class MockImageBitmap {
+      close = vi.fn()
+    }
+    vi.stubGlobal('ImageBitmap', MockImageBitmap)
+
+    const bitmapsByTier: MockImageBitmap[] = []
+    const buildFixtureForCall = () => {
+      const bitmap = new MockImageBitmap()
+      bitmapsByTier.push(bitmap)
+      setupNativeTerrainGrassFixture({
+        fieldSize: 8,
+        extentXY: 400,
+        cellStepCm: 50,
+        withFlowerMound: true,
+      })
+      // Attach ImageBitmap to the prototype flower texture returned by parseAsync so disposal closes it.
+      const prevParse = mocks.parseAsync.getMockImplementation()
+      mocks.parseAsync.mockImplementation(async (bytes, path) => {
+        const result = await prevParse!(bytes, path)
+        result.scene.traverse((node: unknown) => {
+          if (node instanceof Mesh && node.material instanceof MeshStandardMaterial) {
+            node.material.map = new Texture(bitmap as unknown as HTMLImageElement)
+          }
+        })
+        return result
+      })
+    }
+
+    buildFixtureForCall()
+    const lowUrl = HOME_GRASS_URL.replace('home-grass.glb', 'home-grass-low.glb')
+    const liteUrl = HOME_GRASS_URL.replace('home-grass.glb', 'home-grass-lite.glb')
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === lowUrl) {
+        return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const materialProfile = ref<MaterialAssetProfile>('full')
+    const moundA = makeAppItem({ internalId: 'mound-a', gameId: 2001, x: 0, y: 0, z: 0 })
+    const scope = effectScope()
+    const fg = scope.run(() =>
+      useHomeGrass({
+        enabled: ref(true),
+        shadingQuality: ref<ShadingQuality>('original'),
+        antialias: ref(true),
+        items: ref<readonly AppItem[]>([moundA]),
+        terrainEnabled: ref(true),
+        materialProfile,
+        webgpuActive: ref(true),
+        invalidate: vi.fn(),
+      })
+    )!
+
+    try {
+      await vi.waitFor(() => {
+        expect(fg.webgpuGrassPayload.value?.moundBatches?.[0]?.instanceCount).toBe(1)
+      })
+      expect(fetchMock).toHaveBeenCalledWith(HOME_GRASS_URL, expect.any(Object))
+      expect(bitmapsByTier[0]!.close).not.toHaveBeenCalled()
+
+      // Switch to low profile: old full profile asset + ImageBitmap is disposed, -low 404s -> falls back to -lite.
+      buildFixtureForCall()
+      vi.stubGlobal('fetch', fetchMock)
+      materialProfile.value = 'low'
+
+      await vi.waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledWith(liteUrl, expect.any(Object))
+        expect(fg.webgpuGrassPayload.value?.moundBatches?.[0]?.instanceCount).toBe(1)
+      })
+      expect(fetchMock).toHaveBeenCalledWith(lowUrl, expect.any(Object))
+      expect(bitmapsByTier[0]!.close).toHaveBeenCalledTimes(1)
+
+      // Acquiring the shared asset for 'low' reuses the active 'low' singleton with zero extra fetches.
+      const callsBefore = fetchMock.mock.calls.length
+      const sharedLow = await acquireSharedHomeGrassAsset(undefined, 'low')
+      expect(sharedLow).not.toBeNull()
+      expect(fetchMock.mock.calls.length).toBe(callsBefore)
+    } finally {
+      scope.stop()
+      releaseSharedHomeGrassAsset()
+    }
+    expect(bitmapsByTier[1]!.close).toHaveBeenCalledTimes(1)
   })
 })
