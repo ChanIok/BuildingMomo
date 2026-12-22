@@ -7,19 +7,30 @@ interface FakeLockWaiter {
   callback: (lock: Lock | null) => void | Promise<void>
   resolveRequest: (value: unknown) => void
   rejectRequest: (reason?: unknown) => void
+  cleanupAbort?: () => void
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('The lock request was aborted.', 'AbortError')
+  }
+  const err = new Error('The lock request was aborted.')
+  err.name = 'AbortError'
+  return err
 }
 
 export function createFakeLockManager(): Pick<LockManager, 'request'> {
-  const held = new Map<string, boolean>()
+  const held = new Set<string>()
   const queues = new Map<string, FakeLockWaiter[]>()
 
   function dispatchNext(name: string) {
-    if (held.get(name)) return
+    if (held.has(name)) return
     const queue = queues.get(name)
     const next = queue?.shift()
     if (!next) return
 
-    held.set(name, true)
+    next.cleanupAbort?.()
+    held.add(name)
     const lock = { name, mode: 'exclusive' } as Lock
     Promise.resolve()
       .then(() => next.callback(lock))
@@ -45,7 +56,11 @@ export function createFakeLockManager(): Pick<LockManager, 'request'> {
         lock: Lock | null
       ) => void | Promise<void>
 
-      if (options.ifAvailable && held.get(name)) {
+      if (options.signal?.aborted) {
+        return Promise.reject(createAbortError())
+      }
+
+      if (options.ifAvailable && held.has(name)) {
         return Promise.resolve().then(() => callback(null))
       }
 
@@ -55,7 +70,22 @@ export function createFakeLockManager(): Pick<LockManager, 'request'> {
           queue = []
           queues.set(name, queue)
         }
-        queue.push({ callback, resolveRequest, rejectRequest })
+
+        const waiter: FakeLockWaiter = { callback, resolveRequest, rejectRequest }
+        if (options.signal) {
+          const signal = options.signal
+          const onAbort = () => {
+            const idx = queue!.indexOf(waiter)
+            if (idx === -1) return
+            queue!.splice(idx, 1)
+            signal.removeEventListener('abort', onAbort)
+            rejectRequest(createAbortError())
+          }
+          waiter.cleanupAbort = () => signal.removeEventListener('abort', onAbort)
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
+
+        queue.push(waiter)
         dispatchNext(name)
       })
     },

@@ -1,13 +1,15 @@
 import { createGroupState } from '@/lib/scheme/groupState'
-import { ref, readonly, shallowRef, toRaw, watch, onUnmounted, computed } from 'vue'
+import { ref, shallowRef, toRaw, watch, watchEffect, onUnmounted, computed } from 'vue'
 import {
-  bindWorkspaceTabStateHost,
-  isAutoSavePausedByOtherTab,
+  bindWorkspaceTakeoverHandler,
+  isHydratingWorkspace,
   isTakingOverAutoSave,
-  requestWorkspaceAutoSaveTakeover,
-  syncWorkspaceTabStateHost,
-  unbindWorkspaceTabStateHost,
+  setWorkspaceHydrating,
+  setWorkspaceTabPaused,
+  setWorkspaceTabTakingOver,
+  unbindWorkspaceTakeoverHandler,
 } from './workspaceTabState'
+import { useCloudSchemeSync } from './useCloudSchemeSync'
 import { useDebounceFn } from '@vueuse/core'
 import { loadWorkspaceSnapshotCandidates } from '@/lib/persistence/workspaceSnapshotStore'
 import {
@@ -46,10 +48,8 @@ const SESSION_MARKER_KEY = 'has_unsaved_session'
 
 const MULTI_TAB_DIALOG_CATEGORY = 'workspace-multi-tab'
 
-export { isAutoSavePausedByOtherTab, isTakingOverAutoSave, requestWorkspaceAutoSaveTakeover }
-
 export interface UseWorkspaceWorkerOptions {
-  tabLock?: WorkspaceTabLockOptions
+  tabLock?: Omit<WorkspaceTabLockOptions, 'onBeforeYield' | 'onYielded' | 'onSuspend'>
 }
 
 export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
@@ -67,32 +67,33 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
   let preserveCorruptSnapshot = false
 
   // --- 多标签页单写者状态 ---
-  const hostToken = Symbol('workspace-worker-host')
   const localOwnershipState = ref<WorkspaceTabOwnershipState>('owner')
-  const localTakingOver = ref(false)
-  const localAutoSavePaused = computed(
-    () => settingsStore.settings.enableAutoSave && localOwnershipState.value === 'paused'
-  )
   let tabLockManaged = false
   let tabLock: WorkspaceTabLock | null = null
   let lastRestoredUpdatedAt = 0
-  let workspaceVersionAtHydrate = editorStore.workspaceVersion
-  let tabCountAtHydrate = tabStore.tabs.length
   let hasEditedWhilePaused = false
 
-  function syncSharedMultiTabState() {
-    syncWorkspaceTabStateHost(hostToken, localAutoSavePaused.value, localTakingOver.value)
-  }
-
-  bindWorkspaceTabStateHost(hostToken, () => requestTakeover())
-  syncSharedMultiTabState()
+  watchEffect(
+    () => {
+      setWorkspaceTabPaused(
+        settingsStore.settings.enableAutoSave && localOwnershipState.value === 'paused'
+      )
+    },
+    { flush: 'sync' }
+  )
 
   const hasWorkspaceContent = () => tabStore.tabs.length > 0 || editorStore.schemes.length > 0
 
   // 辅助：更新会话标记 (Local Storage)
   // 启动时用于快路径：有标记才读取 IndexedDB，无标记则跳过以加快首屏。
+  // 次标签页或关闭自动保存的标签页绝不能覆写或清除主标签页的会话标记。
   const updateSessionMarker = () => {
-    if (localAutoSavePaused.value) return
+    if (!(
+      (!tabLockManaged || localOwnershipState.value === 'owner') &&
+      settingsStore.settings.enableAutoSave
+    )) {
+      return
+    }
     if (preserveCorruptSnapshot && !hasWorkspaceContent()) return
     const hasTabs = tabStore.tabs.length > 0
     if (hasTabs) {
@@ -348,10 +349,7 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
     const s = settingsStore.settings
     const observedExternalValidationVersion = validationStore.externalWriteVersion
     const effectiveAutoSave =
-      !preserveCorruptSnapshot &&
-      !localAutoSavePaused.value &&
-      (!tabLockManaged || localOwnershipState.value === 'owner') &&
-      s.enableAutoSave
+      !preserveCorruptSnapshot && localOwnershipState.value === 'owner' && s.enableAutoSave
     try {
       // 1. 发送命令：更新设置
       const result = await workerApi.updateSettings({
@@ -418,6 +416,7 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
 
   const cleanupFns: (() => void)[] = []
   const isMonitoring = ref(false)
+  let monitoringGen = 0
 
   // 计算属性：Worker 是否应该处于活跃状态
   const isWorkerActive = computed(
@@ -430,6 +429,7 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
   const isWorkerInitialized = ref(false)
 
   function stopMonitoring() {
+    monitoringGen += 1
     if (!isMonitoring.value) return
     cleanupFns.forEach((fn) => fn())
     cleanupFns.length = 0
@@ -440,6 +440,7 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
   async function startMonitoring() {
     if (isMonitoring.value) return
 
+    const gen = ++monitoringGen
     isMonitoring.value = true
 
     // 0. 确保 Worker 已初始化 (拥有数据副本)
@@ -448,13 +449,17 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
       try {
         const snapshot = createCurrentSnapshot()
         await workerApi.initWorkspace(snapshot)
+        if (!isMonitoring.value || gen !== monitoringGen) return
         isWorkerInitialized.value = true
         console.log('[Persistence] Worker initialized with current state')
       } catch (error) {
         console.error('[Persistence] Failed to initialize worker:', error)
+        if (!isMonitoring.value || gen !== monitoringGen) return
         // 初始化失败不应阻断后续监控，但可能会导致验证失效
       }
     }
+
+    if (!isMonitoring.value || gen !== monitoringGen) return
 
     // 1. 初始同步
     // 此时 Worker 已有 Snapshot，可以正确响应设置更新带来的验证请求
@@ -565,44 +570,69 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
     { deep: true }
   )
 
-  watch([localAutoSavePaused, localTakingOver], syncSharedMultiTabState)
-
-  // 暂停自动保存期间记录用户是否进行了本地编辑，供后续接管时决定自动重载还是覆盖确认。
+  // 非写者态（暂停或关闭自动保存期间）监听所有持久化字段改动，确保后续接管或重开自动保存时不会误判为未编辑。
   watch(
-    [
-      () => editorStore.workspaceVersion,
-      () => tabStore.tabs.map((tab) => `${tab.id}:${tab.title}:${tab.schemeId ?? ''}`).join('|'),
+    () => [
+      editorStore.workspaceVersion,
+      tabStore.tabs.map((tab) => `${tab.id}:${tab.title}:${tab.schemeId ?? ''}`).join('|'),
+      ...editorStore.schemes.flatMap((scheme) => [
+        scheme.id,
+        scheme.name.value,
+        scheme.filePath.value,
+        scheme.source.value,
+        scheme.cloudRoomCode.value,
+        scheme.hiddenGroupIds.value,
+        scheme.lockedGroupIds.value,
+        scheme.collectionTree.value,
+        scheme.hiddenCollectionIds.value,
+        scheme.lockedCollectionIds.value,
+      ]),
     ],
     () => {
-      if (isRestoring.value || localOwnershipState.value !== 'paused') return
-      hasEditedWhilePaused = true
-    }
+      if (isRestoring.value || isHydratingWorkspace.value) return
+      if (localOwnershipState.value !== 'owner') {
+        hasEditedWhilePaused = true
+      }
+    },
+    { flush: 'sync' }
   )
 
-  // 用户在设置中将自动保存从关闭切到开启（或反向关闭）时，同步协商或释放多标签页写入锁。
+  // 用户在设置中将自动保存从关闭切到开启（或反向关闭）时，同步协商或释放多标签页写入锁；
+  // 保留 hasEditedWhilePaused，确保重新开启时按 IDB 新旧安全重载或提示覆盖。
   watch(
     () => settingsStore.settings.enableAutoSave,
-    (enabled) => {
+    async (enabled) => {
       if (!tabLockManaged) return
-      if (enabled) {
-        if (localOwnershipState.value === 'idle') {
-          void acquireTabOwnership()
-        }
+      if (!enabled) {
+        tabLock?.release()
+        localOwnershipState.value = 'idle'
         return
       }
-      tabLock?.release()
-      localOwnershipState.value = 'idle'
-      hasEditedWhilePaused = false
-      syncSharedMultiTabState()
+      if (localOwnershipState.value === 'owner') return
+
+      const lock = ensureTabLock()
+      const res = await lock.tryAcquireInitial()
+      if (!settingsStore.settings.enableAutoSave) {
+        if (res === 'acquired') lock.release()
+        localOwnershipState.value = 'idle'
+        return
+      }
+
+      if (res === 'conflict') {
+        localOwnershipState.value = 'paused'
+        if (isMonitoring.value) await syncSettings()
+        void promptConflictTakeover()
+        return
+      }
+
+      const epoch = lock.getEpoch()
+      const outcome = await finalizeAcquiredOwnership(lock, epoch, 0, hasEditedWhilePaused)
+      if (!outcome.ok) return
+      if (outcome.reloaded) {
+        notification.success(t('notification.multiTab.takenOverReloaded'))
+      }
     }
   )
-
-  onUnmounted(() => {
-    stopMonitoring()
-    tabLock?.dispose()
-    tabLock = null
-    unbindWorkspaceTabStateHost(hostToken)
-  })
 
   const isValidSnapshot = (value: unknown): value is WorkspaceSnapshot => {
     if (!value || typeof value !== 'object') return false
@@ -620,53 +650,77 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
   }
 
   const hydrate = (snapshot: WorkspaceSnapshot) => {
-    const restoredSchemes: HomeScheme[] = snapshot.editor.schemes.map((s) => {
-      // 计算最大的 InstanceID 和 GroupID
-      let maxInstId = 999
-      let maxGrpId = 0
-      for (const item of s.items) {
-        if (!item || typeof item !== 'object') {
-          throw new Error(`Invalid item in scheme ${s.id}`)
+    const hadExistingSchemes = editorStore.schemes.length > 0
+    setWorkspaceHydrating(true)
+    try {
+      const prevSchemeIds = hadExistingSchemes
+        ? new Set(editorStore.schemes.map((s) => s.id))
+        : null
+      const prevTabIds = hadExistingSchemes ? new Set(tabStore.tabs.map((t) => t.id)) : null
+      const cloudSync = hadExistingSchemes ? useCloudSchemeSync() : null
+      if (hadExistingSchemes) {
+        cloudSync!.disconnect(false)
+      }
+      const recoverySchemes = prevSchemeIds
+        ? editorStore.schemes.filter((s) => !prevSchemeIds.has(s.id))
+        : []
+      const recoveryTabs = prevTabIds ? tabStore.tabs.filter((t) => !prevTabIds.has(t.id)) : []
+
+      const restoredSchemes: HomeScheme[] = snapshot.editor.schemes.map((s) => {
+        // 计算最大的 InstanceID 和 GroupID
+        let maxInstId = 999
+        let maxGrpId = 0
+        for (const item of s.items) {
+          if (!item || typeof item !== 'object') {
+            throw new Error(`Invalid item in scheme ${s.id}`)
+          }
+          if (item.instanceId > maxInstId) maxInstId = item.instanceId
+          if (item.groupId > maxGrpId) maxGrpId = item.groupId
         }
-        if (item.instanceId > maxInstId) maxInstId = item.instanceId
-        if (item.groupId > maxGrpId) maxGrpId = item.groupId
+
+        return {
+          id: s.id,
+          name: ref(s.name),
+          filePath: ref(s.filePath),
+          lastModified: ref(s.lastModified),
+          source: ref(s.source || 'local'),
+          cloudRoomCode: ref(s.cloudRoomCode),
+          items: shallowRef(s.items),
+          selectedItemIds: shallowRef(new Set(s.selectedItemIds)),
+          maxInstanceId: ref(maxInstId),
+          maxGroupId: ref(maxGrpId),
+          currentViewConfig: ref(s.currentViewConfig),
+          viewState: ref(s.viewState),
+          ...createGroupState(s, s),
+          groupOrigins: shallowRef(
+            s.groupOrigins instanceof Map ? s.groupOrigins : new Map(s.groupOrigins || [])
+          ), // 向后兼容：支持旧版本的数组格式
+          history: shallowRef(undefined),
+        }
+      })
+
+      editorStore.schemes = [...restoredSchemes, ...recoverySchemes]
+      resetSyncedState()
+
+      tabStore.tabs = [...snapshot.tab.tabs, ...recoveryTabs]
+      tabStore.activeTabId = snapshot.tab.activeTabId
+      if (hadExistingSchemes) {
+        editorStore.triggerSceneUpdate()
+      }
+      editorStore.triggerSelectionUpdate()
+
+      lastRestoredUpdatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0
+      hasEditedWhilePaused = false
+
+      if (hadExistingSchemes) {
+        void cloudSync!.syncCloudConnectionToActiveScheme()
       }
 
-      return {
-        id: s.id,
-        name: ref(s.name),
-        filePath: ref(s.filePath),
-        lastModified: ref(s.lastModified),
-        source: ref(s.source || 'local'),
-        cloudRoomCode: ref(s.cloudRoomCode),
-        items: shallowRef(s.items),
-        selectedItemIds: shallowRef(new Set(s.selectedItemIds)),
-        maxInstanceId: ref(maxInstId),
-        maxGroupId: ref(maxGrpId),
-        currentViewConfig: ref(s.currentViewConfig),
-        viewState: ref(s.viewState),
-        ...createGroupState(s, s),
-        groupOrigins: shallowRef(
-          s.groupOrigins instanceof Map ? s.groupOrigins : new Map(s.groupOrigins || [])
-        ), // 向后兼容：支持旧版本的数组格式
-        history: shallowRef(undefined),
-      }
-    })
-
-    editorStore.schemes = restoredSchemes
-    resetSyncedState()
-
-    tabStore.tabs = snapshot.tab.tabs
-    tabStore.activeTabId = snapshot.tab.activeTabId
-    editorStore.triggerSelectionUpdate()
-
-    lastRestoredUpdatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0
-    hasEditedWhilePaused = false
-    workspaceVersionAtHydrate = editorStore.workspaceVersion
-    tabCountAtHydrate = tabStore.tabs.length
-
-    // 恢复完成后，确认一下标记状态 (防止极端情况下的不一致)
-    updateSessionMarker()
+      // 恢复完成后，确认一下标记状态 (防止极端情况下的不一致)
+      updateSessionMarker()
+    } finally {
+      setWorkspaceHydrating(false)
+    }
   }
 
   async function findLatestValidSnapshot(): Promise<WorkspaceSnapshot | null> {
@@ -685,137 +739,235 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
 
   function ensureTabLock(): WorkspaceTabLock {
     if (tabLock) return tabLock
+    let yieldSettingsSynced = false
     tabLock = createWorkspaceTabLock({
       ...options.tabLock,
       onBeforeYield: async () => {
-        if (isMonitoring.value && !preserveCorruptSnapshot) {
-          if (
-            contentPending ||
-            immediatePending ||
-            pendingViewStates.size > 0 ||
-            pendingSelectionStates.size > 0
-          ) {
-            await syncWorkspace()
-          }
-          await workerApi.flushSave?.()
-        }
-        lastRestoredUpdatedAt = Math.max(lastRestoredUpdatedAt, Date.now())
-        hasEditedWhilePaused = false
+        yieldSettingsSynced = false
+        const wasConfirmedOwner = localOwnershipState.value === 'owner'
+        const flushPromise = wasConfirmedOwner
+          ? (async () => {
+              if (!isMonitoring.value || preserveCorruptSnapshot) return null
+              await syncWorkspace()
+              return await workerApi.flushSave()
+            })()
+          : null
+
+        // 若此前已是确认写者，发起最终刷盘后立刻切入 paused 并清空脏标志，使刷盘期间的新编辑立即可感知；
+        // 若尚在接管初始化途中被第三方抢占（!wasConfirmedOwner），绝不刷出未对齐快照，也保留原有脏标志。
         localOwnershipState.value = 'paused'
-        syncSharedMultiTabState()
+        if (wasConfirmedOwner) {
+          hasEditedWhilePaused = false
+        }
+
+        const flushRes = await flushPromise
+        if (flushRes?.ok && flushRes.updatedAt !== null) {
+          lastRestoredUpdatedAt = Math.max(lastRestoredUpdatedAt, flushRes.updatedAt)
+        }
         if (isMonitoring.value) {
           await syncSettings()
+          yieldSettingsSynced = true
         }
       },
       onYielded: () => {
         if (localOwnershipState.value !== 'paused') {
           localOwnershipState.value = 'paused'
-          syncSharedMultiTabState()
-          if (isMonitoring.value) {
-            void syncSettings()
-          }
+        }
+        if (isMonitoring.value && !yieldSettingsSynced) {
+          void syncSettings()
         }
         notification.warning(t('notification.multiTab.yielded'))
+      },
+      onSuspend: () => {
+        localOwnershipState.value = 'paused'
+        if (isMonitoring.value) {
+          void syncSettings()
+        }
       },
     })
     return tabLock
   }
 
-  async function reinitWorkerForActiveOwnership(saveImmediately: boolean): Promise<void> {
-    const snap = createCurrentSnapshot()
-    await workerApi.initWorkspace(snap)
+  async function finalizeAcquiredOwnership(
+    lock: WorkspaceTabLock,
+    epoch: number,
+    confirmedUpTo: number,
+    hadEditsBefore: boolean
+  ): Promise<{ ok: boolean; reloaded: boolean }> {
+    if (!lock.isOwnerEpoch(epoch)) return { ok: false, reloaded: false }
+
+    const latest = await findLatestValidSnapshot()
+    if (!lock.isOwnerEpoch(epoch)) return { ok: false, reloaded: false }
+
+    let reloaded = false
+    let reloadedSnapshotMeta: {
+      updatedAt: number
+      walBaseSeq?: number
+      walCheckpointId?: string
+    } | null = null
+
+    const idbIsNewer = latest !== null && latest.updatedAt > lastRestoredUpdatedAt
+
+    if (!hasEditedWhilePaused && idbIsNewer) {
+      isRestoring.value = true
+      try {
+        hydrate(latest)
+      } finally {
+        isRestoring.value = false
+      }
+      reloaded = true
+      reloadedSnapshotMeta = {
+        updatedAt: latest.updatedAt,
+        walBaseSeq: latest.walBaseSeq,
+        walCheckpointId: latest.walCheckpointId,
+      }
+    } else if (
+      hasEditedWhilePaused &&
+      latest !== null &&
+      latest.updatedAt > Math.max(lastRestoredUpdatedAt, confirmedUpTo)
+    ) {
+      const confirmed = await notification.confirm({
+        category: MULTI_TAB_DIALOG_CATEGORY,
+        title: t('notification.multiTab.overwriteTitle'),
+        description: t('notification.multiTab.overwriteDesc'),
+        confirmText: t('notification.multiTab.confirmOverwrite'),
+        cancelText: t('common.cancel'),
+      })
+      if (!confirmed || !lock.isOwnerEpoch(epoch)) {
+        if (lock.isOwnerEpoch(epoch)) {
+          lock.release()
+          localOwnershipState.value = 'paused'
+        }
+        return { ok: false, reloaded: false }
+      }
+    }
+
+    if (!lock.isOwnerEpoch(epoch)) return { ok: false, reloaded: false }
+
+    // 在 await initWorkspace 之前同步捕获快照与已同步内容基准，避免异步期间的新改动被误判为已同步。
+    const hadEdits = hadEditsBefore || hasEditedWhilePaused
+    const baseSnap = createCurrentSnapshot()
+    const initSnap: WorkspaceSnapshot = reloadedSnapshotMeta
+      ? {
+          ...baseSnap,
+          updatedAt: reloadedSnapshotMeta.updatedAt,
+          walBaseSeq: reloadedSnapshotMeta.walBaseSeq,
+          walCheckpointId: reloadedSnapshotMeta.walCheckpointId,
+        }
+      : baseSnap
+    const capturedContents = editorStore.schemes.map((scheme) => schemeContent(scheme))
+    const capturedActiveSchemeId = editorStore.activeScheme?.id ?? null
+    const capturedSceneVersion = editorStore.sceneVersion
+
+    await workerApi.initWorkspace(initSnap, reloaded ? { alreadyPersisted: true } : undefined)
+    if (!lock.isOwnerEpoch(epoch)) return { ok: false, reloaded: false }
+
     isWorkerInitialized.value = true
     resetSyncedState()
-    for (const scheme of editorStore.schemes) {
-      syncedContent.set(scheme.id, schemeContent(scheme))
+    for (const data of capturedContents) {
+      syncedContent.set(data.id, data)
     }
-    if (editorStore.activeScheme) {
-      syncedSceneVersions.set(editorStore.activeScheme.id, editorStore.sceneVersion)
-      lastSyncedActiveSchemeId = editorStore.activeScheme.id
+    if (capturedActiveSchemeId && syncedContent.has(capturedActiveSchemeId)) {
+      syncedSceneVersions.set(capturedActiveSchemeId, capturedSceneVersion)
+      lastSyncedActiveSchemeId = capturedActiveSchemeId
     }
-    await syncSettings()
-    updateSessionMarker()
-    lastRestoredUpdatedAt = Math.max(lastRestoredUpdatedAt, snap.updatedAt)
 
-    if (saveImmediately) {
-      await workerApi.flushSave?.()
+    localOwnershipState.value = 'owner'
+    hasEditedWhilePaused = false
+
+    await syncSettings()
+    if (!lock.isOwnerEpoch(epoch)) return { ok: false, reloaded: false }
+
+    updateSessionMarker()
+
+    if (!reloaded && (hadEdits || hasWorkspaceContent())) {
+      const flushResult = await workerApi.flushSave?.()
+      if (!lock.isOwnerEpoch(epoch)) return { ok: false, reloaded: false }
+      if (flushResult?.ok && flushResult.updatedAt !== null) {
+        lastRestoredUpdatedAt = Math.max(lastRestoredUpdatedAt, flushResult.updatedAt)
+      }
     }
 
     if (!isMonitoring.value && isWorkerActive.value) {
       await startMonitoring()
     }
+
+    return { ok: true, reloaded }
   }
 
   async function requestTakeover(): Promise<boolean> {
     if (!settingsStore.settings.enableAutoSave) return false
     if (localOwnershipState.value === 'owner') return true
-    if (localTakingOver.value) return false
+    if (isTakingOverAutoSave.value) return false
 
-    localTakingOver.value = true
-    syncSharedMultiTabState()
+    setWorkspaceTabTakingOver(true)
 
     try {
-      await ensureTabLock().takeOver()
-
-      const latest = await findLatestValidSnapshot()
-      const idbIsNewer = latest !== null && latest.updatedAt > lastRestoredUpdatedAt
-
-      if (!hasEditedWhilePaused && idbIsNewer) {
-        isRestoring.value = true
-        try {
-          hydrate(latest)
-        } finally {
-          isRestoring.value = false
+      let confirmedUpTo = 0
+      if (hasEditedWhilePaused) {
+        const preLatest = await findLatestValidSnapshot()
+        if (preLatest && preLatest.updatedAt > lastRestoredUpdatedAt) {
+          const confirmed = await notification.confirm({
+            category: MULTI_TAB_DIALOG_CATEGORY,
+            title: t('notification.multiTab.overwriteTitle'),
+            description: t('notification.multiTab.overwriteDesc'),
+            confirmText: t('notification.multiTab.confirmOverwrite'),
+            cancelText: t('common.cancel'),
+          })
+          if (!confirmed) {
+            return false
+          }
+          confirmedUpTo = preLatest.updatedAt
         }
-        localOwnershipState.value = 'owner'
-        hasEditedWhilePaused = false
-        syncSharedMultiTabState()
-        await reinitWorkerForActiveOwnership(false)
-        notification.success(t('notification.multiTab.takenOverReloaded'))
-        return true
       }
 
-      if (hasEditedWhilePaused && idbIsNewer) {
-        const confirmed = await notification.confirm({
-          category: MULTI_TAB_DIALOG_CATEGORY,
-          title: t('notification.multiTab.overwriteTitle'),
-          description: t('notification.multiTab.overwriteDesc'),
-          confirmText: t('notification.multiTab.confirmOverwrite'),
-          cancelText: t('common.cancel'),
-        })
-        if (!confirmed) {
-          tabLock?.release()
-          localOwnershipState.value = 'paused'
-          syncSharedMultiTabState()
-          return false
-        }
-
-        localOwnershipState.value = 'owner'
-        hasEditedWhilePaused = false
-        syncSharedMultiTabState()
-        await reinitWorkerForActiveOwnership(true)
-        notification.success(t('notification.multiTab.takenOver'))
-        return true
+      const lock = ensureTabLock()
+      const res = await lock.takeOver()
+      if (res !== 'acquired') {
+        return false
       }
 
-      const shouldSaveNow = hasEditedWhilePaused || hasWorkspaceContent()
-      localOwnershipState.value = 'owner'
-      hasEditedWhilePaused = false
-      syncSharedMultiTabState()
-      await reinitWorkerForActiveOwnership(shouldSaveNow)
-      notification.success(t('notification.multiTab.takenOver'))
+      const epoch = lock.getEpoch()
+      if (!lock.isOwnerEpoch(epoch)) {
+        return false
+      }
+
+      const outcome = await finalizeAcquiredOwnership(
+        lock,
+        epoch,
+        confirmedUpTo,
+        hasEditedWhilePaused
+      )
+      if (!outcome.ok) return false
+
+      notification.success(
+        t(
+          outcome.reloaded
+            ? 'notification.multiTab.takenOverReloaded'
+            : 'notification.multiTab.takenOver'
+        )
+      )
       return true
     } catch (error) {
       console.error('[Persistence] Failed to take over workspace auto-save:', error)
-      tabLock?.release()
+      if (tabLock && tabLock.getState() === 'owner') {
+        tabLock.release()
+      }
       localOwnershipState.value = 'paused'
-      syncSharedMultiTabState()
       return false
     } finally {
-      localTakingOver.value = false
-      syncSharedMultiTabState()
+      setWorkspaceTabTakingOver(false)
     }
   }
+
+  bindWorkspaceTakeoverHandler(requestTakeover)
+
+  onUnmounted(() => {
+    stopMonitoring()
+    tabLock?.dispose()
+    tabLock = null
+    unbindWorkspaceTakeoverHandler(requestTakeover)
+  })
 
   async function promptConflictTakeover(): Promise<void> {
     const confirmed = await notification.confirm({
@@ -834,13 +986,14 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
     }
   }
 
-  async function acquireTabOwnership(): Promise<WorkspaceTabLockAcquireResult> {
+  async function acquireTabOwnership(
+    acquireOptions: { promptOnConflict?: boolean } = {}
+  ): Promise<WorkspaceTabLockAcquireResult> {
+    const promptOnConflict = acquireOptions.promptOnConflict ?? true
     tabLockManaged = true
     if (!settingsStore.settings.enableAutoSave) {
       tabLock?.release()
       localOwnershipState.value = 'idle'
-      hasEditedWhilePaused = false
-      syncSharedMultiTabState()
       return 'acquired'
     }
 
@@ -848,7 +1001,6 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
     if (result === 'acquired') {
       localOwnershipState.value = 'owner'
       hasEditedWhilePaused = false
-      syncSharedMultiTabState()
       if (isMonitoring.value) {
         await syncSettings()
       }
@@ -856,17 +1008,12 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
     }
 
     localOwnershipState.value = 'paused'
-    if (
-      editorStore.workspaceVersion !== workspaceVersionAtHydrate ||
-      tabStore.tabs.length !== tabCountAtHydrate
-    ) {
-      hasEditedWhilePaused = true
-    }
-    syncSharedMultiTabState()
     if (isMonitoring.value) {
       await syncSettings()
     }
-    void promptConflictTakeover()
+    if (promptOnConflict) {
+      void promptConflictTakeover()
+    }
     return 'conflict'
   }
 
@@ -977,8 +1124,7 @@ export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
     isWorkerActive,
     startMonitoring,
     acquireTabOwnership,
+    promptConflictTakeover,
     requestTakeover,
-    isAutoSavePausedByOtherTab: localAutoSavePaused,
-    isTakingOverAutoSave: readonly(localTakingOver),
   }
 }

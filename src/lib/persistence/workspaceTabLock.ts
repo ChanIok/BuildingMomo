@@ -1,15 +1,17 @@
 export const WORKSPACE_WRITER_LOCK_NAME = 'building-momo:workspace-writer'
 
 const DEFAULT_YIELD_TIMEOUT_MS = 1500
+const TAKEOVER_RETRY_INTERVAL_MS = 400
 
 export type WorkspaceTabOwnershipState = 'idle' | 'owner' | 'paused'
 
 export type WorkspaceTabLockAcquireResult = 'acquired' | 'conflict'
 
+export type WorkspaceTabLockTakeoverResult = 'acquired' | 'cancelled'
+
 export interface WorkspaceTabLockMessage {
   type: 'yield-request'
   requesterId: string
-  requestId: string
 }
 
 export interface WorkspaceTabLockChannel {
@@ -31,15 +33,18 @@ export interface WorkspaceTabLockOptions {
   locks?: Pick<LockManager, 'request'> | null
   createChannel?: (name: string) => WorkspaceTabLockChannel | null
   yieldTimeoutMs?: number
+  takeoverRetryIntervalMs?: number
   onBeforeYield?: () => void | Promise<void>
   onYielded?: () => void
+  onSuspend?: () => void
 }
 
 export interface WorkspaceTabLock {
-  readonly tabId: string
   getState(): WorkspaceTabOwnershipState
+  getEpoch(): number
+  isOwnerEpoch(epoch: number): boolean
   tryAcquireInitial(): Promise<WorkspaceTabLockAcquireResult>
-  takeOver(): Promise<'acquired'>
+  takeOver(): Promise<WorkspaceTabLockTakeoverResult>
   release(): void
   dispose(): void
 }
@@ -49,6 +54,11 @@ function createId(): string {
     return crypto.randomUUID()
   }
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  return (error as { name?: unknown }).name === 'AbortError'
 }
 
 async function runWithTimeout(fn: () => void | Promise<void>, timeoutMs: number): Promise<void> {
@@ -70,19 +80,16 @@ async function runWithTimeout(fn: () => void | Promise<void>, timeoutMs: number)
 /**
  * 基于 Web Locks API 与 BroadcastChannel 的多标签页单写者锁。
  * - Web Locks 保证标签页关闭、刷新或崩溃时由浏览器自动释放锁，无陈旧锁残留。
- * - BroadcastChannel 仅负责通知当前写者刷盘并主动让出锁。
+ * - 单调递增的 epoch 对异步接管过程做代际围栏，避免过期的接管协程继续提交写入。
+ * - BroadcastChannel 负责通知当前写者刷盘并让出锁，并周期重试以处理多标签页竞争。
  * - 在无 navigator.locks 的单测环境中退化为无锁直通（acquired）。
  */
 export function createWorkspaceTabLock(options: WorkspaceTabLockOptions = {}): WorkspaceTabLock {
   const tabId = options.tabId ?? createId()
   const lockName = options.lockName ?? WORKSPACE_WRITER_LOCK_NAME
   const yieldTimeoutMs = options.yieldTimeoutMs ?? DEFAULT_YIELD_TIMEOUT_MS
-  const locks =
-    options.locks !== undefined
-      ? options.locks
-      : typeof navigator !== 'undefined' && navigator.locks
-        ? navigator.locks
-        : null
+  const retryIntervalMs = options.takeoverRetryIntervalMs ?? TAKEOVER_RETRY_INTERVAL_MS
+  const locks = options.locks !== undefined ? options.locks : (globalThis.navigator?.locks ?? null)
 
   const channel: WorkspaceTabLockChannel | null =
     options.createChannel !== undefined
@@ -92,10 +99,19 @@ export function createWorkspaceTabLock(options: WorkspaceTabLockOptions = {}): W
         : null
 
   let state: WorkspaceTabOwnershipState = 'idle'
+  let currentEpoch = 0
   let disposed = false
   let yielding = false
+  let yieldRequestedWhileQueued = false
   let releaseHeldLock: (() => void) | null = null
-  let pendingTakeOver: Promise<'acquired'> | null = null
+  let pendingTakeOver: Promise<WorkspaceTabLockTakeoverResult> | null = null
+  let pendingTakeOverAbort: AbortController | null = null
+
+  function setState(next: WorkspaceTabOwnershipState): void {
+    if (state === next) return
+    state = next
+    currentEpoch += 1
+  }
 
   function releaseCurrentLock(): void {
     const release = releaseHeldLock
@@ -103,23 +119,46 @@ export function createWorkspaceTabLock(options: WorkspaceTabLockOptions = {}): W
     release?.()
   }
 
+  function holdAcquiredLock(): Promise<void> {
+    return new Promise<void>((resolveLock) => {
+      releaseHeldLock = () => {
+        releaseHeldLock = null
+        resolveLock()
+      }
+    })
+  }
+
+  function postYieldRequest(): void {
+    try {
+      channel?.postMessage({
+        type: 'yield-request',
+        requesterId: tabId,
+      })
+    } catch {
+      // 即使广播通道关闭，排队的 Web Lock 仍会在前持有者关闭或释放后自动授予。
+    }
+  }
+
   async function handleYieldRequest(): Promise<void> {
     if (disposed || yielding || state !== 'owner') return
 
+    const yieldEpoch = currentEpoch
     yielding = true
+    let yieldedCurrentEpoch = false
     try {
       if (options.onBeforeYield) {
         await runWithTimeout(options.onBeforeYield, yieldTimeoutMs)
       }
     } finally {
       yielding = false
-      if (!disposed) {
-        state = 'paused'
+      if (!disposed && currentEpoch === yieldEpoch) {
+        setState('paused')
+        releaseCurrentLock()
+        yieldedCurrentEpoch = true
       }
-      releaseCurrentLock()
     }
 
-    if (!disposed) {
+    if (!disposed && yieldedCurrentEpoch) {
       options.onYielded?.()
     }
   }
@@ -129,112 +168,154 @@ export function createWorkspaceTabLock(options: WorkspaceTabLockOptions = {}): W
     const message = event.data
     if (!message || message.type !== 'yield-request') return
     if (message.requesterId === tabId) return
-    void handleYieldRequest()
+
+    if (state === 'owner') {
+      void handleYieldRequest()
+      return
+    }
+    if (pendingTakeOver !== null) {
+      yieldRequestedWhileQueued = true
+    }
   }
 
   channel?.addEventListener('message', onChannelMessage)
 
-  const onPageHide = () => {
-    release()
+  function handleSuspend(): void {
+    if (disposed) return
+    pendingTakeOverAbort?.abort()
+    pendingTakeOverAbort = null
+    yieldRequestedWhileQueued = false
+    state = 'paused'
+    currentEpoch += 1
+    releaseCurrentLock()
+    options.onSuspend?.()
   }
-  const hasWindowListener =
+
+  const onPageHide = () => {
+    handleSuspend()
+  }
+
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (event.persisted) {
+      handleSuspend()
+    }
+  }
+
+  const hasWindowEvents =
     typeof window !== 'undefined' && typeof window.addEventListener === 'function'
-  if (hasWindowListener) {
+  if (hasWindowEvents) {
     window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('pageshow', onPageShow)
   }
 
   async function tryAcquireInitial(): Promise<WorkspaceTabLockAcquireResult> {
     if (disposed) return 'conflict'
     if (state === 'owner') return 'acquired'
     if (!locks) {
-      state = 'owner'
+      setState('owner')
       return 'acquired'
     }
 
     return new Promise<WorkspaceTabLockAcquireResult>((resolve) => {
-      let settled = false
-      const finish = (result: WorkspaceTabLockAcquireResult) => {
-        if (settled) return
-        settled = true
-        resolve(result)
-      }
-
       Promise.resolve(
         locks.request(lockName, { ifAvailable: true }, (lock) => {
           if (!lock || disposed) {
-            if (!disposed) state = 'paused'
-            finish('conflict')
+            if (!disposed) setState('paused')
+            resolve('conflict')
             return
           }
 
-          state = 'owner'
-          finish('acquired')
-          return new Promise<void>((resolveLock) => {
-            releaseHeldLock = () => {
-              releaseHeldLock = null
-              resolveLock()
-            }
-          })
+          setState('owner')
+          resolve('acquired')
+          return holdAcquiredLock()
         })
       ).catch(() => {
         // 极端环境（如受限沙箱）禁用 Web Locks 时退化为本地可用。
-        if (!disposed) state = 'owner'
-        finish('acquired')
+        if (!disposed) setState('owner')
+        resolve('acquired')
       })
     })
   }
 
-  function takeOver(): Promise<'acquired'> {
-    if (disposed || state === 'owner') return Promise.resolve('acquired')
+  function takeOver(): Promise<WorkspaceTabLockTakeoverResult> {
+    if (disposed) return Promise.resolve('cancelled')
+    if (state === 'owner') return Promise.resolve('acquired')
     if (!locks) {
-      state = 'owner'
+      setState('owner')
       return Promise.resolve('acquired')
     }
     if (pendingTakeOver) return pendingTakeOver
 
-    const requestId = createId()
-    const attempt = new Promise<'acquired'>((resolve) => {
-      let settled = false
-      const finish = () => {
-        if (settled) return
-        settled = true
-        resolve('acquired')
-      }
+    const abortController = new AbortController()
+    pendingTakeOverAbort = abortController
+    yieldRequestedWhileQueued = false
 
+    let retryTimer: ReturnType<typeof setInterval> | null = null
+    const stopRetry = () => {
+      if (retryTimer !== null) {
+        clearInterval(retryTimer)
+        retryTimer = null
+      }
+    }
+
+    const attempt = new Promise<WorkspaceTabLockTakeoverResult>((resolve) => {
       // 先将锁请求排入 Web Locks 队列，再广播让锁请求，避免当前持有者同步让锁时错过接管。
       Promise.resolve(
-        locks.request(lockName, () => {
-          if (disposed) {
-            finish()
+        locks.request(lockName, { signal: abortController.signal }, () => {
+          stopRetry()
+          if (pendingTakeOverAbort === abortController) {
+            pendingTakeOverAbort = null
+          }
+          if (disposed || abortController.signal.aborted) {
+            resolve('cancelled')
             return
           }
 
-          state = 'owner'
-          finish()
-          return new Promise<void>((resolveLock) => {
-            releaseHeldLock = () => {
-              releaseHeldLock = null
-              resolveLock()
-            }
-          })
+          setState('owner')
+          const hold = holdAcquiredLock()
+          resolve('acquired')
+
+          // 若本标签页排队期间已有第三标签页请求让锁，在获得锁后尽快响应让渡，防止第三标签页永久挂起。
+          if (yieldRequestedWhileQueued) {
+            yieldRequestedWhileQueued = false
+            queueMicrotask(() => {
+              void handleYieldRequest()
+            })
+          }
+
+          return hold
         })
-      ).catch(() => {
-        if (!disposed) state = 'owner'
-        finish()
+      ).catch((error) => {
+        stopRetry()
+        if (pendingTakeOverAbort === abortController) {
+          pendingTakeOverAbort = null
+        }
+        if (disposed || abortController.signal.aborted || isAbortError(error)) {
+          resolve('cancelled')
+          return
+        }
+        // 非取消类异常（如受限沙箱禁用 Web Locks）退化为本地可用。
+        setState('owner')
+        resolve('acquired')
       })
 
-      try {
-        channel?.postMessage({
-          type: 'yield-request',
-          requesterId: tabId,
-          requestId,
-        })
-      } catch {
-        // 即使广播通道关闭，排队的 Web Lock 仍会在前持有者关闭或释放后自动授予。
+      postYieldRequest()
+      if (retryIntervalMs > 0) {
+        retryTimer = setInterval(() => {
+          if (disposed || abortController.signal.aborted || state === 'owner') {
+            stopRetry()
+            return
+          }
+          postYieldRequest()
+        }, retryIntervalMs)
       }
     }).finally(() => {
+      stopRetry()
       if (pendingTakeOver === attempt) {
         pendingTakeOver = null
+      }
+      if (pendingTakeOverAbort === abortController) {
+        pendingTakeOverAbort = null
       }
     })
 
@@ -243,8 +324,11 @@ export function createWorkspaceTabLock(options: WorkspaceTabLockOptions = {}): W
   }
 
   function release(): void {
+    pendingTakeOverAbort?.abort()
+    pendingTakeOverAbort = null
+    yieldRequestedWhileQueued = false
     if (state === 'owner') {
-      state = 'idle'
+      setState('idle')
     }
     releaseCurrentLock()
   }
@@ -252,10 +336,16 @@ export function createWorkspaceTabLock(options: WorkspaceTabLockOptions = {}): W
   function dispose(): void {
     if (disposed) return
     disposed = true
-    if (hasWindowListener) {
+    currentEpoch += 1
+    if (hasWindowEvents) {
       window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('pageshow', onPageShow)
     }
-    release()
+    pendingTakeOverAbort?.abort()
+    pendingTakeOverAbort = null
+    yieldRequestedWhileQueued = false
+    state = 'idle'
+    releaseCurrentLock()
     channel?.removeEventListener('message', onChannelMessage)
     try {
       channel?.close()
@@ -265,8 +355,9 @@ export function createWorkspaceTabLock(options: WorkspaceTabLockOptions = {}): W
   }
 
   return {
-    tabId,
     getState: () => state,
+    getEpoch: () => currentEpoch,
+    isOwnerEpoch: (epoch: number) => !disposed && state === 'owner' && currentEpoch === epoch,
     tryAcquireInitial,
     takeOver,
     release,

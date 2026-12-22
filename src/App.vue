@@ -82,6 +82,7 @@ const {
   isWorkerActive,
   startMonitoring,
   acquireTabOwnership,
+  promptConflictTakeover,
 } = useWorkspaceWorker()
 // 注册云协同单连接与「激活 tab ↔ 房间」同步（内有单例 watch）
 useCloudSchemeSync()
@@ -240,6 +241,9 @@ onMounted(async () => {
   // 初始化游戏数据（异步加载）
   void gameDataStore.initialize()
 
+  // 先协商多标签页写入权，再恢复工作区或导入启动方案码，避免次标签页在启动期改写 localStorage 会话标记
+  const ownership = await acquireTabOwnership({ promptOnConflict: false })
+
   // 工作台恢复快路径：localStorage 标记为同步读取，用于决定是否等待 IndexedDB。
   // - 有标记：上次关闭时内存中仍有 tab，await restore 后再亮屏。
   // - 无标记：视为空会话，不读 IndexedDB，立即 isAppReady 以加快首屏。
@@ -267,12 +271,13 @@ onMounted(async () => {
     isAppReady.value = true
   }
 
-  // 在启动 Worker 监控前先协商多标签页写入权：冲突时先暂停本标签页 AutoSave 再启动监控并弹窗提示
-  await acquireTabOwnership()
-
   // restore 已完成（或已跳过）后再 init worker，避免空内存快照写回 IndexedDB
   if (isWorkerActive.value) {
     startMonitoring()
+  }
+
+  if (ownership === 'conflict') {
+    void promptConflictTakeover()
   }
 
   // 启动时静默恢复文件监控（仅在已授权时生效，不会触发授权弹窗）

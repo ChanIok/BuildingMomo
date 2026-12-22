@@ -531,17 +531,30 @@ describe('workspace.worker incremental patches, validation & WAL checkpointing',
     })
     expect(saveWorkspaceSnapshot).not.toHaveBeenCalled()
 
-    // flushSave 立即取消防抖并启动写盘，在写盘 Promise 完成前不会提前 resolve。
-    let flushed = false
-    const flushPromise = api.flushSave().then(() => {
-      flushed = true
+    // flushSave 立即取消防抖并启动写盘，在写盘 Promise 完成前不会提前 resolve，完成后返回 { ok: true, updatedAt }。
+    let flushResult: { ok: boolean; updatedAt: number | null } | null = null
+    const flushPromise = api.flushSave().then((res) => {
+      flushResult = res
+      return res
     })
     await flushMicrotasks()
     expect(saveWorkspaceSnapshot).toHaveBeenCalledTimes(1)
-    expect(flushed).toBe(false)
+    expect(flushResult).toBeNull()
 
     finishSave()
-    await flushPromise
-    expect(flushed).toBe(true)
+    const resolved = await flushPromise
+    expect(resolved.ok).toBe(true)
+    expect(typeof resolved.updatedAt).toBe('number')
+
+    // alreadyPersisted=true 且具备 walCheckpointId 时，重新开启 AutoSave 不应调度多余的 2s 全量检查点。
+    vi.mocked(saveWorkspaceSnapshot).mockClear()
+    api.updateSettings({ enableAutoSave: false })
+    await api.initWorkspace(
+      { ...snapshot, updatedAt: 12345, walBaseSeq: 2, walCheckpointId: 'existing-cp' },
+      { alreadyPersisted: true }
+    )
+    api.updateSettings({ enableAutoSave: true })
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(saveWorkspaceSnapshot).not.toHaveBeenCalled()
   })
 })

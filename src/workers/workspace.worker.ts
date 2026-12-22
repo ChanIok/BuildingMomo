@@ -136,6 +136,8 @@ let walCheckpointId = ''
 let walEntryCount = 0
 let walApproxBytes = 0
 let lastCheckpointAt = 0
+let lastSaveFailed = false
+let lastSavedUpdatedAt: number | null = null
 let pendingWal: PendingWalDelta | null = null
 
 function createCheckpointId(): string {
@@ -173,6 +175,8 @@ function resetPersistenceState(baseSeq = 0, checkpointId = '') {
   walEntryCount = 0
   walApproxBytes = 0
   lastCheckpointAt = 0
+  lastSaveFailed = false
+  lastSavedUpdatedAt = null
   pendingWal = null
 }
 
@@ -343,6 +347,8 @@ const performSingleSave = async () => {
         walEntryCount += 1
         walApproxBytes += estimatedBytes
         hasUncheckpointedWal = true
+        lastSaveFailed = false
+        lastSavedUpdatedAt = walEntry.updatedAt
         schedulePeriodicCheckpoint()
         postMessage({ type: 'SAVE_COMPLETE', timestamp: Date.now() })
         return
@@ -377,16 +383,20 @@ const performSingleSave = async () => {
   walApproxBytes = 0
   hasUncheckpointedWal = false
 
+  const savedUpdatedAt = snapshotToSave.updatedAt
   try {
     await saveWorkspaceSnapshot(snapshotToSave)
     if (generation !== persistenceGeneration) return
     hasSavedBaseCheckpoint = true
     lastCheckpointAt = Date.now()
+    lastSaveFailed = false
+    lastSavedUpdatedAt = savedUpdatedAt
     postMessage({ type: 'SAVE_COMPLETE', timestamp: Date.now() })
   } catch (e) {
     if (generation !== persistenceGeneration) return
     needsFullCheckpoint = true
     hasSavedBaseCheckpoint = false
+    lastSaveFailed = true
     console.error('[Worker] Failed to save snapshot', e)
   }
 }
@@ -444,7 +454,7 @@ function runValidationOnSnapshot(): ValidationResult {
 
 const api = {
   // 1. 初始化 (全量)
-  async initWorkspace(snapshot: WorkspaceSnapshot) {
+  async initWorkspace(snapshot: WorkspaceSnapshot, options?: { alreadyPersisted?: boolean }) {
     currentSnapshot = snapshot
     schemeItemIndexMaps.clear()
     schemeValidators.clear()
@@ -453,6 +463,11 @@ const api = {
       typeof snapshot.walBaseSeq === 'number' ? snapshot.walBaseSeq : 0,
       typeof snapshot.walCheckpointId === 'string' ? snapshot.walCheckpointId : ''
     )
+    if (options?.alreadyPersisted) {
+      hasSavedBaseCheckpoint = true
+      needsFullCheckpoint = !snapshot.walCheckpointId
+      lastSavedUpdatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : null
+    }
     // 初始化时不触发保存
   },
 
@@ -621,23 +636,25 @@ const api = {
     return runValidationOnSnapshot()
   },
 
-  // 5. 立即刷出待写盘的自动保存（用于多标签页让出写入权前确保落盘）
-  async flushSave(): Promise<void> {
+  // 5. 立即刷出待写盘的自动保存（用于多标签页让出写入权前确保落盘并返回真实写入结果）
+  async flushSave(): Promise<{ ok: boolean; updatedAt: number | null }> {
     const hadSaveTimer = saveTimer !== null
     clearSaveTimer()
 
-    if (!currentSnapshot || !settings.enableAutoSave) {
-      if (activeSaveDrain) await activeSaveDrain
-      return
-    }
-
-    if (hadSaveTimer || pendingWal !== null || needsFullCheckpoint || !hasSavedBaseCheckpoint) {
+    if (
+      currentSnapshot &&
+      settings.enableAutoSave &&
+      (hadSaveTimer || pendingWal !== null || needsFullCheckpoint || !hasSavedBaseCheckpoint)
+    ) {
+      lastSaveFailed = false
       await enqueueSave()
-      return
+    } else if (activeSaveDrain) {
+      await activeSaveDrain
     }
 
-    if (activeSaveDrain) {
-      await activeSaveDrain
+    return {
+      ok: !lastSaveFailed,
+      updatedAt: lastSaveFailed ? null : lastSavedUpdatedAt,
     }
   },
 
@@ -666,13 +683,19 @@ const api = {
 
     // 1. 处理自动保存开关变化
     if (settings.enableAutoSave) {
-      // 开启：如果之前没开，标记需全量检查点并调度保存，避免关闭期间的改动与旧基准脱节
-      if (!oldAutoSave && currentSnapshot) {
-        needsFullCheckpoint = true
+      if (
+        !oldAutoSave &&
+        currentSnapshot &&
+        (!hasSavedBaseCheckpoint || needsFullCheckpoint || pendingWal !== null)
+      ) {
+        if (!hasSavedBaseCheckpoint) needsFullCheckpoint = true
         scheduleSave()
       }
     } else {
-      // 关闭：取消任何待定的保存
+      // 关闭：递增持久化代数使旧世代晚到的落盘回调失效，并取消待定保存
+      if (oldAutoSave) {
+        persistenceGeneration += 1
+      }
       clearSaveTimer()
       clearCheckpointTimer()
     }
