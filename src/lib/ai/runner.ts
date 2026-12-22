@@ -23,6 +23,7 @@ import {
   assertNotAborted,
   failure,
   type AssetRecord,
+  type UserImageInput,
   type RequestDiagnostics,
   type ContextCheckpoint,
   type ConversationRecords,
@@ -62,6 +63,8 @@ export interface RunOptions {
   language?: string
   script?: ScriptExecutor
   text?: string
+  images?: readonly UserImageInput[]
+  onCommitted?: () => void
   onChange: (records: ConversationRecords) => void
   onProgress: (progress: RunProgress | null) => void
 }
@@ -159,23 +162,27 @@ export function createAgentRunner(
       hostContext?: MessageRecord['hostContext']
     ) {
       await flushDraft()
-      const next = await repository.append(records.conversation, {
-        role,
-        content: text,
-        state,
-        runId,
-        toolIds: [],
-        ...(hostContext ? { hostContext } : {}),
-        ...(role === 'assistant'
-          ? {
-              source: {
-                provider: connection.provider,
-                endpoint: endpointIdentity(connection),
-                model: connection.model,
-              },
-            }
-          : {}),
-      })
+      const next = await repository.append(
+        records.conversation,
+        {
+          role,
+          content: text,
+          state,
+          runId,
+          toolIds: [],
+          ...(hostContext ? { hostContext } : {}),
+          ...(role === 'assistant'
+            ? {
+                source: {
+                  provider: connection.provider,
+                  endpoint: endpointIdentity(connection),
+                  model: connection.model,
+                },
+              }
+            : {}),
+        },
+        role === 'user' ? options.images : undefined
+      )
       records.conversation = next.conversation
       records.messages.push(next.message)
       publish()
@@ -204,6 +211,7 @@ export function createAgentRunner(
         maxOutputTokens,
         diagnostics: {},
         estimatedTokens,
+        imageCount: view?.images,
         ...(view
           ? {
               usageBaseline: {
@@ -447,8 +455,10 @@ export function createAgentRunner(
     records.conversation.lastRun = { id: runId, state: 'running' }
     try {
       onProgress(progress)
-      if (options.text) await append('user', options.text, 'complete')
-      else await save()
+      if (options.text || options.images?.length) {
+        await append('user', options.text ?? '', 'complete')
+        options.onCommitted?.()
+      } else await save()
       toolTokens = await estimateToolTokens(definitions)
       assertCurrent()
       requireUserBudget(records, options.system, policy)

@@ -12,6 +12,7 @@ import {
 } from './connection'
 import {
   AiError,
+  conversationImages,
   messageText,
   type ConversationRecords,
   type ImageReference,
@@ -137,11 +138,20 @@ export function projectSource(
 ): ModelMessage {
   const message = records.messages.find((m) => m.id === id)
   if (message) {
-    if (message.role === 'user')
+    if (message.role === 'user') {
+      const text = messageText(message)
+      if (!message.assets?.length) return { role: 'user', content: text }
+      const archived = message.sequence <= (records.checkpoint?.throughSequence ?? -1)
       return {
         role: 'user',
-        content: messageText(message),
+        content: [
+          ...(text ? [{ type: 'text' as const, text }] : []),
+          ...message.assets.flatMap((asset, i) =>
+            imageContent(asset, `用户参考图 ${i + 1}`, archived)
+          ),
+        ],
       }
+    }
     const calls = message.toolIds.map((toolId) => records.tools.find((tool) => tool.id === toolId)!)
     if (calls.some((call) => !call)) throw new AiError('storage')
     const sameModel =
@@ -212,21 +222,26 @@ export interface UsageAnchor {
   actual: number
 }
 
-function imageContent(asset: ImageReference) {
-  return [
-    { type: 'text' as const, text: `图片 ${asset.id}；可用 api.showImage(imageId) 取回原图。` },
+function imageContent(asset: ImageReference, label = '图片', archived = false) {
+  const parts = [
+    { type: 'text' as const, text: `${label} ${asset.id}；可用 api.showImage(imageId) 取回原图。` },
     {
       type: 'file' as const,
       mediaType: asset.mediaType ?? 'image/png',
       data: `momo-asset:${asset.id}`,
     },
   ]
+  return archived ? parts.slice(0, 1) : parts
 }
 function imageAsset(part: FilePart, records: ConversationRecords) {
   const id = String(part.data).replace(/^momo-asset:/, '')
-  const asset = records.tools.flatMap((t) => t.assets).find((asset) => asset.id === id)
+  const asset = conversationImages(records).find((asset) => asset.id === id)
   if (!asset) throw new AiError('storage', 'Image metadata is missing')
   return asset
+}
+
+export function encodedImageBytes(bytes: number) {
+  return Math.ceil(bytes / 3) * 4
 }
 
 /** Chat and summary share one encoded-byte budget; original records never change. */
@@ -242,12 +257,17 @@ function boundImages(
   )
   let bytes = 0,
     cut = 0
+  // Keep the newest submission intact until the model has answered it.
+  const last = records.messages.findLast((message) => message.state === 'complete')
+  const pending = last?.role === 'user' ? (last.assets?.length ?? 0) : 0
+  const removable = images.length - pending
   for (const asset of images) {
-    bytes += Math.ceil(asset.bytes / 3) * 4
+    bytes += encodedImageBytes(asset.bytes)
     if (bytes > policy.imageTriggerBytes)
-      while (bytes > policy.imageTargetBytes && cut < images.length)
-        bytes -= Math.ceil(images[cut++]!.bytes / 3) * 4
+      while (bytes > policy.imageTargetBytes && cut < removable)
+        bytes -= encodedImageBytes(images[cut++]!.bytes)
   }
+  if (bytes > policy.imageTriggerBytes) throw new AiError('image_budget')
   let index = 0
   const selected = messages.map((message): ModelMessage => {
     if (message.role !== 'user' || !Array.isArray(message.content)) return message

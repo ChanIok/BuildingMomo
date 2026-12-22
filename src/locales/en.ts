@@ -113,6 +113,15 @@ export const enLocale = {
     modelVision: 'Image input',
     modelTextOnly: 'Text input only',
     modelTools: 'Tool calling',
+    customEffort: 'Custom',
+    referenceImage: 'Reference image',
+    addImage: 'Add reference images',
+    removeImage: 'Remove reference image',
+    dropImages: 'Drop to add images',
+    imageCountLimit: 'Add up to {count} images per message.',
+    imageFormat: 'Only PNG, JPEG and WebP images are supported.',
+    imageSizeLimit: 'Each image must be at most {size} MiB.',
+    imageDecodeFailed: 'Could not read the image. Try another file.',
     reasoningLabel: 'Reasoning effort',
     reasoningCustom: 'Controlled by advanced settings',
     restoreReasoning: 'Use standard settings',
@@ -259,6 +268,10 @@ export const enLocale = {
       models_timeout: 'Model discovery timed out. Retry or enter a model ID.',
       models_format:
         'Invalid model-list format or pagination. The incomplete list was not used. You can still enter a model ID.',
+      image_budget:
+        'These images exceed the image budget. Remove some or adjust the budget in settings.',
+      image_unsupported:
+        'This model does not support image input. Choose a vision model in settings.',
       reasoning_settings:
         'The endpoint rejected reasoning parameters. Check model support and the advanced providerOptions or compatible API extensions.',
       compute: 'Computation failed.',

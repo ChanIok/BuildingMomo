@@ -3,6 +3,7 @@ import {
   AiError,
   type VariablesRecord,
   type AssetRecord,
+  type UserImageInput,
   type ContextCheckpoint,
   type Conversation,
   type ConversationRecords,
@@ -127,7 +128,8 @@ export function createConversationRepository(store: UseStore = defaultStore) {
   }
   async function append(
     conversation: Conversation,
-    message: Omit<MessageRecord, 'id' | 'sequence' | 'conversationId'>
+    message: Omit<MessageRecord, 'id' | 'sequence' | 'conversationId' | 'assets'>,
+    images: readonly UserImageInput[] = []
   ) {
     return transaction('readwrite', async (db) => {
       const key = conversationKey(conversation.id)
@@ -145,6 +147,19 @@ export function createConversationRepository(store: UseStore = defaultStore) {
         nextSequence: sequence + 1,
         updatedAt: Date.now(),
         etag: crypto.randomUUID(),
+      }
+      if (images.length) {
+        record.assets = images.map(({ blob, width, height }) => {
+          const ref = {
+            id: `asset:${current.id}:${crypto.randomUUID()}`,
+            width,
+            height,
+            bytes: blob.size,
+            mediaType: blob.type,
+          }
+          db.put({ ...ref, conversationId: current.id, blob } satisfies AssetRecord, ref.id)
+          return ref
+        })
       }
       db.put(record, record.id)
       db.put(next, key)

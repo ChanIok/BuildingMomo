@@ -1,5 +1,5 @@
 import type { ConversationRepository } from './repository'
-import { AiError, type ConversationRecords } from './types'
+import { AiError, conversationImages, type ConversationRecords } from './types'
 
 export async function blobBase64(blob: Blob) {
   const bytes = new Uint8Array(await blob.arrayBuffer())
@@ -16,9 +16,7 @@ export async function exportConversation(
   secrets: readonly string[] = []
 ) {
   const requests = await repository.requests(records.conversation.id)
-  const references = new Map(
-    records.tools.flatMap((tool) => tool.assets.map((asset) => [asset.id, asset] as const))
-  )
+  const references = new Map(conversationImages(records).map((asset) => [asset.id, asset] as const))
   const images = await Promise.all(
     [...references.values()].map(async (metadata) => {
       if (!includeImages) return metadata

@@ -10,6 +10,12 @@ import type {
 import type { AiProvider, AiReasoning } from './connection'
 import type { SceneRenderControls } from '@/lib/sceneAnalysis/images'
 
+export interface UserImageInput {
+  blob: Blob
+  width: number
+  height: number
+}
+
 export interface ImageReference {
   id: string
   width: number
@@ -56,6 +62,8 @@ export interface MessageRecord {
   content: AssistantModelMessage['content']
   state: 'streaming' | 'complete' | 'interrupted'
   toolIds: string[]
+  /** References attached by the user, in insertion order. */
+  assets?: ImageReference[]
   acknowledges?: string[]
   source?: { provider: AiProvider; endpoint: string; model: string }
   /** Frozen host facts sent immediately before this assistant attempt, not player input. */
@@ -152,6 +160,7 @@ export interface RequestRecord {
   >[]
   diagnostics: RequestDiagnostics
   estimatedTokens: number
+  imageCount?: number
   /** Local estimate at the measured request boundary; actual usage stays in diagnostics. */
   usageBaseline?: { key: string; local: number; sequence: number }
   policy: import('./context').ContextPolicy
@@ -352,6 +361,13 @@ export interface EditorHost {
   ): Promise<import('@/lib/sceneAnalysis/images').AnalysisImageOutput>
   apply(schemeId: string, parameters: unknown, version: string): ToolOutput
   verify(edit: EditOutcome): boolean
+}
+
+export function conversationImages(records: ConversationRecords) {
+  return [
+    ...records.messages.flatMap((message) => message.assets ?? []),
+    ...records.tools.flatMap((tool) => tool.assets),
+  ]
 }
 
 export class AiError extends Error {
