@@ -5,6 +5,7 @@ import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
 import { useI18n } from '@/composables/app/useI18n'
+import { Button } from '@/components/ui/button'
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
 import type { AppItem, GameColorMap } from '@/types/editor'
 import type { FurnitureCombinationColorPreset } from '@/types/furniture'
@@ -517,22 +518,17 @@ function handleIconError(event: Event) {
     v-if="isVisible"
     class="dye-panel-container absolute top-4 left-4 z-50 flex max-h-[calc(100%-32px)] w-auto max-w-[calc(100%-2rem)] flex-col overflow-hidden rounded-md border border-border bg-background/90 shadow-2xl backdrop-blur-md"
   >
-    <div class="flex items-center justify-between gap-4 p-3 pr-2">
-      <h3 class="text-sm">{{ t('dyePanel.title') }}</h3>
-      <div class="flex items-center gap-1">
-        <button
-          type="button"
-          class="group flex h-8 w-8 shrink-0 cursor-default items-center justify-center bg-transparent focus-visible:outline-none"
-          :aria-label="t('common.close')"
-          @click="close"
-        >
-          <div
-            class="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-all duration-200 group-hover:bg-accent group-hover:text-foreground"
-          >
-            <X class="h-4 w-4" />
-          </div>
-        </button>
-      </div>
+    <div class="flex h-10 shrink-0 items-center justify-between gap-4 px-3">
+      <h3 class="text-sm font-medium text-foreground">{{ t('dyePanel.title') }}</h3>
+      <Button
+        variant="ghost"
+        size="icon"
+        class="-mr-1 size-7 shrink-0 text-muted-foreground hover:text-foreground"
+        :aria-label="t('common.close')"
+        @click="close"
+      >
+        <X class="size-4" />
+      </Button>
     </div>
 
     <ScrollArea class="min-h-0 flex-1">

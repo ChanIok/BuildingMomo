@@ -108,7 +108,7 @@ export const RENDER_QUALITY_PRESETS: Record<RenderQuality, RenderQualityPresetVa
     shadowsEnabled: true,
     shadowDistance: 'far',
     furnitureLighting: 'standard',
-    renderResolution: 90,
+    renderResolution: 100,
     homeGrassDistance: 'far',
   },
   original: {

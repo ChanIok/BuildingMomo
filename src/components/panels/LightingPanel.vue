@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Info, LocateFixed, X } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, ref, shallowRef, watch, watchPostEffect } from 'vue'
+import { useVirtualizer } from '@tanstack/vue-virtual'
+import { LocateFixed, X } from 'lucide-vue-next'
 import { useCommandStore } from '@/stores/commandStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
@@ -12,7 +13,6 @@ import { useI18n } from '@/composables/app/useI18n'
 import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import { selectRenderItems } from '@/composables/renderer/shared/renderItems'
 import {
-  LAMP_STATE_OVERRIDE_MODES,
   summarizeLampSelection,
   type LampCapableFurnitureLayer,
   type LampSelectionEntry,
@@ -20,11 +20,9 @@ import {
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { RadioGroup, RadioGroupButton } from '@/components/ui/radio-group'
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
 import { Slider } from '@/components/ui/slider'
 import { Switch } from '@/components/ui/switch'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 
 const isVisible = defineModel<boolean>('open', { default: false })
 
@@ -159,7 +157,44 @@ const isAllOn = computed(() => {
   return entries.length > 0 && entries.every((entry) => entry.effectiveState > 0)
 })
 
+const onLampCount = computed(() => {
+  const summary = activeSummary.value
+  if (!summary) return 0
+  return summary.entries.filter((entry) => entry.effectiveState > 0).length
+})
+
 const hasEditableLamp = computed(() => editableEntries.value.length > 0)
+
+const LAMP_ROW_HEIGHT = 32
+const lampEntries = computed(() => activeSummary.value?.entries ?? [])
+const lampListContainer = ref<HTMLElement | null>(null)
+const lampViewport = shallowRef<HTMLElement | null>(null)
+
+watchPostEffect(() => {
+  lampViewport.value =
+    lampListContainer.value?.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]') ??
+    null
+})
+
+const lampVirtualizer = useVirtualizer(
+  computed(() => ({
+    count: lampEntries.value.length,
+    getScrollElement: () => lampViewport.value,
+    getItemKey: (index: number) => lampEntries.value[index]?.item.internalId ?? index,
+    estimateSize: () => LAMP_ROW_HEIGHT,
+    overscan: 5,
+    initialRect: { width: 288, height: 224 },
+  }))
+)
+
+const virtualLampRows = computed(() =>
+  lampVirtualizer.value.getVirtualItems().flatMap((virtualItem) => {
+    const entry = lampEntries.value[virtualItem.index]
+    return entry ? [{ entry, offset: virtualItem.start }] : []
+  })
+)
+
+const totalLampListHeight = computed(() => lampVirtualizer.value.getTotalSize())
 
 function toggleAllLamps(nextOn: boolean) {
   const summary = activeSummary.value
@@ -255,20 +290,21 @@ onBeforeUnmount(() => {
     @contextmenu.stop
   >
     <!-- Header -->
-    <div class="flex h-9 shrink-0 items-center justify-between border-b border-border/60 px-3">
-      <h3 class="text-xs font-semibold text-foreground">{{ t('lightingPanel.title') }}</h3>
-      <button
-        type="button"
-        class="-mr-1 flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none"
+    <div class="flex h-10 shrink-0 items-center justify-between px-3">
+      <h3 class="text-sm font-medium text-foreground">{{ t('lightingPanel.title') }}</h3>
+      <Button
+        variant="ghost"
+        size="icon"
+        class="-mr-1 size-7 shrink-0 text-muted-foreground hover:text-foreground"
         :aria-label="t('common.close')"
         @click="close"
       >
-        <X class="size-3.5" />
-      </button>
+        <X class="size-4" />
+      </Button>
     </div>
 
     <!-- Section 1: 时间 -->
-    <section class="flex shrink-0 flex-col gap-2 px-3 py-2.5">
+    <section class="flex shrink-0 flex-col gap-2 px-3 pt-1 pb-2.5">
       <div class="flex items-center justify-between gap-2">
         <Label for="lighting-panel-tod-time" class="text-xs text-foreground">
           {{ t('lightingPanel.time.label') }}
@@ -317,56 +353,8 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Section 2: 预览覆盖 -->
-    <section
-      class="flex shrink-0 items-center justify-between gap-2 border-y border-border/60 bg-muted/25 px-3 py-2"
-    >
-      <div class="flex items-center gap-1.5">
-        <TooltipProvider>
-          <Tooltip :delay-duration="200">
-            <TooltipTrigger as-child>
-              <button
-                type="button"
-                data-preview-override-help
-                class="group -mx-1 inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-xs font-medium text-foreground transition-colors hover:text-foreground/80 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-              >
-                <span>{{ t('lightingPanel.preview.label') }}</span>
-                <Info
-                  class="size-3.5 shrink-0 text-muted-foreground/75 transition-colors group-hover:text-foreground"
-                />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="top" align="start" class="text-xs">
-              {{ t('lightingPanel.preview.hint') }}
-            </TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
-        <span
-          v-if="uiStore.lampPreviewMode !== 'saved'"
-          class="size-1.5 shrink-0 rounded-full bg-primary"
-          :title="t('lightingPanel.preview.active')"
-        />
-      </div>
-      <RadioGroup
-        v-model="uiStore.lampPreviewMode"
-        :aria-label="t('lightingPanel.preview.label')"
-        orientation="horizontal"
-        class="inline-flex shrink-0 gap-0 rounded-md border border-input bg-muted/40 p-[1px]"
-      >
-        <RadioGroupButton
-          v-for="mode in LAMP_STATE_OVERRIDE_MODES"
-          :key="mode"
-          :value="mode"
-          :disabled="preparingRender"
-          :title="t(`lightingPanel.preview.options.${mode}`)"
-        >
-          {{ t(`lightingPanel.preview.short.${mode}`) }}
-        </RadioGroupButton>
-      </RadioGroup>
-    </section>
-
-    <!-- Section 3: 灯具列表 -->
-    <section class="flex min-h-0 flex-1 flex-col pt-2 pb-1.5">
+    <!-- Section 2: 灯具列表 -->
+    <section class="flex min-h-0 flex-1 flex-col pt-1 pb-1.5">
       <!-- 选区不含灯具 -->
       <div v-if="showNoLampsInSelection" class="px-3 py-1">
         <div
@@ -411,13 +399,7 @@ onBeforeUnmount(() => {
               }}
             </span>
             <span class="text-xs text-muted-foreground tabular-nums">
-              {{ activeSummary.lampCount }}
-            </span>
-            <span
-              v-if="activeSummary.currentState === 'mixed'"
-              class="rounded bg-muted px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
-            >
-              {{ t('lightingPanel.lamps.mixed') }}
+              {{ onLampCount }}/{{ activeSummary.lampCount }}
             </span>
           </div>
 
@@ -429,76 +411,82 @@ onBeforeUnmount(() => {
           />
         </div>
 
-        <ScrollArea class="max-h-56">
-          <div class="flex flex-col gap-0.5 px-3 pt-1 pb-1">
-            <div
-              v-for="entry in activeSummary.entries"
-              :key="entry.item.internalId"
-              class="-mx-1.5 flex h-8 items-center justify-between gap-2 rounded-md px-1.5 transition-colors hover:bg-muted/60"
-              @mouseenter="setHoveredLamp(entry.item.gameId)"
-              @mouseleave="clearHoveredLamp"
-            >
-              <div class="flex min-w-0 flex-1 items-center gap-2">
+        <div ref="lampListContainer" class="flex min-h-0 flex-1 flex-col">
+          <ScrollArea class="max-h-56">
+            <div class="px-3 py-1">
+              <div class="relative" :style="{ height: `${totalLampListHeight}px` }">
                 <div
-                  class="flex size-6 shrink-0 items-center justify-center overflow-hidden rounded bg-muted/50 p-0.5"
+                  v-for="{ entry, offset } in virtualLampRows"
+                  :key="entry.item.internalId"
+                  class="absolute -inset-x-1.5 top-0 flex h-8 items-center justify-between gap-2 rounded-md px-1.5 transition-colors hover:bg-muted/60"
+                  :style="{ transform: `translateY(${offset}px)` }"
+                  @mouseenter="setHoveredLamp(entry.item.gameId)"
+                  @mouseleave="clearHoveredLamp"
                 >
-                  <img
-                    v-if="getLampIconUrl(entry.item.gameId)"
-                    :src="getLampIconUrl(entry.item.gameId)!"
-                    :alt="getLampDisplayName(entry.item.gameId)"
-                    class="h-full w-full object-contain"
-                    @error="handleIconError"
-                  />
-                  <span v-else class="text-[10px] text-muted-foreground">?</span>
+                  <div class="flex min-w-0 flex-1 items-center gap-2">
+                    <div
+                      class="flex size-6 shrink-0 items-center justify-center overflow-hidden rounded bg-muted/50 p-0.5"
+                    >
+                      <img
+                        v-if="getLampIconUrl(entry.item.gameId)"
+                        :src="getLampIconUrl(entry.item.gameId)!"
+                        :alt="getLampDisplayName(entry.item.gameId)"
+                        loading="lazy"
+                        class="h-full w-full object-contain"
+                        @error="handleIconError"
+                      />
+                      <span v-else class="text-[10px] text-muted-foreground">?</span>
+                    </div>
+                    <div class="flex min-w-0 flex-1 items-baseline gap-1">
+                      <span class="truncate text-xs text-foreground">
+                        {{ getLampDisplayName(entry.item.gameId) }}
+                      </span>
+                      <span class="shrink-0 text-[10px] text-muted-foreground/75 tabular-nums">
+                        #{{ entry.item.instanceId }}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-1">
+                    <button
+                      v-if="entry.spec.maxState >= 2 && entry.effectiveState > 0"
+                      type="button"
+                      class="h-5 rounded border px-1.5 text-[10px] leading-none font-medium transition-colors disabled:pointer-events-none disabled:opacity-40"
+                      :class="
+                        entry.effectiveState === 2
+                          ? 'border-primary bg-primary/15 text-primary'
+                          : 'border-border bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground'
+                      "
+                      :disabled="!editorStore.isItemEditable(entry.item.internalId)"
+                      :aria-pressed="entry.effectiveState === 2"
+                      @click="toggleLampEffect(entry)"
+                    >
+                      {{ t('lightingPanel.lamps.effect') }}
+                    </button>
+
+                    <button
+                      type="button"
+                      class="flex size-6 items-center justify-center rounded text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none"
+                      :title="t('lightingPanel.lamps.focus')"
+                      :aria-label="t('lightingPanel.lamps.focus')"
+                      @click="focusLamp(entry.item.internalId)"
+                    >
+                      <LocateFixed class="size-3.5" />
+                    </button>
+
+                    <Switch
+                      :model-value="entry.effectiveState > 0"
+                      :disabled="!editorStore.isItemEditable(entry.item.internalId)"
+                      :aria-label="getLampDisplayName(entry.item.gameId)"
+                      @update:model-value="(val) => toggleSingleLamp(entry, Boolean(val))"
+                    />
+                  </div>
                 </div>
-                <div class="flex min-w-0 flex-1 items-baseline gap-1">
-                  <span class="truncate text-xs text-foreground">
-                    {{ getLampDisplayName(entry.item.gameId) }}
-                  </span>
-                  <span class="shrink-0 text-[10px] text-muted-foreground/75 tabular-nums">
-                    #{{ entry.item.instanceId }}
-                  </span>
-                </div>
-              </div>
-
-              <div class="flex shrink-0 items-center gap-1">
-                <button
-                  v-if="entry.spec.maxState >= 2 && entry.effectiveState > 0"
-                  type="button"
-                  class="h-5 rounded border px-1.5 text-[10px] leading-none font-medium transition-colors disabled:pointer-events-none disabled:opacity-40"
-                  :class="
-                    entry.effectiveState === 2
-                      ? 'border-primary bg-primary/15 text-primary'
-                      : 'border-border bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground'
-                  "
-                  :disabled="!editorStore.isItemEditable(entry.item.internalId)"
-                  :aria-pressed="entry.effectiveState === 2"
-                  @click="toggleLampEffect(entry)"
-                >
-                  {{ t('lightingPanel.lamps.effect') }}
-                </button>
-
-                <button
-                  type="button"
-                  class="flex size-6 items-center justify-center rounded text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none"
-                  :title="t('lightingPanel.lamps.focus')"
-                  :aria-label="t('lightingPanel.lamps.focus')"
-                  @click="focusLamp(entry.item.internalId)"
-                >
-                  <LocateFixed class="size-3.5" />
-                </button>
-
-                <Switch
-                  :model-value="entry.effectiveState > 0"
-                  :disabled="!editorStore.isItemEditable(entry.item.internalId)"
-                  :aria-label="getLampDisplayName(entry.item.gameId)"
-                  @update:model-value="(val) => toggleSingleLamp(entry, Boolean(val))"
-                />
               </div>
             </div>
-          </div>
-          <ScrollBar orientation="vertical" class="!w-1.5" />
-        </ScrollArea>
+            <ScrollBar orientation="vertical" class="!w-1.5" />
+          </ScrollArea>
+        </div>
       </template>
     </section>
   </div>

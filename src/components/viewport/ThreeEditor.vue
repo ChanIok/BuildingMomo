@@ -394,7 +394,7 @@ const effectiveFurnitureLighting = computed<LocalLightingTier>(() =>
   isHomeLightingActive.value ? settingsStore.settings.furnitureLighting : 'off'
 )
 const effectiveLampPreviewMode = computed<LampStateOverrideMode>(() =>
-  isHomeLightingActive.value ? uiStore.lampPreviewMode : 'all-off'
+  isHomeLightingActive.value ? 'saved' : 'all-off'
 )
 
 const isCtrlPressed = computed(() => input.held.has('Ctrl'))

@@ -974,10 +974,10 @@ export const zhLocale = {
       label: '模型',
     },
     quality: {
-      lowVram: '低显存',
+      lowVram: '精简',
       low: '轻量',
       medium: '常规',
-      short: { lowVram: '低显存', low: '轻量', medium: '常规' },
+      short: { lowVram: '精简', low: '轻量', medium: '常规' },
     },
     renderBackend: {
       label: '渲染后端',
@@ -1053,19 +1053,6 @@ export const zhLocale = {
       },
       webglHint: '家具灯光仅在 WebGPU 后端下可用',
       homeLightingHint: '需开启仿真光照',
-    },
-    lampPreview: {
-      label: '灯具预览',
-      options: {
-        saved: '按存档灯具状态显示',
-        'all-on': '临时预览全部灯具开启',
-        'all-off': '临时预览全部灯具关闭',
-      },
-      short: {
-        saved: '按存档',
-        'all-on': '全开',
-        'all-off': '全关',
-      },
     },
     homeGrassDistance: {
       label: '草地',
@@ -1570,25 +1557,9 @@ export const zhLocale = {
     time: {
       label: '时间',
     },
-    preview: {
-      label: '预览',
-      hint: '临时切换灯具开关预览，不修改存档状态',
-      active: '预览中',
-      options: {
-        saved: '按存档灯具状态显示',
-        'all-on': '临时预览全部灯具开启',
-        'all-off': '临时预览全部灯具关闭',
-      },
-      short: {
-        saved: '按存档',
-        'all-on': '全开',
-        'all-off': '全关',
-      },
-    },
     lamps: {
       selectedScope: '已选灯具',
       sceneScope: '场景灯具',
-      mixed: '混合',
       toggleAll: '全部灯具开关',
       noneInSelection: '当前选中项不含可开关灯具',
       viewAllInScene: '查看场景全部灯具 ({count})',

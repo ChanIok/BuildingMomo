@@ -11,7 +11,6 @@ import {
   convertPositionGlobalToWorking,
 } from '@/lib/transform/coordinateTransform'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
-import { isLampStateOverrideMode, type LampStateOverrideMode } from '@/lib/scheme/lampState'
 
 // 位置类型定义
 interface Position {
@@ -88,9 +87,6 @@ export const useUIStore = defineStore('ui', () => {
 
   // 右侧边栏折叠状态（仅影响布局，不持久化）
   const sidebarCollapsed = ref(false)
-
-  // 灯具全局非破坏性预览状态（临时状态，不持久化）
-  const lampPreviewMode = ref<LampStateOverrideMode>('saved')
 
   // Gizmo 空间模式：代理到 settingsStore，自动持久化
   const gizmoSpace = computed({
@@ -321,11 +317,6 @@ export const useUIStore = defineStore('ui', () => {
     sidebarHoveredGameId.value = gameId
   }
 
-  function setLampPreviewMode(mode: LampStateOverrideMode) {
-    if (!isLampStateOverrideMode(mode)) return
-    lampPreviewMode.value = mode
-  }
-
   // ========== 定点旋转管理 ==========
 
   function setCustomPivotEnabled(enabled: boolean) {
@@ -494,7 +485,6 @@ export const useUIStore = defineStore('ui', () => {
     activeSlidePathPoint,
     statusBarCollapsed,
     sidebarCollapsed,
-    lampPreviewMode,
 
     // 视图模式
     toggleViewMode,
@@ -507,7 +497,6 @@ export const useUIStore = defineStore('ui', () => {
     // 侧边栏
     setSidebarView,
     setSidebarHoveredGameId,
-    setLampPreviewMode,
 
     // 状态栏
     setStatusBarCollapsed,

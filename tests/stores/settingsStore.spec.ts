@@ -306,12 +306,12 @@ it('persists, validates, migrates legacy auto to tier AA, and resets explicit an
 it('applies explicit renderQuality presets on click, tracks customization (*), and never auto-overwrites user overrides on load', () => {
   vi.stubEnv('VITE_ENABLE_SECURE_MODE', 'true')
   localStorage.setItem('momo_lab_password', 'dev')
-  // User previously customized performance tier to 100% resolution + TAA: reload MUST keep 100% + TAA without overwriting!
+  // User previously customized performance tier to 80% resolution + TAA: reload MUST keep 80% + TAA without overwriting!
   localStorage.setItem(
     'buildingmomo_settings',
     JSON.stringify({
       renderQuality: 'performance',
-      renderResolution: 100,
+      renderResolution: 80,
       antiAliasing: 'taa',
       shadowsEnabled: true,
       shadowDistance: 'far',
@@ -321,7 +321,7 @@ it('applies explicit renderQuality presets on click, tracks customization (*), a
   )
   const store = useSettingsStore()
   expect(store.settings.renderQuality).toBe('performance')
-  expect(store.settings.renderResolution).toBe(100)
+  expect(store.settings.renderResolution).toBe(80)
   expect(store.settings.antiAliasing).toBe('taa')
   expect(store.isRenderQualityCustomized).toBe(true)
 
@@ -539,7 +539,7 @@ it('skips WebGPU-only fields in isRenderQualityCustomized once WebGL2 backend is
   store.settings.homeGrassDistance = 'off'
   expect(store.isRenderQualityCustomized).toBe(false)
 
-  store.settings.renderResolution = 100
+  store.settings.renderResolution = 80
   expect(store.isRenderQualityCustomized).toBe(true)
 
   store.settings.renderResolution = RENDER_QUALITY_PRESETS.performance.renderResolution

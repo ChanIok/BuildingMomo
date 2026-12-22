@@ -187,7 +187,6 @@ describe('LightingPanel time, preview override, lamp controls & non-destructive 
     setActivePinia(pinia)
     const settingsStore = useSettingsStore()
     const editorStore = useEditorStore()
-    const uiStore = useUIStore()
     settingsStore.settings.lightingMode = 'home'
     editorStore.createScheme('Lighting SSR')
     const scheme = editorStore.activeScheme!
@@ -216,7 +215,6 @@ describe('LightingPanel time, preview override, lamp controls & non-destructive 
       getLampSpec: (assetId: number) => specs.get(assetId) ?? null,
     } as any
 
-    uiStore.setLampPreviewMode('all-on')
     const app = createSSRApp({
       render: () => h(LightingPanel, { open: true }),
     })
@@ -226,19 +224,49 @@ describe('LightingPanel time, preview override, lamp controls & non-destructive 
     expect(html).toContain('lightingPanel.title')
     expect(html).toContain('lightingPanel.time.label')
     expect(html).not.toContain('00:00')
-    expect(html).toContain('lightingPanel.preview.label')
-    expect(html).toContain('data-preview-override-help')
-    expect(html).toContain('title="lightingPanel.preview.active"')
-    expect(html).toContain('lightingPanel.preview.short.saved')
-    expect(html).toContain('lightingPanel.preview.short.all-on')
-    expect(html).toContain('lightingPanel.preview.short.all-off')
+    expect(html).not.toContain('lightingPanel.preview.label')
+    expect(html).not.toContain('data-preview-override-help')
     expect(html).toContain('lightingPanel.lamps.selectedScope')
     expect(html).not.toContain('lightingPanel.lamps.inSelectionCount')
-    expect(html).toContain('lightingPanel.lamps.mixed')
+    expect(html).toContain('1/2')
+    expect(html).not.toContain('lightingPanel.lamps.mixed')
     expect(html).toContain('lightingPanel.lamps.effect')
     expect(html).toContain('lightingPanel.lamps.focus')
     expect(html).toContain('#11')
     expect(html).toContain('#12')
+  })
+
+  it('virtualizes large lamp lists using fixed 32px rows', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const settingsStore = useSettingsStore()
+    const editorStore = useEditorStore()
+    settingsStore.settings.lightingMode = 'home'
+    editorStore.createScheme('Many Lamps')
+    const scheme = editorStore.activeScheme!
+
+    scheme.items.value = Array.from({ length: 100 }, (_, i) =>
+      makeAppItem({
+        internalId: `lamp-${i}`,
+        gameId: 101,
+        instanceId: i + 1,
+        extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0, state: i % 2, X6StateMachineID: i % 2 },
+      })
+    )
+    furnitureRender.value = {
+      getLampSpec: (assetId: number) => (assetId === 101 ? LAMP_2_STATE : null),
+    } as any
+
+    const app = createSSRApp({
+      render: () => h(LightingPanel, { open: true }),
+    })
+    app.use(pinia)
+    const html = await renderToString(app)
+
+    expect(html).toContain('50/100')
+    expect(html).toContain('height:3200px')
+    expect(html).toContain('#1')
+    expect(html).not.toContain('#100')
   })
 
   it('exercises 20:30 sunset, master switch preserving state=2, 3-state effect toggle, Undo, and non-destructive focusOnItem', async () => {

@@ -155,16 +155,16 @@ describe('SidebarDisplaySettings collapsible layout', () => {
       expect(fxaaPos).toBeGreaterThan(offPos)
       expect(taaPos).toBeGreaterThan(fxaaPos)
 
-      expect(htmlClean).toContain('90%')
+      expect(htmlClean).toContain('100%')
       expect(htmlClean).not.toContain('settings.renderQuality.performance *')
       expect(htmlClean).toContain('settings.offscreenCache.label')
       expect(htmlClean).toContain('settings.offscreenCache.limitCount')
       expect(htmlClean).toContain('settings.offscreenCache.releaseWithCount')
 
-      // Customizing resolution to 100% displays `*` on the active quality button
-      settingsStore.settings.renderResolution = 100
+      // Customizing resolution to 80% displays `*` on the active quality button
+      settingsStore.settings.renderResolution = 80
       const htmlCustom = await renderWithPinia(pinia)
-      expect(htmlCustom).toContain('100%')
+      expect(htmlCustom).toContain('80%')
       expect(htmlCustom).toContain('settings.renderQuality.performance *')
     } finally {
       offscreenRenderPoolCount.value = 0

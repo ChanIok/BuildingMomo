@@ -1025,10 +1025,10 @@ export const enLocale = {
       label: 'Model',
     },
     quality: {
-      lowVram: 'Low VRAM',
+      lowVram: 'Minimal',
       low: 'Lite',
       medium: 'Standard',
-      short: { lowVram: 'Low', low: 'Lite', medium: 'Std' },
+      short: { lowVram: 'Min', low: 'Lite', medium: 'Std' },
     },
     renderBackend: {
       label: 'Backend',
@@ -1104,19 +1104,6 @@ export const enLocale = {
       },
       webglHint: 'Furniture lights apply when using the WebGPU backend.',
       homeLightingHint: 'Requires Home lighting',
-    },
-    lampPreview: {
-      label: 'Lamp Preview',
-      options: {
-        saved: 'Show saved lamp states',
-        'all-on': 'Preview all lamps on',
-        'all-off': 'Preview all lamps off',
-      },
-      short: {
-        saved: 'Saved',
-        'all-on': 'All On',
-        'all-off': 'All Off',
-      },
     },
     homeGrassDistance: {
       label: 'Grass',
@@ -1630,25 +1617,9 @@ export const enLocale = {
     time: {
       label: 'Time',
     },
-    preview: {
-      label: 'Preview',
-      hint: 'Temporary lamp preview; does not modify saved states',
-      active: 'Previewing',
-      options: {
-        saved: 'Show saved lamp states',
-        'all-on': 'Force all lamps on for preview',
-        'all-off': 'Force all lamps off for preview',
-      },
-      short: {
-        saved: 'Saved',
-        'all-on': 'On',
-        'all-off': 'Off',
-      },
-    },
     lamps: {
       selectedScope: 'Selected Lamps',
       sceneScope: 'Scene Lamps',
-      mixed: 'Mixed',
       toggleAll: 'Toggle all lamps',
       noneInSelection: 'Selected items contain no toggleable lamps',
       viewAllInScene: 'View all scene lamps ({count})',
