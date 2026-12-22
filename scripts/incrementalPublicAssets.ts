@@ -12,7 +12,7 @@ import type { Plugin } from 'vite'
 
 // 只有内容寻址的资源可以按文件名复用，manifest.json 等可变文件每次覆盖。
 const immutableAsset =
-  /^assets\/furniture-v3\/(?:models-(?:full|lite)\/[^/]+-[a-f0-9]{16}\.glb|textures\/(?:[^/]+\/)?b-[a-f0-9]{16}\.bin)$/
+  /^assets\/furniture-v3\/(?:models-(?:full|lite)\/[^/]+-[a-f0-9]{16}\.glb|textures\/(?:[^/]+\/)?b-[a-f0-9]{16}\.bin|programs\/p-[a-f0-9]{16}\.bin)$/
 
 function syncDirectory(
   source: string,

@@ -38,6 +38,7 @@ export interface WebGpuBackendBridge {
   setAntiAliasing?(mode: AntiAliasingPreference): void
   setShadowDistance?(tier: ShadowDistancePreference): void
   setLocalLighting?(tier: LocalLightingTier): void
+  setAoEnabled?(enabled: boolean): void
   setHomeGrass?(payload: HomeGrassPayload | null): void
   renderFrame(camera: Camera): void
   invalidateShadow(): void
@@ -123,6 +124,7 @@ export interface InstallFurnitureRenderOptions extends RenderContextOptions {
   antiAliasing?: AntiAliasingPreference
   shadowDistance?: ShadowDistancePreference
   localLighting?: LocalLightingTier
+  aoEnabled?: boolean
 }
 
 export interface DualCanvasSceneRoots {
@@ -224,6 +226,9 @@ export function installFurnitureRender(
   }
   if (options.localLighting) {
     webgpuBridge?.setLocalLighting?.(options.localLighting)
+  }
+  if (options.aoEnabled !== undefined) {
+    webgpuBridge?.setAoEnabled?.(options.aoEnabled)
   }
   const layerOptions: FurnitureLayerOptions = {
     decoderPath: import.meta.env.BASE_URL + 'draco/',

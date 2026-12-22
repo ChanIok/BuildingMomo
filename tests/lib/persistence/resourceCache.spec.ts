@@ -9,14 +9,17 @@ const full = 'models-full/chair-1111111111111111.glb'
 const lite = 'models-lite/chair-2222222222222222.glb'
 const old = 'models-full/chair-0000000000000000.glb'
 const bundle = 'b-3333333333333333'
+const program = 'programs/p-5555555555555555.bin'
+const oldProgram = 'programs/p-0000000000000000.bin'
 const catalog = {
   schemaVersion: 6,
   defaults: { furniture: {}, mesh: {} },
   materials: {},
   rawResources: {},
   textures: {
-    wood: { full: { bundle }, lite: { bundle } },
+    wood: { full: { bundle }, lite: { bundle }, low: { bundle } },
     fullOnly: { full: { bundle } },
+    lowOnly: { low: { bundle } },
     arrayTex: { mimeType: 'image/webp', slices: ['wood', 'fullOnly'] },
     slicedTier: { full: { slices: [{ bundle }] }, lite: { slices: [{ bundle }] } },
   },
@@ -24,9 +27,10 @@ const catalog = {
     { meshes: [{ models: { full: { path: full, bytes: 10 }, lite: { path: lite, bytes: 5 } } }] },
   ],
   bundles: { [bundle]: 20 },
+  programs: [{ path: program, bytes: 12 }],
 }
 
-function setup() {
+function setup(manifestCatalog: unknown = catalog) {
   const models = new Set([
     root + full,
     root + lite,
@@ -38,6 +42,8 @@ function setup() {
   const textures = new Set([
     root + 'textures/' + bundle + '.bin',
     root + 'textures/b-0000000000000000.bin',
+    root + program,
+    root + oldProgram,
   ])
   const images = new Set([origin + '/assets/furniture-icon/chair.webp', origin + '/other/icon.png'])
   const data = new Set([origin + '/assets/data/building-momo-furniture.json'])
@@ -52,7 +58,7 @@ function setup() {
   vi.stubGlobal('location', new URL(origin + '/sw.js'))
   vi.stubGlobal('caches', {
     has: (name: string) => caches.has(name),
-    match: () => Response.json(catalog),
+    match: () => Response.json(manifestCatalog),
     open(name: string) {
       const urls = caches.get(name)!
       return {
@@ -87,8 +93,12 @@ it('only prunes superseded furniture hashes when the catalog has complete refere
       brokenTierSlice: { full: { slices: [{ bundle: 'b-9999999999999999' }] } },
     },
   })
+  await update({
+    ...catalog,
+    programs: [{ path: 'programs/p0-wgsl.bin', bytes: 12 }],
+  })
   expect(models.size).toBe(6)
-  expect(textures.size).toBe(2)
+  expect(textures.size).toBe(4)
   await update(catalog)
   expect(models).toEqual(
     new Set([
@@ -98,9 +108,9 @@ it('only prunes superseded furniture hashes when the catalog has complete refere
       origin + '/other/assets/furniture-v3/' + old,
     ])
   )
-  expect(textures).toEqual(new Set([root + 'textures/' + bundle + '.bin']))
+  expect(textures).toEqual(new Set([root + 'textures/' + bundle + '.bin', root + program]))
   const signal = new AbortController().signal
-  expect(await measureResources('models', signal)).toEqual({ count: 3, bytes: 35 })
+  expect(await measureResources('models', signal)).toEqual({ count: 4, bytes: 47 })
   expect(await measureResources('images', signal)).toEqual({ count: 1, bytes: 3 })
 })
 
@@ -115,4 +125,21 @@ it('separates manual cleanup groups and keeps game data and other deployments in
   )
   expect(textures.size).toBe(0)
   expect(data.size).toBe(1)
+})
+
+it('ignores malformed or non-integer program bytes in cache pruning and size measurement', async () => {
+  const malformedCatalog = {
+    ...catalog,
+    programs: [
+      { path: program, bytes: '12' },
+      { path: oldProgram, bytes: 1.5 },
+    ],
+  }
+  const { models, textures, update } = setup(malformedCatalog)
+  await update(malformedCatalog)
+  expect(models.size).toBe(6)
+  expect(textures.size).toBe(4)
+
+  const signal = new AbortController().signal
+  expect(await measureResources('models', signal)).toEqual({ count: 8, bytes: 50 })
 })

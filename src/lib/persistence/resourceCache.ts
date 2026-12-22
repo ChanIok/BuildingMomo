@@ -47,6 +47,13 @@ async function furnitureSizes() {
   for (const id of Object.keys(catalog.bundles)) {
     sizes.set(root + 'textures/' + id + '.bin', catalog.bundles[id])
   }
+  if (Array.isArray(catalog.programs)) {
+    for (const prog of catalog.programs) {
+      if (typeof prog?.path === 'string' && Number.isSafeInteger(prog?.bytes) && prog.bytes > 0) {
+        sizes.set(new URL(prog.path, root).href, prog.bytes)
+      }
+    }
+  }
   return sizes
 }
 

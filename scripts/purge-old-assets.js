@@ -52,6 +52,19 @@ function collectReferencedPaths(manifest) {
 
   const referenced = new Set(Object.keys(manifest.bundles).map((name) => `textures/${name}.bin`))
 
+  if (manifest.programs !== undefined) {
+    if (!Array.isArray(manifest.programs) || manifest.programs.length === 0) {
+      throw new Error('manifest.json 包含无效的 programs 条目')
+    }
+    const programPath = /^programs\/p-[a-f0-9]{16}\.bin$/
+    for (const prog of manifest.programs) {
+      if (typeof prog?.path !== 'string' || !programPath.test(prog.path)) {
+        throw new Error('manifest.json 包含无效的 programs 条目')
+      }
+      referenced.add(prog.path)
+    }
+  }
+
   for (const furniture of manifest.furniture) {
     for (const mesh of furniture.meshes ?? []) {
       for (const asset of Object.values(mesh.models ?? {})) {
@@ -86,10 +99,11 @@ function toPosixRelative(root, target) {
   return path.relative(root, target).split(path.sep).join('/')
 }
 
-function findUnusedAssets(root, referenced) {
+function findUnusedAssets(root, referenced, includePrograms = false) {
   const unused = []
+  const dirs = includePrograms ? [...ASSET_DIRS, 'programs'] : ASSET_DIRS
 
-  for (const dir of ASSET_DIRS) {
+  for (const dir of dirs) {
     const files = collectFilesRecursively(path.join(root, dir)).sort((a, b) => a.localeCompare(b))
     for (const filePath of files) {
       if (!referenced.has(toPosixRelative(root, filePath))) {
@@ -160,7 +174,8 @@ async function main() {
     throw new Error('manifest.json 未解析出任何引用资产，已中止以防误删')
   }
 
-  const unused = findUnusedAssets(root, referenced)
+  const hasPrograms = Array.isArray(manifest.programs) && manifest.programs.length > 0
+  const unused = findUnusedAssets(root, referenced, hasPrograms)
   if (unused.length === 0) {
     console.log('没有多余的资产文件')
     return

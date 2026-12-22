@@ -99,8 +99,10 @@ export default defineConfig(({ mode }) => {
               },
             },
             {
-              // 带 Hash 的材质打包
-              urlPattern: ({ url }) => url.pathname.includes('/assets/furniture-v3/textures/'),
+              // 带 Hash 的材质打包与着色器程序包
+              urlPattern: ({ url }) =>
+                url.pathname.includes('/assets/furniture-v3/textures/') ||
+                /\/assets\/furniture-v3\/programs\/p-[a-f0-9]{16}\.bin$/.test(url.pathname),
               handler: 'CacheFirst',
               options: {
                 cacheName: 'model-textures',
@@ -115,6 +117,9 @@ export default defineConfig(({ mode }) => {
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'furniture-catalog',
+                fetchOptions: {
+                  cache: 'no-cache',
+                },
                 plugins: [{ cacheDidUpdate: pruneFurnitureCache }],
                 cacheableResponse: {
                   statuses: [200],

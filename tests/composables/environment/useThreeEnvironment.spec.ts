@@ -154,7 +154,7 @@ it('enables LightProbe SH in economy and preserves TOD and studio transitions', 
     cheap.update('studio', 720)
     const fill = cheapScene.getObjectByName('editor-environment-fill') as HemisphereLight
     const cheapProbe = cheapScene.getObjectByName('editor-home-source-irradiance') as LightProbe
-    expect(fill.intensity).toBe(2)
+    expect(fill.intensity).toBe(3)
     expect(cheapProbe.intensity).toBe(0)
     expect(cheapScene.userData.homeDayWeight).toBe(1)
     expect(fill.position.toArray()).toEqual([0, 0, 1])
@@ -306,7 +306,13 @@ it('updates terrain specular radiance, untinted upper SH, lower-hemisphere bounc
   expect(outputUniforms.editorPaperCharIndirectScale.value).toBe(1)
   expect(outputUniforms.editorPaperCharFillScale.value).toBe(0)
   expect(resetHomeDistanceTint).toHaveBeenCalledWith(renderer)
-  expect(setEnvironmentReflection).toHaveBeenLastCalledWith(renderer, [1, 1, 1], [1, 1, 1])
+  expect(setEnvironmentReflection).toHaveBeenLastCalledWith(
+    renderer,
+    [1, 1, 1],
+    [1, 1, 1],
+    [0.55, 0.74, 0.98],
+    [0.24, 0.23, 0.21]
+  )
 })
 
 function expectShadowCoverage(bounds: Box3) {

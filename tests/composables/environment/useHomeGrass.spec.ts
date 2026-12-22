@@ -804,10 +804,10 @@ describe('useHomeGrass composable lifecycle', () => {
     return { fetchMock, flowerBlueProto, flowerWhiteProto }
   }
 
-  it('defers fetch until active with non-empty items and detaches cleanly in economy quality', async () => {
+  it('defers fetch until enabled with non-empty items, keeps active in economy quality, and detaches cleanly when disabled', async () => {
     const { fetchMock } = setupMockGlb()
 
-    const enabled = ref(true)
+    const enabled = ref(false)
     const shadingQuality = ref<ShadingQuality>('economy')
     const antialias = ref(false)
     const items = ref<readonly AppItem[]>([makeItem(1170000464, 0, 0, 100)])
@@ -819,12 +819,13 @@ describe('useHomeGrass composable lifecycle', () => {
     )!
     await flushAsync()
 
-    // Never fetches in economy quality.
+    // Never fetches while disabled.
     expect(fetchMock).not.toHaveBeenCalled()
     expect(state.grassObject.value).toBeNull()
 
-    // Empty scene in original quality also does zero fetches.
+    // Empty scene without terrain enabled also does zero fetches when enabled.
     items.value = []
+    enabled.value = true
     shadingQuality.value = 'original'
     antialias.value = true
     await flushAsync()
@@ -844,12 +845,18 @@ describe('useHomeGrass composable lifecycle', () => {
     )
     expect(invalidate).toHaveBeenCalledWith()
 
-    // Switching back to economy hides & detaches grassObject (0 draw calls).
+    // Economy shading quality keeps explicit foliage visible without hidden suppression.
     shadingQuality.value = 'economy'
+    await flushAsync()
+    expect(state.grassObject.value).not.toBeNull()
+    expect(state.grassObject.value!.visible).toBe(true)
+
+    // Disabling hides & detaches grassObject (0 draw calls); re-enabling reuses cached runtime with no extra fetch.
+    enabled.value = false
     await flushAsync()
     expect(state.grassObject.value).toBeNull()
 
-    // Re-enabling original reuses cached runtime with no extra fetch.
+    enabled.value = true
     shadingQuality.value = 'original'
     await flushAsync()
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -1944,8 +1951,12 @@ describe('useHomeGrass composable lifecycle', () => {
     await flushAsync()
     expect(state.grassObject.value!.visible).toBe(true)
 
-    // 6. Disabling grass or entering economy clears webgpuGrassPayload to null.
+    // 6. Entering economy keeps explicit grass active; disabling grass clears webgpuGrassPayload to null.
     shadingQuality.value = 'economy'
+    await flushAsync()
+    expect(state.webgpuGrassPayload.value).not.toBeNull()
+
+    enabled.value = false
     await flushAsync()
     expect(state.webgpuGrassPayload.value).toBeNull()
     expect(state.grassObject.value).toBeNull()

@@ -935,7 +935,7 @@ export const zhLocale = {
       auto: '跟随系统',
     },
     furnitureTooltip: {
-      label: '家具名称提示',
+      label: '家具提示',
       hint: '悬停时显示名称和图标',
     },
     background: {
@@ -953,11 +953,6 @@ export const zhLocale = {
         journey: '奇珍纪行',
         prismatic: '奇珍纪行・斓晖',
       },
-      themesPreset: {
-        default: '初始',
-        journey: '纪行',
-        prismatic: '斓晖',
-      },
       themesShort: {
         default: '初始',
         journey: '纪行',
@@ -973,16 +968,21 @@ export const zhLocale = {
       },
     },
     modelAssets: {
-      label: '材质质量',
+      label: '材质',
     },
     modelGeometry: {
-      label: '模型质量',
+      label: '模型',
     },
-    quality: { lowVram: '低显存', low: '轻量', medium: '常规' },
+    quality: {
+      lowVram: '低显存',
+      low: '轻量',
+      medium: '常规',
+      short: { lowVram: '低显存', low: '轻量', medium: '常规' },
+    },
     renderBackend: {
       label: '渲染后端',
       options: {
-        auto: '自动 (WebGPU 优先)',
+        auto: '自动 (WebGPU 优先，不可用时回退 WebGL2)',
         webgpu: 'WebGPU',
         webgl2: 'WebGL2',
       },
@@ -996,7 +996,6 @@ export const zhLocale = {
         webgl2: 'WebGL2',
       },
       hint: {
-        auto: '优先使用 WebGPU，不可用时自动回退 WebGL2',
         unsupported: '当前浏览器不支持 WebGPU，已使用 WebGL2',
         fallback: 'WebGPU 不可用，已自动回退 WebGL2',
       },
@@ -1004,16 +1003,14 @@ export const zhLocale = {
     antiAliasing: {
       label: '抗锯齿',
       options: {
-        auto: '自动 (随画质)',
-        taa: 'TAA 时域抗锯齿',
-        fxaa: 'FXAA 快速抗锯齿',
         off: '关闭抗锯齿',
+        fxaa: 'FXAA 快速抗锯齿',
+        taa: 'TAA 时域抗锯齿',
       },
       short: {
-        auto: '自动',
-        taa: 'TAA',
+        off: '关',
         fxaa: 'FXAA',
-        off: '关闭',
+        taa: 'TAA',
       },
       webglHint: '抗锯齿切换仅在 WebGPU 后端下可用',
     },
@@ -1025,21 +1022,17 @@ export const zhLocale = {
     },
     renderResolution: {
       label: '分辨率',
-      fine: '精致',
-      standard: '常规',
-      slightlyBlurry: '微糊',
-      blurry: '糊',
-      veryBlurry: '很糊',
     },
     shadows: '阴影',
     shadowDistance: {
-      label: '阴影距离',
       options: {
+        off: '关闭阴影',
         standard: '标准阴影距离',
         far: '远距离阴影',
         ultra: '超远距离阴影',
       },
       short: {
+        off: '关',
         standard: '标准',
         far: '远',
         ultra: '超远',
@@ -1047,18 +1040,19 @@ export const zhLocale = {
       webglHint: '阴影距离调节仅在 WebGPU 后端下可用',
     },
     furnitureLighting: {
-      label: '家具灯光',
+      label: '灯光',
       options: {
         off: '关闭家具局部光照',
         standard: '标准家具局部光照',
         high: '增强家具局部光照',
       },
       short: {
-        off: '关闭',
+        off: '关',
         standard: '标准',
         high: '增强',
       },
       webglHint: '家具灯光仅在 WebGPU 后端下可用',
+      homeLightingHint: '需开启仿真光照',
     },
     lampPreview: {
       label: '灯具预览',
@@ -1074,7 +1068,7 @@ export const zhLocale = {
       },
     },
     homeGrassDistance: {
-      label: '草地植被',
+      label: '草地',
       options: {
         off: '关闭地形草地植被',
         standard: '标准草地距离（125m）',
@@ -1082,7 +1076,7 @@ export const zhLocale = {
         ultra: '超远全岛草地（480m）',
       },
       short: {
-        off: '关闭',
+        off: '关',
         standard: '标准',
         far: '远',
         ultra: '超远',
@@ -1090,19 +1084,19 @@ export const zhLocale = {
       webglHint: '草地植被仅在 WebGPU 后端下可用',
     },
     resources: {
-      label: '资源占用',
+      label: '模型缓存',
       materials: '材质',
       models: '模型',
       shaders: '着色器',
-      clear: '释放缓存',
+      clear: '释放',
     },
     offscreenCache: {
-      limitLabel: '离屏渲染缓存上限',
-      limitOff: '不缓存',
-      limitCount: '{count} 个方案',
-      releaseLabel: '离屏渲染缓存',
-      cachedCount: '已缓存 {count} 个',
-      release: '释放缓存',
+      label: '离屏缓存',
+      hint: 'AI 后台渲染最多保留的离屏方案数，设为 0 则拍完即释放',
+      limitOff: '关',
+      limitCount: '上限 {count}',
+      release: '释放',
+      releaseWithCount: '释放 ({count})',
       released: '已释放离屏渲染缓存',
     },
     modelDye: {
@@ -1110,7 +1104,7 @@ export const zhLocale = {
       hint: '开启染色纹理加载',
     },
     modelGroupColor: {
-      label: '模型组合配色',
+      label: '组合着色',
       hint: '模型模式下用组合配色标记同组家具',
     },
     editAssist: '编辑辅助',
@@ -1410,9 +1404,10 @@ export const zhLocale = {
     },
     display: {
       label: '显示设置',
-      graphics: '家具渲染',
+      graphics: '画面质量',
       helpers: '显示辅助',
-      iconSize: '图标/方块大小',
+      advanced: '性能与缓存',
+      iconSize: '图标大小',
     },
     desktop: {
       label: '客户端设置',

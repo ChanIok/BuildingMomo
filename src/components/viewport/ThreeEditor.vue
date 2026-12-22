@@ -20,7 +20,11 @@ import {
   furnitureRender,
   releaseOffscreenRenderCache,
 } from '@/composables/renderer/furnitureRenderState'
-import type { LampCapableFurnitureLayer } from '@/lib/scheme/lampState'
+import type {
+  LampCapableFurnitureLayer,
+  LampStateOverrideMode,
+  LocalLightingTier,
+} from '@/lib/scheme/lampState'
 import { createSceneCapture } from '@/composables/viewport/sceneCapture'
 import { analysisCaptureBridgeKey } from '@/lib/sceneAnalysis/captureBridge'
 import { homeOutputUniforms } from '@/composables/environment/homeOutput'
@@ -43,6 +47,7 @@ import {
 import { TresCanvas } from '@tresjs/core'
 import { OrbitControls, TransformControls } from '@tresjs/cientos'
 import {
+  Color,
   Matrix4,
   Object3D,
   PCFShadowMap,
@@ -98,7 +103,7 @@ import {
 } from '@/composables/viewport/useSceneInvalidate'
 import { ORTHO_BASE_FRUSTUM_HEIGHT } from '@/lib/viewport/cameraUtils'
 import { computeClipFarFromWorldBounds } from '@/lib/viewport/cameraClipRange'
-import { useElementSize, useResizeObserver, useMediaQuery } from '@vueuse/core'
+import { useElementSize, useResizeObserver, useMediaQuery, usePreferredDark } from '@vueuse/core'
 import {
   readBoundOrbitPose,
   resolveBoundOrbitControls,
@@ -173,19 +178,13 @@ const isWebGpuActive = ref(false)
 // 监听容器尺寸变化，用于更新正交相机视锥体
 const { width: containerWidth, height: containerHeight } = useElementSize(threeContainerRef)
 
-const MAX_PERFORMANCE_PHYSICAL_PIXELS = 3840 * 2160
+const MAX_RENDER_PHYSICAL_PIXELS = 3840 * 2160
 const renderDpr = computed(() => {
-  let effectiveDpr = computeTierRenderDpr(
-    pixelRatio.value,
-    settingsStore.settings.renderResolution,
-    settingsStore.settings.renderQuality
-  )
-  if (renderQuality.shadingQuality !== 'original') {
-    const w = containerWidth.value
-    const h = containerHeight.value
-    if (w > 0 && h > 0 && w * h * effectiveDpr * effectiveDpr > MAX_PERFORMANCE_PHYSICAL_PIXELS) {
-      effectiveDpr = Math.max(0.5, Math.sqrt(MAX_PERFORMANCE_PHYSICAL_PIXELS / (w * h)))
-    }
+  let effectiveDpr = computeTierRenderDpr(pixelRatio.value, settingsStore.settings.renderResolution)
+  const w = containerWidth.value
+  const h = containerHeight.value
+  if (w > 0 && h > 0 && w * h * effectiveDpr * effectiveDpr > MAX_RENDER_PHYSICAL_PIXELS) {
+    effectiveDpr = Math.max(0.5, Math.sqrt(MAX_RENDER_PHYSICAL_PIXELS / (w * h)))
   }
   return effectiveDpr
 })
@@ -341,38 +340,27 @@ const {
   enabled: backgroundImageEnabled,
 })
 
-// 动态计算地图材质颜色（暗色模式下保留90%亮度）
-const mapColor = computed(() => {
-  const theme = settingsStore.settings.theme
-  const isDark =
-    theme === 'dark' ||
-    (theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-  return isDark ? 0xd9d9d9 : 0xffffff
-})
+const prefersDark = usePreferredDark()
+const isDarkTheme = computed(
+  () =>
+    settingsStore.settings.theme === 'dark' ||
+    (settingsStore.settings.theme === 'auto' && prefersDark.value)
+)
+
+// 动态计算地图材质颜色（暗色模式下保留 90% 亮度）
+const mapColor = computed(() => (isDarkTheme.value ? 0xd9d9d9 : 0xffffff))
 
 // 动态计算网格线颜色
-const gridColor = computed(() => {
-  const theme = settingsStore.settings.theme
-  const isDark =
-    theme === 'dark' ||
-    (theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-  return isDark ? '#a3a3a3' : '#cccccc'
-})
+const gridColor = computed(() => (isDarkTheme.value ? '#a3a3a3' : '#cccccc'))
 
-// 动态计算背景颜色
-const canvasClearColor = computed(() => {
-  const theme = settingsStore.settings.theme
-  const isDark =
-    theme === 'dark' ||
-    (theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-  return isDark ? '#1F1F1F' : '#FFFFFF'
-})
+// 主题原始底色（浅色 #FFFFFF，深色 #1F1F1F）
+const canvasClearColor = computed(() => (isDarkTheme.value ? '#1F1F1F' : '#FFFFFF'))
 const tresClearColor = computed(() => (isWebGpuActive.value ? '#000000' : canvasClearColor.value))
 const tresClearAlpha = computed(() => (isWebGpuActive.value ? 0 : 1))
 
-// 视口容器底色：Home 光照模式下跟随当前时段的雾/天际线明度（避免浅色主题下窗口拖拽边缘或瞬态露出 #FFFFFF 刺眼白底）
+// 视口容器底色：仅在开启背景且启用仿真光照时跟随当前时段雾色，其余直接采用主题纯净底色（浅色全白 / 深色深灰）
 const viewportBackdropColor = computed(() => {
-  if (settingsStore.settings.lightingMode !== 'home') {
+  if (!settingsStore.settings.showBackground || settingsStore.settings.lightingMode !== 'home') {
     return canvasClearColor.value
   }
   const [rLin, gLin, bLin] = sampleHomeTod(settingsStore.settings.todMinute).atmosphere.fogColor
@@ -385,6 +373,29 @@ const viewportBackdropColor = computed(() => {
   }
   return `#${toHexByte(rLin)}${toHexByte(gLin)}${toHexByte(bLin)}`
 })
+
+function syncSceneBackdropClear(): void {
+  const scene = activeThreeScene
+  if (scene) {
+    if (!settingsStore.settings.showBackground || settingsStore.settings.lightingMode !== 'home') {
+      scene.userData.webgpuClearColor = new Color(canvasClearColor.value)
+    } else {
+      delete scene.userData.webgpuClearColor
+    }
+    scene.background = null
+  }
+  if (activeWebGlRenderer && !isWebGpuActive.value) {
+    activeWebGlRenderer.setClearColor(canvasClearColor.value, 1)
+  }
+}
+
+const isHomeLightingActive = computed(() => settingsStore.settings.lightingMode === 'home')
+const effectiveFurnitureLighting = computed<LocalLightingTier>(() =>
+  isHomeLightingActive.value ? settingsStore.settings.furnitureLighting : 'off'
+)
+const effectiveLampPreviewMode = computed<LampStateOverrideMode>(() =>
+  isHomeLightingActive.value ? uiStore.lampPreviewMode : 'all-off'
+)
 
 const isCtrlPressed = computed(() => input.held.has('Ctrl'))
 const snapTemporarilyDisabled = computed(() => input.active('transform.disableSnap'))
@@ -406,9 +417,7 @@ const isGridVisible = computed(() => isGridMounted.value && settingsStore.settin
 
 const grassEnabled = computed(
   () =>
-    settingsStore.canUseExperimentalFeatures &&
-    settingsStore.settings.threeDisplayMode === 'model' &&
-    renderQuality.shadingQuality !== 'economy'
+    settingsStore.canUseExperimentalFeatures && settingsStore.settings.threeDisplayMode === 'model'
 )
 const grassShadingQuality = computed(() => renderQuality.shadingQuality)
 const grassAntialias = computed(() => renderQuality.antialias)
@@ -1172,7 +1181,8 @@ function applyWebGpuActiveState(active: boolean): void {
     })
     furnitureContext?.webgpu?.setAntiAliasing?.(settingsStore.settings.antiAliasing)
     furnitureContext?.webgpu?.setShadowDistance?.(settingsStore.settings.shadowDistance)
-    furnitureContext?.webgpu?.setLocalLighting?.(settingsStore.settings.furnitureLighting)
+    furnitureContext?.webgpu?.setLocalLighting?.(effectiveFurnitureLighting.value)
+    furnitureContext?.webgpu?.setAoEnabled?.(isHomeLightingActive.value)
     furnitureContext?.webgpu?.setHomeGrass?.(webgpuGrassPayload.value)
     syncWebGpuViewportSize()
     syncWebGpuSceneObjects(true)
@@ -1184,7 +1194,7 @@ function applyWebGpuActiveState(active: boolean): void {
 
   furnitureContext?.webgpu?.setHomeGrass?.(null)
   furnitureContext?.webgpu?.setGpuFrameListener?.(null)
-  activeWebGlRenderer?.setClearColor(canvasClearColor.value, 1)
+  syncSceneBackdropClear()
   if (activeWebGlRenderer) activeWebGlRenderer.shadowMap.needsUpdate = true
   if (changed) {
     captureRevision.value++
@@ -1431,6 +1441,7 @@ function handleTresReady(context: any) {
       }
     )
     sceneEnvironment.update(settingsStore.settings.lightingMode, settingsStore.settings.todMinute)
+    syncSceneBackdropClear()
     furnitureContext = installFurnitureRender(
       {
         renderer,
@@ -1442,7 +1453,8 @@ function handleTresReady(context: any) {
         renderBackend: settingsStore.settings.renderBackend,
         antiAliasing: settingsStore.settings.antiAliasing,
         shadowDistance: settingsStore.settings.shadowDistance,
-        localLighting: settingsStore.settings.furnitureLighting,
+        localLighting: effectiveFurnitureLighting.value,
+        aoEnabled: isHomeLightingActive.value,
         onContextRestored: () => {
           captureRevision.value++
           offscreenCaptureRevision.value++
@@ -1995,18 +2007,22 @@ watch(
     }
   }
 )
-watch(
-  () => settingsStore.settings.furnitureLighting,
-  (tier) => {
-    furnitureContext?.webgpu?.setLocalLighting?.(tier)
-    if (isWebGpuActive.value) {
-      captureRevision.value++
-      invalidateScene()
-    }
+watch(effectiveFurnitureLighting, (tier) => {
+  furnitureContext?.webgpu?.setLocalLighting?.(tier)
+  if (isWebGpuActive.value) {
+    captureRevision.value++
+    invalidateScene()
   }
-)
+})
+watch(isHomeLightingActive, (enabled) => {
+  furnitureContext?.webgpu?.setAoEnabled?.(enabled)
+  if (isWebGpuActive.value) {
+    captureRevision.value++
+    invalidateScene()
+  }
+})
 watch(
-  [() => uiStore.lampPreviewMode, furnitureRender],
+  [effectiveLampPreviewMode, furnitureRender],
   ([mode, layer], previous) => {
     const lampLayer = layer as LampCapableFurnitureLayer | null
     if (!lampLayer?.setLampStateOverride) return
@@ -2099,6 +2115,18 @@ watch(
   (minute) => {
     if (environmentTransition?.pending) void environmentTransition.request()
     else sceneEnvironment?.update(settingsStore.settings.lightingMode, minute)
+  }
+)
+watch(
+  [
+    () => settingsStore.settings.showBackground,
+    () => settingsStore.settings.lightingMode,
+    canvasClearColor,
+    isWebGpuActive,
+  ],
+  () => {
+    syncSceneBackdropClear()
+    invalidateScene()
   }
 )
 

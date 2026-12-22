@@ -3655,7 +3655,7 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
   const webgpuGrassPayload = shallowRef<HomeGrassPayload | null>(null)
   const error = shallowRef<string | null>(null)
 
-  const active = computed(() => options.enabled.value && options.shadingQuality.value !== 'economy')
+  const active = options.enabled
   const effectiveTerrainEnabled = computed(
     () =>
       Boolean(options.terrainEnabled?.value) && (options.grassDistance?.value ?? 'far') !== 'off'

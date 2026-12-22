@@ -5,20 +5,19 @@ import { matrixTransform } from '@/lib/transform/matrixTransform'
 import { makeAppItem } from '../../fixtures/item'
 
 describe('renderQuality.computeTierRenderDpr', () => {
-  it('computes tier-scaled DPR caps for original, performance, and economy', () => {
-    expect(computeTierRenderDpr(2.5, 100, 'original')).toBeCloseTo(2.0, 6)
-    expect(computeTierRenderDpr(1.5, 80, 'original')).toBeCloseTo(1.2, 6)
-
-    expect(computeTierRenderDpr(2.0, 100, 'performance')).toBeCloseTo(1.25 * 0.9, 6)
-    expect(computeTierRenderDpr(1.0, 80, 'performance')).toBeCloseTo(1.0 * 0.9 * 0.8, 6)
-
-    expect(computeTierRenderDpr(2.0, 100, 'economy')).toBeCloseTo(0.75, 6)
-    expect(computeTierRenderDpr(0.8, 100, 'economy')).toBeCloseTo(0.8 * 0.75, 6)
+  it('computes explicit resolution-scaled DPR (capped at 2.0)', () => {
+    expect(computeTierRenderDpr(2.5, 100)).toBeCloseTo(2.0, 6)
+    expect(computeTierRenderDpr(1.5, 80)).toBeCloseTo(1.2, 6)
+    expect(computeTierRenderDpr(2.0, 100)).toBeCloseTo(2.0, 6)
+    expect(computeTierRenderDpr(2.0, 90)).toBeCloseTo(1.8, 6)
+    expect(computeTierRenderDpr(1.0, 90)).toBeCloseTo(0.9, 6)
+    expect(computeTierRenderDpr(2.0, 75)).toBeCloseTo(1.5, 6)
+    expect(computeTierRenderDpr(0.8, 100)).toBeCloseTo(0.8, 6)
   })
 
   it('falls back safely for non-positive or non-finite DPR and resolution inputs', () => {
-    expect(computeTierRenderDpr(NaN, 100, 'original')).toBeCloseTo(1.0, 6)
-    expect(computeTierRenderDpr(0, 0, 'performance')).toBeCloseTo(0.9, 6)
+    expect(computeTierRenderDpr(NaN, 100)).toBeCloseTo(1.0, 6)
+    expect(computeTierRenderDpr(0, 0)).toBeCloseTo(1.0, 6)
     expect(getRenderQuality('performance').shadingQuality).toBe('performance')
   })
 })

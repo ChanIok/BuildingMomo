@@ -11,6 +11,7 @@ import {
   LOCAL_LIGHTING_TIERS,
   MATERIAL_ASSET_PROFILES,
   RENDER_BACKENDS,
+  RENDER_QUALITY_PRESETS,
   SHADOW_DISTANCE_TIERS,
   isAntiAliasingPreference,
   isHomeDockTheme,
@@ -267,24 +268,21 @@ it('restores valid persisted renderBackend and detects navigator.gpu availabilit
   expect(isWebGpuSupported()).toBe(true)
 })
 
-it('persists, validates, defaults to auto, preserves legacy persisted values, and resets antiAliasing preference', async () => {
-  expect(ANTI_ALIASING_MODES).toEqual(['auto', 'taa', 'fxaa', 'off'])
-  expect(isAntiAliasingPreference('auto')).toBe(true)
+it('persists, validates, migrates legacy auto to tier AA, and resets explicit antiAliasing preference', async () => {
+  expect(ANTI_ALIASING_MODES).toEqual(['off', 'fxaa', 'taa'])
+  expect(isAntiAliasingPreference('auto')).toBe(false)
   expect(isAntiAliasingPreference('taa')).toBe(true)
   expect(isAntiAliasingPreference('fxaa')).toBe(true)
   expect(isAntiAliasingPreference('off')).toBe(true)
   expect(isAntiAliasingPreference('dlss')).toBe(false)
   expect(isAntiAliasingPreference(undefined)).toBe(false)
 
-  localStorage.setItem('buildingmomo_settings', JSON.stringify({ antiAliasing: 'invalid-aa' }))
+  localStorage.setItem(
+    'buildingmomo_settings',
+    JSON.stringify({ renderQuality: 'original', antiAliasing: 'auto' })
+  )
   const store = useSettingsStore()
-  expect(store.settings.antiAliasing).toBe('auto')
-
-  store.settings.antiAliasing = 'taa'
-  await nextTick()
-  expect(JSON.parse(localStorage.getItem('buildingmomo_settings') ?? '{}')).toMatchObject({
-    antiAliasing: 'taa',
-  })
+  expect(store.settings.antiAliasing).toBe('taa')
 
   store.settings.antiAliasing = 'fxaa'
   await nextTick()
@@ -296,12 +294,62 @@ it('persists, validates, defaults to auto, preserves legacy persisted values, an
   await nextTick()
   expect(store.settings.antiAliasing).toBe('off')
 
+  store.settings.renderQuality = 'economy'
   ;(store.settings as { antiAliasing: string }).antiAliasing = 'corrupted'
-  expect(store.settings.antiAliasing).toBe('auto')
+  expect(store.settings.antiAliasing).toBe('off')
 
-  store.settings.antiAliasing = 'off'
+  store.settings.antiAliasing = 'taa'
   store.resetSettings()
-  expect(store.settings.antiAliasing).toBe('auto')
+  expect(store.settings.antiAliasing).toBe('fxaa')
+})
+
+it('applies explicit renderQuality presets on click, tracks customization (*), and never auto-overwrites user overrides on load', () => {
+  vi.stubEnv('VITE_ENABLE_SECURE_MODE', 'true')
+  localStorage.setItem('momo_lab_password', 'dev')
+  // User previously customized performance tier to 100% resolution + TAA: reload MUST keep 100% + TAA without overwriting!
+  localStorage.setItem(
+    'buildingmomo_settings',
+    JSON.stringify({
+      renderQuality: 'performance',
+      renderResolution: 100,
+      antiAliasing: 'taa',
+      shadowsEnabled: true,
+      shadowDistance: 'far',
+      furnitureLighting: 'standard',
+      homeGrassDistance: 'far',
+    })
+  )
+  const store = useSettingsStore()
+  expect(store.settings.renderQuality).toBe('performance')
+  expect(store.settings.renderResolution).toBe(100)
+  expect(store.settings.antiAliasing).toBe('taa')
+  expect(store.isRenderQualityCustomized).toBe(true)
+
+  // Clicking the active 'performance' preset again resets sub-switches to performance preset and clears customization (*)
+  store.applyRenderQualityPreset('performance')
+  expect(store.settings).toMatchObject({
+    renderQuality: 'performance',
+    ...RENDER_QUALITY_PRESETS.performance,
+  })
+  expect(store.isRenderQualityCustomized).toBe(false)
+
+  // Applying economy and original presets sets all visible switches explicitly
+  store.applyRenderQualityPreset('economy')
+  expect(store.settings).toMatchObject({
+    renderQuality: 'economy',
+    ...RENDER_QUALITY_PRESETS.economy,
+  })
+  expect(store.isRenderQualityCustomized).toBe(false)
+
+  store.settings.furnitureLighting = 'standard'
+  expect(store.isRenderQualityCustomized).toBe(true)
+
+  store.applyRenderQualityPreset('original')
+  expect(store.settings).toMatchObject({
+    renderQuality: 'original',
+    ...RENDER_QUALITY_PRESETS.original,
+  })
+  expect(store.isRenderQualityCustomized).toBe(false)
 })
 
 it('persists, validates, defaults to far, and resets shadowDistance preference', async () => {
@@ -459,4 +507,50 @@ it('persists, validates, defaults to lite, and resets materialAssetProfile inclu
   store.settings.materialAssetProfile = 'low'
   store.resetSettings()
   expect(store.settings.materialAssetProfile).toBe('lite')
+})
+
+it('ignores inactive furnitureLighting in isRenderQualityCustomized when Home lighting is off', () => {
+  vi.stubEnv('VITE_ENABLE_SECURE_MODE', 'true')
+  localStorage.setItem('momo_lab_password', 'dev')
+  const store = useSettingsStore()
+  store.applyRenderQualityPreset('performance')
+  store.settings.lightingMode = 'home'
+  expect(store.isRenderQualityCustomized).toBe(false)
+
+  store.settings.furnitureLighting = 'high'
+  expect(store.isRenderQualityCustomized).toBe(true)
+
+  // Turning off Home lighting disables furniture local lighting, so it must not show a false * badge.
+  store.settings.lightingMode = 'studio'
+  expect(store.isRenderQualityCustomized).toBe(false)
+})
+
+it('skips WebGPU-only fields in isRenderQualityCustomized once WebGL2 backend is resolved', () => {
+  vi.stubEnv('VITE_ENABLE_SECURE_MODE', 'true')
+  localStorage.setItem('momo_lab_password', 'dev')
+  const store = useSettingsStore()
+  store.applyRenderQualityPreset('performance')
+  store.settings.showBackground = true
+  store.settings.homeTerrainEnabled = true
+  store.setActiveRenderBackend('webgl2')
+
+  store.settings.shadowDistance = 'ultra'
+  store.settings.antiAliasing = 'taa'
+  store.settings.homeGrassDistance = 'off'
+  expect(store.isRenderQualityCustomized).toBe(false)
+
+  store.settings.renderResolution = 100
+  expect(store.isRenderQualityCustomized).toBe(true)
+
+  store.settings.renderResolution = RENDER_QUALITY_PRESETS.performance.renderResolution
+  expect(store.isRenderQualityCustomized).toBe(false)
+
+  store.settings.shadowsEnabled = false
+  expect(store.isRenderQualityCustomized).toBe(true)
+
+  store.settings.shadowsEnabled = true
+  expect(store.isRenderQualityCustomized).toBe(false)
+
+  store.setActiveRenderBackend('webgpu')
+  expect(store.isRenderQualityCustomized).toBe(true)
 })

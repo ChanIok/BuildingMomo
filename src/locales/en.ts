@@ -986,7 +986,7 @@ export const enLocale = {
       auto: 'System',
     },
     furnitureTooltip: {
-      label: 'Furniture Tooltips',
+      label: 'Hover Tooltips',
       hint: 'Show name and icon on hover',
     },
     background: {
@@ -996,18 +996,13 @@ export const enLocale = {
       real: 'Real',
     },
     homeDecor: {
-      label: 'Home Decorations',
+      label: 'Decor',
       mixed: 'Mixed',
-      customize: 'Customize Parts',
+      customize: 'Customize Zones',
       themes: {
         default: 'Default',
         journey: 'Treasured Journey',
         prismatic: 'Treasured Journey: Prismatic',
-      },
-      themesPreset: {
-        default: 'Default',
-        journey: 'Journey',
-        prismatic: 'Prismatic',
       },
       themesShort: {
         default: 'Base',
@@ -1024,16 +1019,21 @@ export const enLocale = {
       },
     },
     modelAssets: {
-      label: 'Material Quality',
+      label: 'Material',
     },
     modelGeometry: {
-      label: 'Model Quality',
+      label: 'Model',
     },
-    quality: { lowVram: 'Low VRAM', low: 'Lite', medium: 'Standard' },
+    quality: {
+      lowVram: 'Low VRAM',
+      low: 'Lite',
+      medium: 'Standard',
+      short: { lowVram: 'Low', low: 'Lite', medium: 'Std' },
+    },
     renderBackend: {
-      label: 'Render Backend',
+      label: 'Backend',
       options: {
-        auto: 'Auto (WebGPU preferred)',
+        auto: 'Auto (WebGPU preferred, WebGL2 fallback)',
         webgpu: 'WebGPU',
         webgl2: 'WebGL2',
       },
@@ -1047,24 +1047,21 @@ export const enLocale = {
         webgl2: 'WebGL2',
       },
       hint: {
-        auto: 'Prefers WebGPU with automatic WebGL2 fallback.',
         unsupported: 'WebGPU is unavailable in this browser; using WebGL2.',
         fallback: 'WebGPU unavailable; fell back to WebGL2.',
       },
     },
     antiAliasing: {
-      label: 'Anti-Aliasing',
+      label: 'Anti-Alias',
       options: {
-        auto: 'Auto (By Quality)',
-        taa: 'TAA (Temporal Anti-Aliasing)',
-        fxaa: 'FXAA (Fast Approximate Anti-Aliasing)',
         off: 'Off',
+        fxaa: 'FXAA (Fast Approximate Anti-Aliasing)',
+        taa: 'TAA (Temporal Anti-Aliasing)',
       },
       short: {
-        auto: 'Auto',
-        taa: 'TAA',
-        fxaa: 'FXAA',
         off: 'Off',
+        fxaa: 'FXAA',
+        taa: 'TAA',
       },
       webglHint: 'Anti-aliasing mode applies when using the WebGPU backend.',
     },
@@ -1076,29 +1073,25 @@ export const enLocale = {
     },
     renderResolution: {
       label: 'Resolution',
-      fine: 'Fine',
-      standard: 'Standard',
-      slightlyBlurry: 'Slightly blurry',
-      blurry: 'Blurry',
-      veryBlurry: 'Very blurry',
     },
     shadows: 'Shadows',
     shadowDistance: {
-      label: 'Shadow Distance',
       options: {
+        off: 'Disable shadows',
         standard: 'Standard shadow distance',
         far: 'Far shadow distance',
         ultra: 'Ultra shadow distance',
       },
       short: {
-        standard: 'Standard',
+        off: 'Off',
+        standard: 'Std',
         far: 'Far',
         ultra: 'Ultra',
       },
       webglHint: 'Shadow distance applies when using the WebGPU backend.',
     },
     furnitureLighting: {
-      label: 'Furniture Lights',
+      label: 'Lights',
       options: {
         off: 'Disable furniture local lighting',
         standard: 'Standard furniture local lighting',
@@ -1106,10 +1099,11 @@ export const enLocale = {
       },
       short: {
         off: 'Off',
-        standard: 'Standard',
+        standard: 'Std',
         high: 'High',
       },
       webglHint: 'Furniture lights apply when using the WebGPU backend.',
+      homeLightingHint: 'Requires Home lighting',
     },
     lampPreview: {
       label: 'Lamp Preview',
@@ -1125,7 +1119,7 @@ export const enLocale = {
       },
     },
     homeGrassDistance: {
-      label: 'Lawn Grass',
+      label: 'Grass',
       options: {
         off: 'Disable terrain lawn grass',
         standard: 'Standard grass distance (125m)',
@@ -1134,26 +1128,26 @@ export const enLocale = {
       },
       short: {
         off: 'Off',
-        standard: 'Standard',
+        standard: 'Std',
         far: 'Far',
         ultra: 'Ultra',
       },
       webglHint: 'Terrain lawn grass applies when using the WebGPU backend.',
     },
     resources: {
-      label: 'Resources',
+      label: 'Model Cache',
       materials: 'Materials',
       models: 'Models',
       shaders: 'Shaders',
-      clear: 'Clear cache',
+      clear: 'Clear',
     },
     offscreenCache: {
-      limitLabel: 'Offscreen Render Pool Limit',
+      label: 'Offscreen',
+      hint: 'Max background AI offscreen schemes retained (0 releases immediately)',
       limitOff: 'Off',
-      limitCount: '{count} schemes',
-      releaseLabel: 'Offscreen Cache',
-      cachedCount: '{count} cached',
-      release: 'Clear cache',
+      limitCount: 'Max {count}',
+      release: 'Clear',
+      releaseWithCount: 'Clear ({count})',
       released: 'Offscreen render cache released',
     },
     modelDye: {
@@ -1161,7 +1155,7 @@ export const enLocale = {
       hint: 'Enable dye texture loading',
     },
     modelGroupColor: {
-      label: 'Group Tint In Model Mode',
+      label: 'Group Tint',
       hint: 'Tint models with their group color',
     },
     editAssist: 'Editor Assistance',
@@ -1464,9 +1458,10 @@ export const enLocale = {
     },
     display: {
       label: 'Display Settings',
-      graphics: 'Furniture Rendering',
+      graphics: 'Graphics Quality',
       helpers: 'Display Aids',
-      iconSize: 'Icon/Block Size',
+      advanced: 'Performance & Cache',
+      iconSize: 'Icon Scale',
     },
     desktop: {
       label: 'Desktop Settings',

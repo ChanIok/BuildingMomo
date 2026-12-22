@@ -44,18 +44,19 @@ it('reuses hashed furniture-v3 assets of matching size and removes stale output 
   const lite = 'models-lite/chair-0123456789abcdef.glb'
   const texture = 'textures/b-0123456789abcdef.bin'
   const pooledTexture = 'textures/low/b-fedcba9876543210.bin'
+  const program = 'programs/p-0123456789abcdef.bin'
 
   writeFileSync(join(root, 'index.html'), '<main></main>')
-  for (const dir of ['models-full', 'models-lite', 'textures/low']) {
+  for (const dir of ['models-full', 'models-lite', 'textures/low', 'programs']) {
     mkdirSync(join(src, dir), { recursive: true })
   }
-  for (const file of [model, lite, texture, pooledTexture, 'manifest.json']) {
+  for (const file of [model, lite, texture, pooledTexture, program, 'manifest.json']) {
     writeFileSync(join(src, file), 'old')
   }
   await buildWithPlugin(root)
 
   const stamp = new Date('2020-01-01T00:00:00Z')
-  for (const file of [model, texture, pooledTexture]) {
+  for (const file of [model, texture, pooledTexture, program]) {
     utimesSync(join(dest, file), stamp, stamp)
   }
   writeFileSync(join(dest, lite), 'x')
@@ -65,7 +66,7 @@ it('reuses hashed furniture-v3 assets of matching size and removes stale output 
   writeFileSync(stale, 'old')
   await buildWithPlugin(root)
 
-  for (const file of [model, texture, pooledTexture]) {
+  for (const file of [model, texture, pooledTexture, program]) {
     expect(statSync(join(dest, file)).mtime).toEqual(stamp)
   }
   expect(readFileSync(join(dest, lite), 'utf8')).toBe('old')
@@ -74,8 +75,10 @@ it('reuses hashed furniture-v3 assets of matching size and removes stale output 
   expect(existsSync(stale)).toBe(false)
 
   rmSync(join(src, model))
+  rmSync(join(src, program))
   await buildWithPlugin(root)
   expect(existsSync(join(dest, model))).toBe(false)
+  expect(existsSync(join(dest, program))).toBe(false)
   expect(existsSync(join(root, 'dist/index.html'))).toBe(true)
 })
 

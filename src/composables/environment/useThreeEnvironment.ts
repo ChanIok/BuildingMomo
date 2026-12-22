@@ -40,7 +40,13 @@ interface EnvironmentEntry {
 }
 
 const WHITE = [1, 1, 1] as const
-const FILL_INTENSITY = 2
+const STUDIO_HEMI_SKY_COLOR = 0xdcebff
+const STUDIO_HEMI_GROUND_COLOR = 0xa8a49c
+const STUDIO_HEMI_INTENSITY = 3.0
+const STUDIO_SUN_COLOR = 0xfff5e8
+const STUDIO_SUN_INTENSITY = 3.0
+const STUDIO_ENV_SKY_TINT = [0.55, 0.74, 0.98] as const
+const STUDIO_ENV_GROUND_TINT = [0.24, 0.23, 0.21] as const
 
 export interface SceneEnvironmentOptions {
   onEnvironmentReady?: () => void
@@ -386,24 +392,24 @@ export function createSceneEnvironment(
         bounce.groundColor
       )
     } else {
-      // Align Y-up RoomEnvironment to the Z-up editor world and let HemisphereLight supply diffuse fill.
+      // Lightweight studio daylight: Z-up sky hemisphere fill + zero-texture procedural sky backdrop.
       const outputUniforms = homeOutputUniforms(renderer)
       outputUniforms.editorPaperCharSunScale.value = 1
       outputUniforms.editorPaperCharIndirectScale.value = 1
       outputUniforms.editorPaperCharFillScale.value = 0
       scene.environmentRotation.set(Math.PI / 2, 0, 0, 'XYZ')
       scene.backgroundRotation.copy(previous.backgroundRotation)
-      scene.environmentIntensity = 0.3
+      scene.environmentIntensity = 0.65
       scene.userData.homeDayWeight = 1
-      sun.color.set(0xfff4e6)
-      sun.intensity = 2
-      hemisphere.color.set(0xffffff)
-      hemisphere.groundColor.set(0x888888)
-      hemisphere.intensity = FILL_INTENSITY
+      sun.color.set(STUDIO_SUN_COLOR)
+      sun.intensity = STUDIO_SUN_INTENSITY
+      hemisphere.color.set(STUDIO_HEMI_SKY_COLOR)
+      hemisphere.groundColor.set(STUDIO_HEMI_GROUND_COLOR)
+      hemisphere.intensity = STUDIO_HEMI_INTENSITY
       probe.intensity = 0
       hemisphere.position.set(0, 0, 1)
       setEnvironmentDiffuseWeight(renderer, 0)
-      setEnvironmentReflection(renderer, WHITE, WHITE)
+      setEnvironmentReflection(renderer, WHITE, WHITE, STUDIO_ENV_SKY_TINT, STUDIO_ENV_GROUND_TINT)
     }
     positionLight()
     invalidate()
