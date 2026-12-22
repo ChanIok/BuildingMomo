@@ -52,6 +52,38 @@ afterEach(() => {
 })
 
 describe('incremental itemsMap, itemIndexById & O(|moved|) commit', () => {
+  it('updates species counts on replacement, append, truncation and rebuild, not transforms', () => {
+    const store = useEditorStore()
+    store.createScheme('load')
+    const items = store.activeScheme!.items
+    const a = makeAppItem({ internalId: 'a', gameId: 1 })
+    const b = makeAppItem({ internalId: 'b', gameId: 1 })
+    const c = makeAppItem({ internalId: 'c', gameId: 2 })
+    items.value = [a, b]
+    const initial = store.furnitureCounts
+    expect([...initial]).toEqual([[1, 2]])
+    items.value = [
+      { ...a, x: 10 },
+      { ...b, y: 20 },
+    ]
+    expect(store.furnitureCounts).toBe(initial)
+    const moved = items.value[0]!
+    items.value = [moved, { ...items.value[1]!, gameId: 2 }]
+    expect([...store.furnitureCounts]).toEqual([
+      [1, 1],
+      [2, 1],
+    ])
+    const pair = items.value
+    items.value = [...pair, c]
+    expect(store.furnitureCounts.get(2)).toBe(2)
+    items.value = pair
+    expect(store.furnitureCounts.get(2)).toBe(1)
+    items.value = [c]
+    expect([...store.furnitureCounts]).toEqual([[2, 1]])
+    store.createScheme('empty')
+    expect(store.furnitureCounts.size).toBe(0)
+  })
+
   it('maintains Map compatibility, reactive updates, and exact indices across transforms, swaps, appends, and removals', () => {
     const store = useEditorStore()
     store.createScheme('commit-perf')

@@ -28,7 +28,7 @@ vars 是会话持久化普通对象，仅支持有限数值 JSON 数据与家具
 
 ## 通用约定
 - 坐标与字段：Vector3 = {x,y,z}；position/bounds 为世界厘米、Z 向上；rotation 为视觉角度（度）；scale 为视觉 x/y/z；colors 为 {区域号:色盘编号}（未染色为 {}，写 0 或 {} 恢复默认色）。
-- Furniture = {ref,instanceId,gameId,name,groupId,position,rotation,scale,colors,bounds:{min,max,source:'model-aabb'|'furniture-box'|'slide-path'}|null,load,localLoad}；load 为该家具首件总负载（同种重复件单件为 Math.ceil(load/2)），localLoad 为局部区块负载（重复不折半）。
+- Furniture = {ref,instanceId,gameId,name,groupId,position,rotation,scale,colors,bounds:{min,max,source:'model-aabb'|'furniture-box'|'slide-path'}|null,load,localLoad}；load 为首件总负载，localLoad 为单件局部负载。
 - position 是家具轴点（未必在几何中心或底面），精确占空以 bounds 为准；bounds 为保守 AABB，接近不证明接触；ref 由宿主管理，须传读取到的家具对象或保留原 ref。
 - 方案目标：省略 schemeId 时使用本轮固定的默认方案（createScheme/switchScheme 不改变默认方案，操作新方案须显式传其 id）；api.camera() 与 kind:'viewport' 面板始终读取当前打开的 3D 视口。
 
@@ -45,10 +45,7 @@ api.categories() → 背包家具分类树 [{id,name,parentId,itemCount}]（含�
 api.catalog({query?,categoryId?,gameIds?,offset?,limit?}) → 宿主端按关键词、分类（自动包含子分类）或精确 gameId 筛选；至少传三者之一，单次上限 100 条（超限时显式传 offset/limit 分页）。返回 {gameId,name,categoryId,sizeCm,scaleRange,rotationAllowed,colors,load,localLoad,combination,combinationColorPresets?}；sizeCm 为 [长,宽,高]（cm），scaleRange 约束视觉 x/y/z 各轴，colors 为 {区域号:可选色盘编号数组} 或 null，组合预制（combination:true）的 load/localLoad 为其独立展开后的参考总值（实际增量取决于场景已有同种家具）。
 api.buildArea() → 世界空间可建造区域 {loaded,coordinateSystem,zRange,maxGroupSize,bounds,polygons}。
 api.validate(schemeIdOrOptions?,options?) → 实时校验越界、缩放、染色、重复家具，以及可选的旋转轴限制（checkRotation）与单组 50 件上限（checkGroupSize）。可传 schemeId、{schemeId?,checkRotation?,checkGroupSize?} 或 (schemeId,{checkRotation?,checkGroupSize?})；后两项默认随编辑器限制开关，也可显式覆盖。
-api.load(target?,options?) → 计算总负载与分层 5×5 局部负载，可传 ()、schemeId、(schemeId,options)、(items,options?) 或 ({schemeId?,items?,mode?,abilityLevel?,topCells?,topSpecies?})：
-  - 分析整套方案时计入全部家具（含隐藏/锁定组，与游戏保存校验一致）；items 也支持场景 Furniture[] 或候选 [{gameId,position?,count?}]（组合 gameId 自动按成员展开测算）。
-  - 公式：总负载按同 gameId 首件 load + (count-1)*Math.ceil(load/2) 累加，家园岛上限按建造等级 abilityLevel(1..10，默认10) 为 300k/350k/350k/400k/400k/450k/450k/500k/500k/500k，大世界(mode:'world')上限 100k；家园岛局部负载按 40×40 10m 区块与 4 个高度带（band 1..4: -3500~800 / 800~2000 / 2000~4000 / >=4000 cm），每格 areaLoad 为同层 5×5（50×50m）邻域 localLoad 之和（上限 3000，>=2700 预警）。
-  - 返回 {mode,scope,abilityLevel,totalFurniture,hiddenOrLockedFurniture,uniqueSpecies,totalLoad,maxTotalLoad,totalPercent,totalOverLimit,overLimit,local:{limit,warningThreshold,occupiedCells,peakAreaLoad,peakCell,overLimitCellCount,nearLimitCellCount,overLimit,bands,hotCells}|null,topSpecies}；hotCells 含世界空间 worldBounds 与 5×5 windowWorldBounds。
+api.load(target?,options?) → 默认统计完整方案（含隐藏、锁定）；可传 schemeId、候选 [{gameId,position?,count?}] 或选项对象 {schemeId?,items?,mode?,maxTotalLoad?,topCells?,topSpecies?}。返回 totalLoad、totalOverLimit、local.hotCells 和 topSpecies。家园未指定上限时总量超限未知（null）；大世界固定 10 万，无局部负载。
 
 ## 渲染（唯一出图入口）
 api.render(panels,layout?) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图。panels 为非空数组，支持渲染前台或任意后台方案（可跨方案拼图）：
@@ -76,8 +73,7 @@ api.math.dominantFrame(items) → {yaw,origin,support}，估计非空家具集�
 api.math.toFrame(pos,frame) / api.math.fromFrame(pos,frame) → 世界坐标与主轴局部坐标互转。
 api.math.gap(boundsA,boundsB) → 保守 AABB 最短距离（cm，任一为 null 返回 null，0 表示接触或重叠）。
 api.math.inBuildArea(point:{x,y,z?},buildArea) → 判断世界坐标点是否在 api.buildArea() 区域内。
-api.math.speciesLoad(unitLoad,count=1) → 同种家具 count 件总负载（首件 unitLoad，重复件 Math.ceil(unitLoad/2)）。
-api.math.homeLoadCell(point:{x,y,z?}) → 世界坐标点所属负载区块 {key,x,y,band,inGrid,zRangeCm,worldBounds,windowWorldBounds}（自动换算世界/存档 Y 轴；可用 c.band===hot.band && Math.abs(c.x-hot.x)<=2 && Math.abs(c.y-hot.y)<=2 筛出任一热点格 5×5 邻域内的贡献家具）。
+api.math.speciesLoad(unitLoad,count=1) → 同种家具总负载。api.math.homeLoadCell(point) → 世界坐标所在区块 {key,x,y,band,...}。
 api.math.inViewport(items,camera,{margin?}?) → {item,screen:{x,y},distance}[]，按 api.camera() 视锥筛选视野内家具（screen.x 0左→1右、y 0上→1下，按 distance 升序）。
 
 ## 常用工作流与示例
@@ -587,7 +583,7 @@ export function createWorkbenchTools(
                   'schemeId',
                   'items',
                   'mode',
-                  'abilityLevel',
+                  'maxTotalLoad',
                   'topCells',
                   'topSpecies',
                 ])
@@ -614,12 +610,11 @@ export function createWorkbenchTools(
           )
             throw new AiError('invalid_input', 'load mode must be "island" or "world"')
           if (
-            parsedOptions.abilityLevel !== undefined &&
-            (!Number.isSafeInteger(parsedOptions.abilityLevel) ||
-              (parsedOptions.abilityLevel as number) < 1 ||
-              (parsedOptions.abilityLevel as number) > 10)
+            parsedOptions.maxTotalLoad !== undefined &&
+            (!Number.isSafeInteger(parsedOptions.maxTotalLoad) ||
+              (parsedOptions.maxTotalLoad as number) < 1)
           )
-            throw new AiError('invalid_input', 'load abilityLevel must be an integer in 1..10')
+            throw new AiError('invalid_input', 'load maxTotalLoad must be a positive safe integer')
           for (const key of ['topCells', 'topSpecies'] as const) {
             const n = parsedOptions[key]
             if (
@@ -651,8 +646,8 @@ export function createWorkbenchTools(
                 ...(parsedOptions.mode !== undefined
                   ? { mode: parsedOptions.mode as 'island' | 'world' }
                   : {}),
-                ...(parsedOptions.abilityLevel !== undefined
-                  ? { abilityLevel: parsedOptions.abilityLevel as number }
+                ...(parsedOptions.maxTotalLoad !== undefined
+                  ? { maxTotalLoad: parsedOptions.maxTotalLoad as number }
                   : {}),
                 ...(parsedOptions.topCells !== undefined
                   ? { topCells: parsedOptions.topCells as number }

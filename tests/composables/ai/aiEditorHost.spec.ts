@@ -940,11 +940,10 @@ it('calculates full-scheme load (including hidden/locked groups), expands combin
   ]
   scheme.lockedGroupIds.value = new Set([7])
 
-  const islandReport = host.load({ schemeId: scheme.id, abilityLevel: 4 }, 'en')
+  const islandReport = host.load({ schemeId: scheme.id, maxTotalLoad: 400000 }, 'en')
   expect(islandReport).toMatchObject({
     mode: 'island',
     scope: 'scheme',
-    abilityLevel: 4,
     totalFurniture: 2,
     hiddenOrLockedFurniture: 1,
     totalLoad: 155 + 78,

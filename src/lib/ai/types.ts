@@ -298,7 +298,7 @@ export interface SchemeLoadOptions {
   schemeId?: string
   items?: readonly LoadCandidateInput[]
   mode?: import('@/lib/scheme/homeLoad').HomeLoadMode
-  abilityLevel?: number
+  maxTotalLoad?: number
   topCells?: number
   topSpecies?: number
 }

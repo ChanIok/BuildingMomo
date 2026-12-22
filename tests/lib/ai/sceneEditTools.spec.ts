@@ -300,7 +300,7 @@ it('exposes load values on catalog/items and computes scheme & candidate load re
   const { output } = await f.run(`
     const cat = await api.catalog({ gameIds: [1, 2] })
     const items = await api.items()
-    const schemeLoad = await api.load({ abilityLevel: 2 })
+    const schemeLoad = await api.load({ maxTotalLoad: 350000 })
     const peak = schemeLoad.local.peakCell
     const contributors = items.filter((item) => {
       const c = api.math.homeLoadCell(item.position)
@@ -344,7 +344,7 @@ it('exposes load values on catalog/items and computes scheme & candidate load re
     ],
   })
 
-  const bad = await f.run('await api.load({ abilityLevel: 11 })')
+  const bad = await f.run('await api.load({ maxTotalLoad: 0 })')
   expect(bad.output.ok).toBe(false)
   expect(bad.output.error?.code).toBe('invalid_input')
 })

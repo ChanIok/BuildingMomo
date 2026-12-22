@@ -492,7 +492,7 @@ export function useAiEditorHost(
         return analyzeHomeLoad(entries, getMeta, {
           mode,
           scope: 'items',
-          abilityLevel: options.abilityLevel,
+          maxTotalLoad: options.maxTotalLoad,
           topCells: options.topCells,
           topSpecies: options.topSpecies,
         })
@@ -518,7 +518,7 @@ export function useAiEditorHost(
       return analyzeHomeLoad(entries, getMeta, {
         mode,
         scope: 'scheme',
-        abilityLevel: options.abilityLevel,
+        maxTotalLoad: options.maxTotalLoad,
         hiddenOrLockedFurniture,
         topCells: options.topCells,
         topSpecies: options.topSpecies,

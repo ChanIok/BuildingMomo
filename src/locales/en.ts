@@ -1367,6 +1367,7 @@ export const enLocale = {
       pausedTip: 'Another tab holds auto-save. Click to transfer auto-save ownership to this tab',
     },
     stats: {
+      load: 'Load {count}',
       total: 'Total {count}',
       selected: 'Selected {count}',
       groups: 'Groups {count}',

@@ -55,33 +55,33 @@ await api.render([{ items: vars.selected, label: '选区' }])
 
 通用工作原则放在系统提示，接口契约与示例放在工具说明，整理方法放在按需指南，三者各述其职。基础 API 契约与可执行示例直接由 `tools.ts` 的 `execute_js.description` 随工具声明发送，计入工具上下文预算，不再先执行帮助调用，也不在系统提示词中重复整份说明。`api.help(topic)` 只读取较长的场景指南，例如 `console.log(await api.help("guide:organization"))`。
 
-| API                                  | 职责                                                                     |
-| ------------------------------------ | ------------------------------------------------------------------------ |
-| `api.schemes()`                      | 已加载方案的 `{id,name,active,source,itemCount}` 目录                    |
-| `api.createScheme(name?, options?)`  | 新建本地空方案；默认切为前台激活标签，传 `{activate:false}` 后台静默创建 |
-| `api.switchScheme(schemeId)`         | 切换前台激活标签到指定已加载方案（供实景 viewport 截图等）               |
-| `api.items(schemeId?)`               | 读取可见、未锁定家具的完整快照到执行环境                                 |
-| `api.selection(schemeId?)`           | 捕获调用时的精确选区；空选区就是空数组                                   |
-| `api.structure(schemeId?)`           | 现有分组元信息（含 `originInstanceId`）和分类树，包含空分类              |
-| `api.refresh(items)`                 | 保持成员及顺序，重新取得当前家具数据                                     |
-| `api.camera()`                       | 纯数据读取当前 3D 视口相机状态，不截图                                   |
-| `api.render(panels, layout?)`        | 唯一出图入口：多视角场景、目录/场景图册或当前实景视口合图                |
-| `api.categories()`                   | 背包家具分类树（含子分类累计数量）                                       |
-| `api.catalog(filter)`                | 按名称、分类、gameId 与分页查询目录，含染色与规则信息                    |
-| `api.buildArea()`                    | 世界空间可建造多边形、Z 范围与单组上限                                   |
-| `api.validate(schemeId?, options?)`  | 实时校验越界、缩放、染色、重复及可选的旋转/50组上限                      |
-| `api.load(target?, options?)`        | 计算方案或候选列表的总负载与 40×40×4 层 5×5 局部区块负载                 |
-| `api.edit(items)`                    | 把改过字段（含染色）的家具数组写回场景，一次调用一笔事务                 |
-| `api.place(items, schemeId?)`        | 按 gameId 与世界坐标新增家具（支持染色/组合预设），返回新引用            |
-| `api.remove(items)`                  | 删除给定家具数组，一次调用一笔正式事务                                   |
-| `api.rotate(items, options)`         | 围绕世界坐标 Pivot 做视觉角度组合旋转                                    |
-| `api.translate(items, options)`      | 按世界厘米做组合平移                                                     |
-| `api.scale(items, options)`          | 围绕世界坐标 Pivot 做视觉轴组合缩放                                      |
-| `api.duplicate(items, options)`      | 按世界坐标偏移复制家具并返回新引用                                       |
-| `api.organize(groups, collections?)` | 用家具数组创建分类、重新编组（支持指定组原点），一笔正式事务             |
-| `api.history({id?,offset?,limit?})`  | 当前会话的执行记录目录或完整 JSON 分段读取（字符偏移）                   |
-| `api.showImage(imageId)`             | 重新展示本对话的历史原图                                                 |
-| `api.math.*`                         | 共享坐标、统计和保守几何计算；其他计算使用普通 JS                        |
+| API                                  | 职责                                                                                                                                                                                                            |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api.schemes()`                      | 已加载方案的 `{id,name,active,source,itemCount}` 目录                                                                                                                                                           |
+| `api.createScheme(name?, options?)`  | 新建本地空方案；默认切为前台激活标签，传 `{activate:false}` 后台静默创建                                                                                                                                        |
+| `api.switchScheme(schemeId)`         | 切换前台激活标签到指定已加载方案（供实景 viewport 截图等）                                                                                                                                                      |
+| `api.items(schemeId?)`               | 读取可见、未锁定家具的完整快照到执行环境                                                                                                                                                                        |
+| `api.selection(schemeId?)`           | 捕获调用时的精确选区；空选区就是空数组                                                                                                                                                                          |
+| `api.structure(schemeId?)`           | 现有分组元信息（含 `originInstanceId`）和分类树，包含空分类                                                                                                                                                     |
+| `api.refresh(items)`                 | 保持成员及顺序，重新取得当前家具数据                                                                                                                                                                            |
+| `api.camera()`                       | 纯数据读取当前 3D 视口相机状态，不截图                                                                                                                                                                          |
+| `api.render(panels, layout?)`        | 唯一出图入口：多视角场景、目录/场景图册或当前实景视口合图                                                                                                                                                       |
+| `api.categories()`                   | 背包家具分类树（含子分类累计数量）                                                                                                                                                                              |
+| `api.catalog(filter)`                | 按名称、分类、gameId 与分页查询目录，含染色与规则信息                                                                                                                                                           |
+| `api.buildArea()`                    | 世界空间可建造多边形、Z 范围与单组上限                                                                                                                                                                          |
+| `api.validate(schemeId?, options?)`  | 实时校验越界、缩放、染色、重复及可选的旋转/50组上限                                                                                                                                                             |
+| `api.load(target?, options?)`        | 统计方案或候选家具的总负载和局部热点。家园可传正整数 maxTotalLoad；省略时 maxTotalLoad、totalPercent、totalOverLimit 为 null，overLimit 仅在局部超限时为 true，否则为 null。大世界上限固定 100000，无局部负载。 |
+| `api.edit(items)`                    | 把改过字段（含染色）的家具数组写回场景，一次调用一笔事务                                                                                                                                                        |
+| `api.place(items, schemeId?)`        | 按 gameId 与世界坐标新增家具（支持染色/组合预设），返回新引用                                                                                                                                                   |
+| `api.remove(items)`                  | 删除给定家具数组，一次调用一笔正式事务                                                                                                                                                                          |
+| `api.rotate(items, options)`         | 围绕世界坐标 Pivot 做视觉角度组合旋转                                                                                                                                                                           |
+| `api.translate(items, options)`      | 按世界厘米做组合平移                                                                                                                                                                                            |
+| `api.scale(items, options)`          | 围绕世界坐标 Pivot 做视觉轴组合缩放                                                                                                                                                                             |
+| `api.duplicate(items, options)`      | 按世界坐标偏移复制家具并返回新引用                                                                                                                                                                              |
+| `api.organize(groups, collections?)` | 用家具数组创建分类、重新编组（支持指定组原点），一笔正式事务                                                                                                                                                    |
+| `api.history({id?,offset?,limit?})`  | 当前会话的执行记录目录或完整 JSON 分段读取（字符偏移）                                                                                                                                                          |
+| `api.showImage(imageId)`             | 重新展示本对话的历史原图                                                                                                                                                                                        |
+| `api.math.*`                         | 共享坐标、统计和保守几何计算；其他计算使用普通 JS                                                                                                                                                               |
 
 省略方案 ID 时使用本轮用户消息开始时固定的默认方案；切换标签不改变默认目标。`api.camera()` 与 `kind: "viewport"` 面板是例外，始终读取调用时当前打开的 3D 视口。显式方案 ID 可读取、编辑并离屏渲染任意后台方案；`kind: "scene"` 通过共享资产的离屏方案池渲染（支持 `schemeId` 整套方案渲染与多方案合图），不切换用户视口，并支持 `lights`、`shadows`、`ao`、`lightingMode`、`todMinute`、`moundGrass`、`background` 控制项。图册同样可直接读取后台方案或目录 `gameIds`。
 

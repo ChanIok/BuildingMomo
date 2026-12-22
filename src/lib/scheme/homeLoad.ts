@@ -1,7 +1,7 @@
 /**
  * 家园与大世界建造负载计算（对齐游戏 2.9+ 分层局部负载与 nuan5.pro 负载可视化）：
  * - 总负载：每种家具（按 gameId）全方案首件计完整 load（add_load），后续重复实例每件计 Math.ceil(load / 2)。
- *   家园岛总上限按建造能力等级 1~10 为 300,000 ~ 500,000（满级 500,000）；大世界通用区上限固定 100,000。
+ *   家园岛总上限由调用方提供；大世界通用区上限固定 100,000。
  * - 局部负载（仅家园岛）：数据空间自 (-17000, -15500) cm 起按 10m×10m（1000 cm）划分为 40×40 区块，
  *   高度按 [-3500..800, 800..2000, 2000..4000, 4000..10200] cm 分为 4 层（Z >= 4000 归入第 4 层）。
  *   每个实例将自身 localLoad（local_block_load，重复不折半）计入轴点所在 (x, y, band) 区块；
@@ -36,21 +36,6 @@ export const HOME_LOAD_BANDS = [
 
 export type HomeLoadBandId = (typeof HOME_LOAD_BANDS)[number]['id']
 
-/** TbBuildingLevelUpgradeInfo[level].max_load[8000001]（家园建造能力 1~10 级总负载上限）。 */
-export const HOME_ABILITY_LEVEL_MAX_LOAD: Readonly<Record<number, number>> = {
-  1: 300000,
-  2: 350000,
-  3: 350000,
-  4: 400000,
-  5: 400000,
-  6: 450000,
-  7: 450000,
-  8: 500000,
-  9: 500000,
-  10: 500000,
-}
-
-export const DEFAULT_HOME_ABILITY_LEVEL = 10
 export const WORLD_BUILD_MAX_LOAD = 100000
 
 export type HomeLoadMode = 'island' | 'world'
@@ -129,16 +114,15 @@ export interface HomeLoadLocalSummary {
 export interface HomeLoadReport {
   mode: HomeLoadMode
   scope: 'scheme' | 'items'
-  abilityLevel: number | null
   totalFurniture: number
   hiddenOrLockedFurniture: number
   uniqueSpecies: number
   unknownSpeciesCount: number
   totalLoad: number
-  maxTotalLoad: number
-  totalPercent: number
-  totalOverLimit: boolean
-  overLimit: boolean
+  maxTotalLoad: number | null
+  totalPercent: number | null
+  totalOverLimit: boolean | null
+  overLimit: boolean | null
   local: HomeLoadLocalSummary | null
   topSpecies: HomeLoadSpeciesSummary[]
 }
@@ -159,7 +143,7 @@ export interface HomeLoadFurnitureMeta {
 export interface AnalyzeHomeLoadOptions {
   mode?: HomeLoadMode
   scope?: 'scheme' | 'items'
-  abilityLevel?: number
+  maxTotalLoad?: number
   hiddenOrLockedFurniture?: number
   topCells?: number
   topSpecies?: number
@@ -189,11 +173,6 @@ export function computeSpeciesTotalLoad(unitLoad: number, count = 1): number {
   if (n <= 0) return 0
   const first = normalizeLoadNumber(unitLoad)
   return first + (n - 1) * Math.ceil(first / 2)
-}
-
-export function getHomeAbilityMaxLoad(abilityLevel = DEFAULT_HOME_ABILITY_LEVEL): number {
-  const clamped = Math.min(10, Math.max(1, Math.trunc(abilityLevel)))
-  return HOME_ABILITY_LEVEL_MAX_LOAD[clamped] ?? 500000
 }
 
 /** 与游戏 HomeStreamingLoadProcessor:__GetZBandIndex 及 home-code.ts 一致的高度分层（1..4）。 */
@@ -299,12 +278,7 @@ export function analyzeHomeLoad(
 ): HomeLoadReport {
   const mode: HomeLoadMode = options.mode ?? 'island'
   const scope = options.scope ?? 'scheme'
-  const abilityLevel =
-    mode === 'island'
-      ? Math.min(10, Math.max(1, Math.trunc(options.abilityLevel ?? DEFAULT_HOME_ABILITY_LEVEL)))
-      : null
-  const maxTotalLoad =
-    mode === 'world' ? WORLD_BUILD_MAX_LOAD : getHomeAbilityMaxLoad(abilityLevel!)
+  const maxTotalLoad = mode === 'world' ? WORLD_BUILD_MAX_LOAD : (options.maxTotalLoad ?? null)
   const topCellsLimit = Math.min(100, Math.max(0, Math.trunc(options.topCells ?? 10)))
   const topSpeciesLimit = Math.min(100, Math.max(0, Math.trunc(options.topSpecies ?? 10)))
 
@@ -501,21 +475,20 @@ export function analyzeHomeLoad(
     )
     .slice(0, topSpeciesLimit)
 
-  const totalOverLimit = totalLoad > maxTotalLoad
+  const totalOverLimit = maxTotalLoad === null ? null : totalLoad > maxTotalLoad
 
   return {
     mode,
     scope,
-    abilityLevel,
     totalFurniture,
     hiddenOrLockedFurniture: Math.max(0, Math.trunc(options.hiddenOrLockedFurniture ?? 0)),
     uniqueSpecies: speciesMap.size,
     unknownSpeciesCount: unknownSpecies.size,
     totalLoad,
     maxTotalLoad,
-    totalPercent: roundPercent(totalLoad, maxTotalLoad),
+    totalPercent: maxTotalLoad === null ? null : roundPercent(totalLoad, maxTotalLoad),
     totalOverLimit,
-    overLimit: totalOverLimit || Boolean(local?.overLimit),
+    overLimit: local?.overLimit || totalOverLimit,
     local,
     topSpecies,
   }

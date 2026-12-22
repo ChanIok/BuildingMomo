@@ -162,7 +162,14 @@ export const useEditorStore = defineStore('editor', () => {
   let lastItemsList: readonly AppItem[] | null = null
   let lastItemsLength = -1
 
+  function adjustCount(counts: Map<number, number>, gameId: number, delta: 1 | -1) {
+    const count = (counts.get(gameId) ?? 0) + delta
+    if (count === 0) counts.delete(gameId)
+    else counts.set(gameId, count)
+  }
+
   function rebuildItemsIndex(list: readonly AppItem[]) {
+    const counts = new Map<number, number>()
     backingItemsMap.clear()
     backingItemIndexById.clear()
 
@@ -170,12 +177,15 @@ export const useEditorStore = defineStore('editor', () => {
       const item = list[i]!
       backingItemsMap.set(item.internalId, item)
       backingItemIndexById.set(item.internalId, i)
+      adjustCount(counts, item.gameId, 1)
     }
+    return counts
   }
 
   const itemsIndex = computed<{
     map: Map<string, AppItem>
     indexById: ReadonlyMap<string, number>
+    counts: ReadonlyMap<number, number>
   }>((previous) => {
     const scheme = activeScheme.value
     const schemeId = scheme?.id ?? null
@@ -211,10 +221,17 @@ export const useEditorStore = defineStore('editor', () => {
             return previous
           }
 
+          // 仅增删或替换家具时复制种类计数，纯变换不触发负载汇总。
+          let counts: Map<number, number> | undefined
           for (let j = 0; j < changedIndices.length; j++) {
             const idx = changedIndices[j]!
             const prevItem = lastItemsList[idx]!
             const nextItem = list[idx]!
+            if (prevItem.gameId !== nextItem.gameId) {
+              counts ??= new Map(previous.counts)
+              adjustCount(counts, prevItem.gameId, -1)
+              adjustCount(counts, nextItem.gameId, 1)
+            }
             if (prevItem.internalId !== nextItem.internalId) {
               backingItemsMap.delete(prevItem.internalId)
               backingItemIndexById.delete(prevItem.internalId)
@@ -230,13 +247,19 @@ export const useEditorStore = defineStore('editor', () => {
 
           for (let i = prevLen, len = list.length; i < len; i++) {
             const nextItem = list[i]!
+            counts ??= new Map(previous.counts)
+            adjustCount(counts, nextItem.gameId, 1)
             backingItemsMap.set(nextItem.internalId, nextItem)
             backingItemIndexById.set(nextItem.internalId, i)
           }
 
           lastItemsList = list
           lastItemsLength = list.length
-          return { map: nextItemsMapView(), indexById: nextItemIndexView() }
+          return {
+            map: nextItemsMapView(),
+            indexById: nextItemIndexView(),
+            counts: counts ?? previous.counts,
+          }
         }
       } else {
         // 仅尾部截断（如撤销粘贴）时直接删除尾部条目，其余情况全量重建以保持 index 一致。
@@ -249,26 +272,37 @@ export const useEditorStore = defineStore('editor', () => {
         }
 
         if (samePrefix) {
+          const counts = new Map(previous.counts)
           for (let i = list.length, prevLen = lastItemsList.length; i < prevLen; i++) {
             const removed = lastItemsList[i]!
+            adjustCount(counts, removed.gameId, -1)
             backingItemsMap.delete(removed.internalId)
             backingItemIndexById.delete(removed.internalId)
           }
 
           lastItemsList = list
           lastItemsLength = list.length
-          return { map: nextItemsMapView(), indexById: nextItemIndexView() }
+          return { map: nextItemsMapView(), indexById: nextItemIndexView(), counts }
         }
       }
     }
 
-    rebuildItemsIndex(list)
+    const counts = rebuildItemsIndex(list)
     lastItemsSchemeId = schemeId
     lastItemsList = list
     lastItemsLength = list.length
-    return { map: nextItemsMapView(), indexById: nextItemIndexView() }
+    return { map: nextItemsMapView(), indexById: nextItemIndexView(), counts }
   })
 
+  const furnitureCounts = computed<ReadonlyMap<number, number>>((previous) => {
+    const counts = itemsIndex.value.counts
+    if (!previous || previous === counts || previous.size !== counts.size) return counts
+    // 大批量变换可能触发全量重建，但不改变家具数量。
+    for (const [id, count] of counts) {
+      if (previous.get(id) !== count) return counts
+    }
+    return previous
+  })
   const itemsMap = computed<Map<string, AppItem>>(() => itemsIndex.value.map)
   const itemIndexById = computed<ReadonlyMap<string, number>>(() => itemsIndex.value.indexById)
 
@@ -1512,6 +1546,7 @@ export const useEditorStore = defineStore('editor', () => {
     activeScheme,
     itemsMap,
     itemIndexById,
+    furnitureCounts,
     groupsMap,
     ungroupedItemIds,
     collectionIndices,

@@ -155,7 +155,7 @@ export async function workbenchFixture() {
       return analyzeHomeLoad(entries, (gameId) => catalogById.get(gameId) ?? null, {
         mode: options.mode,
         scope: options.items ? 'items' : 'scheme',
-        abilityLevel: options.abilityLevel,
+        maxTotalLoad: options.maxTotalLoad,
         topCells: options.topCells,
         topSpecies: options.topSpecies,
       })

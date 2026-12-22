@@ -5,7 +5,6 @@ import {
   WORLD_BUILD_MAX_LOAD,
   analyzeHomeLoad,
   computeSpeciesTotalLoad,
-  getHomeAbilityMaxLoad,
   getHomeLoadBand,
   repeatFurnitureLoad,
   resolveHomeLoadCellFromDataPos,
@@ -24,10 +23,21 @@ describe('homeLoad formulas', () => {
     expect(computeSpeciesTotalLoad(1970, 3)).toBe(1970 + 2 * 985)
   })
 
-  it('maps Home Construction Ability levels 1..10 to exact game total load limits', () => {
-    expect([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((level) => getHomeAbilityMaxLoad(level))).toEqual([
-      300000, 350000, 350000, 400000, 400000, 450000, 450000, 500000, 500000, 500000,
-    ])
+  it('only judges island totals against an explicit limit', () => {
+    const entries = [{ gameId: 1, count: 2 }]
+    const meta = () => ({ load: 65 })
+    expect(analyzeHomeLoad(entries, meta)).toMatchObject({
+      totalLoad: 98,
+      maxTotalLoad: null,
+      totalPercent: null,
+      totalOverLimit: null,
+      overLimit: null,
+    })
+    expect(analyzeHomeLoad(entries, meta, { maxTotalLoad: 98 })).toMatchObject({
+      totalPercent: 100,
+      totalOverLimit: false,
+    })
+    expect(analyzeHomeLoad(entries, meta, { maxTotalLoad: 97 }).overLimit).toBe(true)
   })
 
   it('classifies Z height bands with exact [800, 2000, 4000, 10200] cm thresholds', () => {
@@ -83,7 +93,7 @@ describe('homeLoad formulas', () => {
         { gameId: 102, count: 27, dataPosition: { x: -17000 + 12500, y: -15500 + 10500, z: 1200 } },
       ],
       (id) => catalog.get(id) ?? null,
-      { abilityLevel: 1, topCells: 5 }
+      { maxTotalLoad: 300000, topCells: 5 }
     )
 
     // Total load: 8 instances of 101 => 1970 + 7 * 985 = 8865; 27 instances of 102 => 65 + 26 * 33 = 923
@@ -143,7 +153,6 @@ describe('homeLoad formulas', () => {
     )
     // 2000 + 100 * 1000 = 102,000 > 100,000
     expect(report.mode).toBe('world')
-    expect(report.abilityLevel).toBeNull()
     expect(report.totalLoad).toBe(102000)
     expect(report.maxTotalLoad).toBe(WORLD_BUILD_MAX_LOAD)
     expect(report.totalOverLimit).toBe(true)

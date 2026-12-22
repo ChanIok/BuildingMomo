@@ -1312,6 +1312,7 @@ export const zhLocale = {
       pausedTip: '其他标签页正在自动保存，点击可将自动保存权切换到本标签页',
     },
     stats: {
+      load: '负载 {count}',
       total: '总计 {count}',
       selected: '已选 {count}',
       groups: '组 {count}',

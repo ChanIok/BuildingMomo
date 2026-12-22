@@ -2,6 +2,8 @@
 import { computed, watch, ref } from 'vue'
 import { useDateFormat } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
+import { computeSpeciesTotalLoad } from '@/lib/scheme/homeLoad'
+import { useGameDataStore } from '@/stores/gameDataStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useValidationStore } from '@/stores/validationStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -35,6 +37,7 @@ import SchemeSettingsDialog from '@/components/workspace/SchemeSettingsDialog.vu
 
 const settingsStore = useSettingsStore()
 const editorStore = useEditorStore()
+const gameDataStore = useGameDataStore()
 const validationStore = useValidationStore()
 const { hasDuplicate, duplicateItemCount, limitIssues } = storeToRefs(validationStore)
 
@@ -116,6 +119,18 @@ const stats = computed(() => {
     selected: scheme?.selectedItemIds.value.size ?? 0,
     groupsCount: editorStore.groupsMap.size ?? 0,
   }
+})
+
+const schemeLoadLabel = computed(() => {
+  if (!gameDataStore.isInitialized) return '—'
+  let total = 0
+  let incomplete = false
+  for (const [gameId, count] of editorStore.furnitureCounts) {
+    const load = gameDataStore.getFurniture(gameId)?.load
+    if (load == null) incomplete = true
+    else total += computeSpeciesTotalLoad(load, count)
+  }
+  return (incomplete ? '≥' : '') + total.toLocaleString()
 })
 
 const isRenderLimitExceeded = computed(() => stats.value.total > MAX_RENDER_INSTANCES)
@@ -316,7 +331,7 @@ function handleMultiTabTakeoverClick() {
         <Tooltip>
           <TooltipTrigger as-child @mouseenter="isFileNameTooltipAllowed = true">
             <span
-              class="shrink-0 cursor-pointer truncate rounded px-1.5 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
+              class="min-w-0 cursor-pointer truncate rounded px-1.5 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
               @click="handleFileNameClick"
             >
               {{ fileName }}
@@ -559,6 +574,9 @@ function handleMultiTabTakeoverClick() {
 
           <!-- 统计信息 -->
           <div class="flex shrink-0 items-center gap-3 text-muted-foreground">
+            <span v-if="editorStore.activeScheme" class="text-xs">{{
+              t('status.stats.load', { count: schemeLoadLabel })
+            }}</span>
             <span class="text-xs">{{
               t('status.stats.total').replace('{count}', String(stats.total))
             }}</span>
