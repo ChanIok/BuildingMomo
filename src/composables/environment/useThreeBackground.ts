@@ -31,6 +31,7 @@ export interface BackgroundConfig {
 export interface ThreeBackgroundResult {
   /** 背景纹理 */
   backgroundTexture: Ref<Texture | null>
+  backgroundFailed: Ref<boolean>
 
   /** 保留白昼原图，仅按 TOD 曲线温和调整夜间显示。 */
   backgroundTodMaterial: MeshBasicMaterial
@@ -53,19 +54,7 @@ export interface ThreeBackgroundResult {
   isMapDepthDisabled: Ref<boolean>
 }
 
-/**
- * 背景图管理 composable
- *
- * 负责加载背景纹理、计算位置和尺寸、管理显示条件
- */
-export function useThreeBackground(
-  imageUrl: string,
-  config: BackgroundConfig
-): ThreeBackgroundResult {
-  const settingsStore = useSettingsStore()
-  const uiStore = useUIStore()
-
-  const backgroundTexture = shallowRef<Texture | null>(null)
+export function createMapMaterial(curve?: ReturnType<typeof homeTodCurveUniforms>) {
   // The overview already contains daylight and display grading. Relighting it
   // as albedo doubles that treatment; preserve the original image during day.
   const backgroundTodMaterial = markRaw(
@@ -76,7 +65,7 @@ export function useThreeBackground(
     })
   )
   backgroundTodMaterial.onBeforeCompile = function (shader, renderer) {
-    Object.assign(shader.uniforms, homeTodCurveUniforms(renderer))
+    Object.assign(shader.uniforms, curve ?? homeTodCurveUniforms(renderer))
     shader.fragmentShader =
       homeTodCurveShader +
       shader.fragmentShader.replace(
@@ -95,6 +84,24 @@ export function useThreeBackground(
       )
   }
   backgroundTodMaterial.customProgramCacheKey = () => 'flat_map_tod_v2'
+  return backgroundTodMaterial
+}
+
+/**
+ * 背景图管理 composable
+ *
+ * 负责加载背景纹理、计算位置和尺寸、管理显示条件
+ */
+export function useThreeBackground(
+  imageUrl: string,
+  config: BackgroundConfig
+): ThreeBackgroundResult {
+  const settingsStore = useSettingsStore()
+  const uiStore = useUIStore()
+
+  const backgroundFailed = ref(false)
+  const backgroundTexture = shallowRef<Texture | null>(null)
+  const backgroundTodMaterial = createMapMaterial()
   const backgroundSize = ref<{ width: number; height: number }>({ width: 100, height: 100 })
   const backgroundPosition = ref<[number, number, number]>([0, 0, -50])
   const backgroundRotation = computed<[number, number, number]>(() => [0, 0, config.rotationZ ?? 0])
@@ -182,24 +189,32 @@ export function useThreeBackground(
 
   function loadBackgroundTexture() {
     if (disposed || backgroundTexture.value) return
+    backgroundFailed.value = false
     const req = ++loadGeneration
     loader ??= new TextureLoader()
-    loader.load(imageUrl, (texture) => {
-      if (disposed || req !== loadGeneration) {
-        releaseTexture(texture)
-        return
-      }
-      texture.colorSpace = SRGBColorSpace
-      const rawTexture = markRaw(texture)
-      backgroundTodMaterial.map = rawTexture
-      backgroundTodMaterial.needsUpdate = true
-      backgroundTexture.value = rawTexture
+    loader.load(
+      imageUrl,
+      (texture) => {
+        if (disposed || req !== loadGeneration) {
+          releaseTexture(texture)
+          return
+        }
+        texture.colorSpace = SRGBColorSpace
+        const rawTexture = markRaw(texture)
+        backgroundTodMaterial.map = rawTexture
+        backgroundTodMaterial.needsUpdate = true
+        backgroundTexture.value = rawTexture
 
-      const img = texture.image as { width?: number; height?: number } | undefined
-      if (img?.width && img?.height) {
-        applyBackgroundMetrics(img.width, img.height)
+        const img = texture.image as { width?: number; height?: number } | undefined
+        if (img?.width && img?.height) {
+          applyBackgroundMetrics(img.width, img.height)
+        }
+      },
+      undefined,
+      () => {
+        if (!disposed && req === loadGeneration) backgroundFailed.value = true
       }
-    })
+    )
   }
 
   if (config.enabled) {
@@ -226,6 +241,7 @@ export function useThreeBackground(
 
   return {
     backgroundTexture,
+    backgroundFailed,
     backgroundTodMaterial,
     backgroundSize,
     backgroundPosition,

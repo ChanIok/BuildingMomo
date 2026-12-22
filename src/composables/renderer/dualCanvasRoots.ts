@@ -58,8 +58,18 @@ function isModelFallbackActive(mesh: Object3D | null | undefined): mesh is Objec
   return count === undefined || count > 0
 }
 
-/** Host-owned 3D world roots and depth-tested world helpers synced to the WebGPU backend. */
-export function collectWebGpuSyncRoots(input: DualCanvasSceneRoots): Object3D[] {
+export function collectEnvironmentRoots(
+  input: Pick<
+    DualCanvasSceneRoots,
+    | 'terrainEnabled'
+    | 'terrainError'
+    | 'terrainObject'
+    | 'terrainDecorObjects'
+    | 'grassObject'
+    | 'skyRoot'
+    | 'backgroundMesh'
+  >
+): Object3D[] {
   const roots: Object3D[] = []
   if (input.terrainEnabled && input.terrainObject) roots.push(input.terrainObject)
   if (input.terrainEnabled && !input.terrainError) {
@@ -67,8 +77,13 @@ export function collectWebGpuSyncRoots(input: DualCanvasSceneRoots): Object3D[] 
   }
   if (input.grassObject) roots.push(input.grassObject)
   if (input.skyRoot && input.skyRoot.visible) roots.push(input.skyRoot)
-  if (isModelFallbackActive(input.modelFallbackMesh)) roots.push(input.modelFallbackMesh)
   if (input.backgroundMesh && input.backgroundMesh.visible) roots.push(input.backgroundMesh)
+  return roots
+}
+
+export function collectWebGpuSyncRoots(input: DualCanvasSceneRoots): Object3D[] {
+  const roots = collectEnvironmentRoots(input)
+  if (isModelFallbackActive(input.modelFallbackMesh)) roots.push(input.modelFallbackMesh)
   if (input.originMarkerRoot && input.originMarkerRoot.visible) roots.push(input.originMarkerRoot)
   if (isWebGpuAxesEnabled(input)) roots.push(input.webgpuAxesRoot!)
   if (input.gridEnabled && input.webgpuGridRoot) roots.push(input.webgpuGridRoot)

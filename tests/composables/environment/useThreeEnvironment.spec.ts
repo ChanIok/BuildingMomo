@@ -60,6 +60,7 @@ const skyState = vi.hoisted(() => ({
 vi.mock('@/composables/environment/homeSky', () => ({
   createHomeSky: () => ({
     root: new Group(),
+    isCaptureReady: () => true,
     dispose: vi.fn(),
     update: skyState.update,
     load: skyState.load,
@@ -109,6 +110,50 @@ beforeEach(() => {
   sun.shadow.camera.up.set(0, 0, 1)
   environment.update('studio', 720)
   invalidate.mockClear()
+})
+
+it('isolates a night capture from studio and restores lighting even when WebGL drawing fails', async () => {
+  const texture = scene.environment
+  const intensity = sun.intensity
+  const originalFilm = homeOutputUniforms(renderer).editorHomeFilm.value
+  const task = { signal: new AbortController().signal, assertCurrent() {} }
+  const night = await environment.prepareCapture(1320, 'full', task)
+  expect(night.sky).not.toBe(environment.skyRoot)
+  expect(night.sample.minute).toBe(1320)
+  expect(environment.currentLighting()).toEqual({ lightingMode: 'studio', todMinute: null })
+  expect(scene.environment).toBe(texture)
+  expect(() =>
+    night.drawWebGl(() => {
+      expect(environment.materialLighting().tod.minute).toBe(1320)
+      expect(scene.environment).toBe(night.texture)
+      expect(homeOutputUniforms(renderer).editorHomeFilm.value).toBe(
+        night.output.editorHomeFilm.value
+      )
+      throw new Error('draw failed')
+    })
+  ).toThrow('draw failed')
+  expect(scene.environment).toBe(texture)
+  expect(sun.intensity).toBe(intensity)
+  expect(homeOutputUniforms(renderer).editorHomeFilm.value).toBe(originalFilm)
+  expect(environment.currentLighting()).toEqual({ lightingMode: 'studio', todMinute: null })
+  expect(environment.skyRoot.visible).toBe(false)
+})
+
+it('cancels a pending private sky without changing the viewport or blocking the next time', async () => {
+  const controller = new AbortController()
+  const task = { signal: controller.signal, assertCurrent() {} }
+  const pending = Promise.withResolvers<void>()
+  skyState.update.mockReturnValueOnce(pending.promise)
+  const first = environment.prepareCapture(720, 'full', task)
+  controller.abort()
+  await expect(first).rejects.toMatchObject({ code: 'cancelled' })
+  pending.resolve()
+  const next = await environment.prepareCapture(1440, 'full', {
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(next.sample.minute).toBe(0)
+  expect(environment.currentLighting()).toEqual({ lightingMode: 'studio', todMinute: null })
 })
 
 afterEach(() => {

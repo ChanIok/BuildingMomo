@@ -122,6 +122,7 @@ export function useAiEditorHost(
     const s = getScheme(id)
     const tokens = [
       s,
+      isWorldBuildFilePath(s.filePath.value),
       s.items.value,
       s.collectionTree.value,
       s.groupOrigins.value,
@@ -595,18 +596,8 @@ export function useAiEditorHost(
       if (hasViewportPanel && !capture?.captureViewport)
         throw new AiError('image', 'Load the model viewport before capturing the current view')
 
-      const policy = () =>
-        JSON.stringify([
-          settings.settings.threeDisplayMode,
-          settings.settings.modelAssetProfile,
-          settings.settings.materialAssetProfile,
-          settings.settings.renderQuality,
-          settings.settings.lightingMode,
-          settings.settings.todMinute,
-          settings.settings.shadowsEnabled,
-        ])
-      const renderPolicy = hasViewportPanel ? policy() : null
-
+      // Settings and context must stay stable even while models are being prepared.
+      const environmentRevision = capture?.offscreenRevision?.()
       const assertDataCurrent = () => {
         assertNotAborted(signal)
         if (disposed) throw new AiError('cancelled')
@@ -620,11 +611,13 @@ export function useAiEditorHost(
           throw new AiError('stale')
         }
         if (needsCapture && capture !== provider()) throw new AiError('stale')
-        if (hasViewportPanel && renderPolicy !== policy()) throw new AiError('stale')
+        if (capture?.offscreenRevision?.() !== environmentRevision) throw new AiError('stale')
       }
 
-      if (needsCapture && capture?.waitUntilReady) {
-        await capture.waitUntilReady(hasScenePanel ? 'scene' : 'viewport', signal)
+      const waitBudget = { remainingMs: 10_000 }
+      if (capture?.waitUntilReady) {
+        // Mixed boards must settle the live projection before sampling its revision.
+        await capture.waitUntilReady(hasViewportPanel ? 'viewport' : 'scene', signal, waitBudget)
         assertDataCurrent()
       }
 
@@ -657,26 +650,15 @@ export function useAiEditorHost(
         }
       }
 
-      const captureWithOffscreen = capture as
-        (AnalysisCaptureProvider & { offscreenRevision?: () => number }) | null
-      const viewportCaptureRevision = hasViewportPanel
-        ? captureWithOffscreen?.revision?.()
-        : undefined
-      const sceneCaptureRevision = hasScenePanel
-        ? (captureWithOffscreen?.offscreenRevision ?? captureWithOffscreen?.revision)?.()
-        : undefined
+      // A cold model load may legitimately advance the foreground projection.
+      const trackProjection = hasViewportPanel || (hasScenePanel && !capture?.offscreenRevision)
+      const projectionRevision = trackProjection ? capture?.revision?.() : undefined
       const task = {
         signal,
+        waitBudget,
         assertCurrent: () => {
           assertDataCurrent()
-          if (hasViewportPanel && viewportCaptureRevision !== captureWithOffscreen?.revision?.()) {
-            throw new AiError('stale')
-          }
-          if (
-            hasScenePanel &&
-            sceneCaptureRevision !==
-              (captureWithOffscreen?.offscreenRevision ?? captureWithOffscreen?.revision)?.()
-          ) {
+          if (trackProjection && capture?.revision?.() !== projectionRevision) {
             throw new AiError('stale')
           }
         },
@@ -761,20 +743,15 @@ export function useAiEditorHost(
             descriptor,
             {
               schemeId: batch.scheme.id,
+              worldBuild: isWorldBuildFilePath(batch.scheme.filePath.value),
               schemeItems: getVisibleItems(batch.scheme),
               camera: panel.camera,
+              todMinute: panel.todMinute,
               focusItemIds: panel.focus,
               width: panel.width,
               height: panel.height,
               itemIds: batch.members,
               color: panel.color,
-              lights: panel.lights,
-              shadows: panel.shadows,
-              ao: panel.ao,
-              lightingMode: panel.lightingMode,
-              todMinute: panel.todMinute,
-              moundGrass: panel.moundGrass,
-              background: panel.background,
               labels: panel.labels
                 ? Object.fromEntries(
                     snapshot.items
@@ -799,6 +776,7 @@ export function useAiEditorHost(
               width: output.width,
               height: output.height,
               camera: output.details.camera,
+              environment: output.details.environment,
               focus: panel.focus ? 'subset' : 'members',
               requested: batch.members.length,
               rendered: Array.isArray(output.details.renderedItemIds)
@@ -806,16 +784,6 @@ export function useAiEditorHost(
                 : null,
               missingCount: missing?.length ?? null,
               missingInstanceIds: missing?.slice(0, 10).map((missingId) => ids.get(missingId)),
-              lighting: output.details.lighting,
-              shadows: output.details.shadows ?? Boolean(panel.shadows),
-              ...(output.details.lights !== undefined ? { lights: output.details.lights } : {}),
-              ...(output.details.ao !== undefined ? { ao: output.details.ao } : {}),
-              ...(output.details.moundGrass !== undefined
-                ? { moundGrass: output.details.moundGrass }
-                : {}),
-              ...(output.details.background !== undefined
-                ? { background: output.details.background }
-                : {}),
             },
           }
         }

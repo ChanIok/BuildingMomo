@@ -83,7 +83,7 @@ await api.render([{ items: vars.selected, label: '选区' }])
 | `api.showImage(imageId)`             | 重新展示本对话的历史原图                                                                                                                                                                                        |
 | `api.math.*`                         | 共享坐标、统计和保守几何计算；其他计算使用普通 JS                                                                                                                                                               |
 
-省略方案 ID 时使用本轮用户消息开始时固定的默认方案；切换标签不改变默认目标。`api.camera()` 与 `kind: "viewport"` 面板是例外，始终读取调用时当前打开的 3D 视口。显式方案 ID 可读取、编辑并离屏渲染任意后台方案；`kind: "scene"` 通过共享资产的离屏方案池渲染（支持 `schemeId` 整套方案渲染与多方案合图），不切换用户视口，并支持 `lights`、`shadows`、`ao`、`lightingMode`、`todMinute`、`moundGrass`、`background` 控制项。图册同样可直接读取后台方案或目录 `gameIds`。
+省略方案 ID 时使用本轮用户消息开始时固定的默认方案；切换标签不改变默认目标。`api.camera()` 与 `kind: "viewport"` 面板是例外，始终读取调用时当前打开的 3D 视口。显式方案 ID 可读取、编辑并离屏渲染任意后台方案；`kind: "scene"` 通过共享资产的离屏方案池渲染（支持 `schemeId` 整套方案渲染与多方案合图），不切换用户视口，默认跟随编辑器的画质、时间、光影及目标方案适用的地形和背景。图册同样可直接读取后台方案或目录 `gameIds`。
 
 读取不强制分页、不自动输出全量家具。执行输出过大时，完整结果保存在执行记录中，请求投影提供标记预览和 recordId，模型可通过 `api.history` 回查；这不截断 Worker 内的数据。历史查询不是重新执行。图片使用 Blob 附件，脚本不用处理 Base64。
 
@@ -93,7 +93,19 @@ await api.render([{ items: vars.selected, label: '选区' }])
 
 ## 多面板一次合图
 
-每个面板传入 `{items?,schemeId?,label,kind?,camera?,focus?,width?,height?,color?,labels?,layout?,lights?,shadows?,ao?,lightingMode?,todMinute?,moundGrass?,background?}`。默认为场景图（`items` 或 `schemeId` 至少传其一），`focus` 只控制取景，必须是目标家具的子集；不同面板可分别指向不同方案进行跨方案对比。光影选项与离屏池说明见 `api.help("render")`。
+仅实景面板可指定 `todMinute`（0..1440 分钟，1440 等同 0）。指定后本面板使用家园光照，保留编辑器的阴影、家具灯光档位和存档灯具开关，不改变视口。省略时继承编辑器。面板回执 `environment` 包含 `lightingMode`、`todMinute`（影棚光为 null）、`shadows`、`furnitureLighting`。家具局部照明仅 WebGPU 支持，WebGL 回报 `off`。例如同一取景对比日夜：
+
+```js
+await api.render(
+  [720, 1320].map((todMinute) => ({
+    items: vars.selected,
+    todMinute,
+    label: todMinute === 720 ? '正午' : '夜晚',
+  }))
+)
+```
+
+每个面板传入 `{items?,schemeId?,label?,kind?,camera?,todMinute?,focus?,width?,height?,color?,labels?,layout?}`。实景和视口截图省略 `label` 时使用面板序号。默认为场景图（`items` 或 `schemeId` 至少传其一），`focus` 只控制取景，必须是目标家具的子集；不同面板可分别指向不同方案进行跨方案对比。实景默认 768×768，长边上限 1024px。
 
 分析外观、建筑结构、组合用途和空间关系时，通过图片建立认识，围绕待判断的问题组织互补的整体、局部、拆分或多视角观察。观察范围、视角和数量由任务决定，不限制面板数量；省略外层布局时由宿主自动排版。
 
@@ -116,7 +128,7 @@ await api.render(panels)
 
 - 省略外层布局（或传入 `{}`）时按图片比例自适应排版：按输入顺序分列，各列完整填充，选择更接近方形的组合。面板允许等比缩放，完整保留画面，不裁切；合图面积接近各原图与标题区的总面积，不固定缩为缩略图。三张方图可自然排成一张较大图加两张较小图，而不是留一个空格。回执 `frame: {x,y,width,height}` 给出各面板的位置和尺寸（含标题区），编号仍对应输入顺序。
 - 显式外层 `layout: {columns?,cellWidth?,cellHeight?}` 使用等大网格，`cellHeight` 包含 32px 标题区，必须大于 32。省略单元格尺寸时使用原图最大宽、高加标题区；指定尺寸时按比例放入单元格。显式布局可能留空格，不自动拆页。
-- `kind: "atlas"` 面板只接受 `items/label/kind/layout`，面板内的 `layout` 控制素材图册网格，与外层拼图布局独立；不能把它传给场景面板。
+- `kind: "atlas"` 面板使用 `items` 或 `gameIds`，必须提供 `label`，面板内的 `layout` 控制素材图册网格，与外层拼图布局独立；不能把它传给场景面板。
 - 截图与图册中间面板使用无损 PNG，最终输出统一编码为 WebP q90，不额外降低分辨率。单面板保留原尺寸，不加拼图标题；已经是 WebP 的单图直接复用，其余单图只编码一次。多面板只在最终合图处进行一次有损编码。浏览器不支持 WebP 时接受其 PNG 回退，并保存实际 MIME。历史重读沿用原始 Blob，不重新编码。
 - 全部面板参数与成员在首次截图前校验；同一成员范围的多个视角在本次调用内复用不可变数据和渲染快照，不建立跨任务缓存。任何面板失败、任务停止、资源代际或目标方案变化，整次合图不发布半成品。共享渲染器顺序绘制，不另建上下文。
 

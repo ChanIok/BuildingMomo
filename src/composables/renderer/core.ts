@@ -49,6 +49,7 @@ import { invalidateOverlay, invalidateScene } from '@/composables/viewport/useSc
 import { beginPhase, endPhase } from '@/lib/perf/renderProfiler'
 import type { ScreenPoint } from '@/lib/geometry/screenGeometry'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
+import { waitForCaptureReady, type CaptureWaitBudget } from '@/lib/sceneAnalysis/images'
 
 // 全局 BVH 初始化标志（确保只初始化一次）
 let bvhInitialized = false
@@ -256,26 +257,23 @@ export function useThreeInstancedRenderer(
   async function waitUntilCaptureReady(
     mode: 'model' | 'viewport',
     signal: AbortSignal,
-    timeoutMs = 10_000
+    budget?: CaptureWaitBudget,
+    environmentReady: () => boolean = () => true
   ) {
-    const deadline = performance.now() + timeoutMs
-    const isReady = () => (mode === 'model' ? isModelCaptureReady() : isViewportCaptureReady())
-    while (!isReady()) {
-      if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
-      if (mode === 'model' && settingsStore.settings.threeDisplayMode !== 'model')
-        throw new SceneAnalysisError('unavailable', 'Switch to model view before scene rendering')
-      if (performance.now() >= deadline)
-        throw new SceneAnalysisError(
-          'unavailable',
-          mode === 'model'
-            ? 'Model viewport did not finish rebuilding before capture timed out'
-            : 'The model viewport did not become ready before capture timed out'
-        )
-
-      const runner = rebuildRunner
-      if (runner) await Promise.race([runner, new Promise((resolve) => setTimeout(resolve, 16))])
-      else await new Promise((resolve) => setTimeout(resolve, 16))
-    }
+    const projectionReady = mode === 'model' ? isModelCaptureReady : isViewportCaptureReady
+    await waitForCaptureReady(
+      signal,
+      () => {
+        if (mode === 'model' && settingsStore.settings.threeDisplayMode !== 'model')
+          throw new SceneAnalysisError('unavailable', 'Switch to model view before scene rendering')
+        return projectionReady() && environmentReady()
+      },
+      mode === 'model'
+        ? 'Model viewport did not finish rebuilding before capture timed out'
+        : 'The model viewport did not become ready before capture timed out',
+      budget,
+      () => rebuildRunner
+    )
   }
 
   /**

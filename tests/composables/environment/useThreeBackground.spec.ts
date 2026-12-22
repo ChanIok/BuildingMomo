@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
-import { Texture } from 'three'
+import { captureTime } from '../../fixtures/sceneEnvironment'
+import { Group, Texture } from 'three'
+import { useRenderEnvironment } from '@/composables/environment/useRenderEnvironment'
 import { useThreeBackground } from '@/composables/environment/useThreeBackground'
 
 const loaderState = vi.hoisted(() => ({
@@ -32,6 +34,64 @@ describe('useThreeBackground lazy texture lifecycle', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  it('shares the same flat map, excluding it from world-build captures and keeping WebGPU unlit', async () => {
+    loaderState.load.mockImplementation((_url, loaded) => loaded(new Texture()))
+    const scope = effectScope()
+    const webgpu = ref(true)
+    const night = captureTime(0)
+    const prepareCapture = vi.fn(async () => night)
+    const isWorldBuildScheme = ref(false)
+    const env = scope.run(() =>
+      useRenderEnvironment({
+        isWorldBuildScheme,
+        isWebGpuActive: webgpu,
+        shadingQuality: 'performance',
+        mapColor: ref(0xffffff),
+        clearColor: ref('#ffffff'),
+        grassEnabled: ref(false),
+        environment: () => ({
+          skyRoot: Object.assign(new Group(), { visible: false }),
+          prepareCapture,
+          currentLighting: () => ({ lightingMode: 'studio', todMinute: null }),
+        }),
+        ready: () => true,
+        invalidateCapture() {},
+      })
+    )!
+    const task = { signal: new AbortController().signal, assertCurrent() {} }
+    try {
+      const island = await env.acquireEnvironment(false, task)
+      expect(island.roots[0]).toBe(env.viewportBackground.value)
+      expect(island.roots[0]!.children[0]).toMatchObject({
+        material: { toneMapped: false, transparent: true, opacity: 1 },
+      })
+      const midnight = await env.acquireEnvironment(false, task, 1440)
+      expect(prepareCapture).toHaveBeenCalledOnce()
+      expect(midnight).toMatchObject({ lightingMode: 'home', todMinute: 0, lampMode: 'saved' })
+      expect(midnight.roots).toContain(night.sky)
+      expect(midnight.roots).not.toContain(island.roots[0])
+      expect(midnight.roots[1]!.children[0]).toMatchObject({ material: { name: 'home-map-tod' } })
+      midnight.release()
+      expect(env.viewportBackground.value).toBe(island.roots[0])
+      isWorldBuildScheme.value = true
+      await nextTick()
+      expect(env.viewportBackground.value).toBeNull()
+      isWorldBuildScheme.value = false
+      island.release()
+      const world = await env.acquireEnvironment(true, task)
+      expect(world.roots).toHaveLength(0)
+      world.release()
+      webgpu.value = false
+      await nextTick()
+      expect(env.viewportBackground.value!.children[0]).toMatchObject({
+        material: { transparent: false },
+      })
+      expect(loaderState.load).toHaveBeenCalledOnce()
+    } finally {
+      scope.stop()
+    }
   })
 
   it('resolves map metrics immediately from defaultImageSize and loads/disposes texture lazily with enabled', async () => {

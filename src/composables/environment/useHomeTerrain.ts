@@ -21,7 +21,6 @@ import {
   applyShadingQuality,
   type ShadingQuality,
 } from '@nuan5-pro/render'
-import { invalidateScene } from '@/composables/viewport/useSceneInvalidate'
 import { prepareSceneObject } from '@/composables/renderer/useFurnitureRender'
 import {
   HOME_DOCK_ZONES,
@@ -207,7 +206,8 @@ function prepareTerrainScene(
 export function useHomeTerrain(
   baseEnabled: Ref<boolean>,
   dockSelection: Ref<HomeDockSelection>,
-  shadingQuality: ShadingQuality = 'original'
+  shadingQuality: ShadingQuality = 'original',
+  viewportEnabled: Ref<boolean> = baseEnabled
 ) {
   const settings = useSettingsStore()
   const baseBounds = shallowRef<Box3 | null>(null)
@@ -249,62 +249,41 @@ export function useHomeTerrain(
   function applyThemeGroupVisibility(theme: HomeDockTheme, selection: HomeDockSelection) {
     const entry = dockIndex[theme]
     let anyVisible = false
-    let changed = false
 
     for (const { id, groupName } of HOME_DOCK_ZONES) {
       const visible = selection[id] === theme
       const groupNode = entry.groups.get(groupName)
       if (!groupNode) continue
-      if (groupNode.visible !== visible) {
-        groupNode.visible = visible
-        changed = true
-      }
+      groupNode.visible = visible
       if (visible) anyVisible = true
     }
 
-    if (entry.root && entry.root.visible !== anyVisible) {
-      entry.root.visible = anyVisible
-      changed = true
-    }
-    return { anyVisible, changed }
+    if (entry.root) entry.root.visible = anyVisible
+    return anyVisible
   }
 
   function syncDockVisibility() {
     if (!baseEnabled.value) {
-      const hadObjects = decorObjects.value.length > 0
-      if (hadObjects) decorObjects.value = []
+      if (decorObjects.value.length) decorObjects.value = []
       recomputeCombinedBounds()
       decorRevision.value++
-      if (hadObjects) invalidateScene({ shadows: true })
       return
     }
 
     const selection = dockSelection.value
     const nextObjects: Object3D[] = []
-    let visibilityChanged = false
-
     const defaultScene = dockDefaultSlot.object.value
     if (defaultScene) {
-      const result = applyThemeGroupVisibility('default', selection)
-      if (defaultScene.visible !== result.anyVisible) {
-        defaultScene.visible = result.anyVisible
-        visibilityChanged = true
-      }
-      if (result.changed) visibilityChanged = true
-      if (result.anyVisible) nextObjects.push(defaultScene)
+      defaultScene.visible = applyThemeGroupVisibility('default', selection)
+      if (defaultScene.visible) nextObjects.push(defaultScene)
     }
 
     const glowupScene = dockGlowupSlot.object.value
     if (glowupScene) {
       const journey = applyThemeGroupVisibility('journey', selection)
       const prismatic = applyThemeGroupVisibility('prismatic', selection)
-      const visible = journey.anyVisible || prismatic.anyVisible
-      if (glowupScene.visible !== visible) {
-        glowupScene.visible = visible
-        visibilityChanged = true
-      }
-      if (journey.changed || prismatic.changed) visibilityChanged = true
-      if (visible) nextObjects.push(glowupScene)
+      glowupScene.visible = journey || prismatic
+      if (glowupScene.visible) nextObjects.push(glowupScene)
     }
 
     const prevObjects = decorObjects.value
@@ -315,9 +294,6 @@ export function useHomeTerrain(
 
     recomputeCombinedBounds()
     decorRevision.value++
-    if (visibilityChanged || listChanged) {
-      invalidateScene({ shadows: true })
-    }
   }
 
   function createAssetSlot(config: {
@@ -347,7 +323,6 @@ export function useHomeTerrain(
         object.value = null
         loadedProfile = null
         config.onDisposed?.()
-        invalidateScene({ shadows: true })
       }
     }
 
@@ -398,7 +373,8 @@ export function useHomeTerrain(
 
           prepareTerrainScene(gltf.scene, config.name, shadingQuality, config.waterLighting)
           const stale = () => disposed || request !== generation || signal.aborted
-          await prepareSceneObject(gltf.scene, stale, { shadows: true })
+          // WebGL shadow prewarming writes to the live lights, not the capture's cloned sun.
+          await prepareSceneObject(gltf.scene, stale, { shadows: viewportEnabled.value })
           if (stale()) {
             disposeTerrain(gltf.scene)
             pendingScene = null
@@ -409,13 +385,11 @@ export function useHomeTerrain(
           loadedProfile = profile
           pendingScene = null
           config.onLoaded(rawScene)
-          invalidateScene({ shadows: true })
         } catch (cause) {
           if (pendingScene) disposeTerrain(pendingScene)
           if (disposed || request !== generation || signal.aborted) return
           error.value = cause instanceof Error ? cause.message : String(cause)
           console.error('[HomeTerrain]', config.name, cause)
-          invalidateScene()
         } finally {
           if (request === generation && controller === activeController) {
             controller = null
@@ -548,6 +522,16 @@ export function useHomeTerrain(
   })
 
   return {
+    ready: computed(
+      () =>
+        !baseEnabled.value ||
+        Boolean(baseSlot.error.value) ||
+        (Boolean(baseSlot.object.value) &&
+          (!needsDockDefault.value ||
+            Boolean(dockDefaultSlot.object.value || dockDefaultSlot.error.value)) &&
+          (!needsDockGlowup.value ||
+            Boolean(dockGlowupSlot.object.value || dockGlowupSlot.error.value)))
+    ),
     baseObject: baseSlot.object,
     baseBounds,
     baseError: baseSlot.error,

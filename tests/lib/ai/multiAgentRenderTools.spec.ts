@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createWorkbenchTools } from '@/lib/ai/tools'
+import { createWorkbenchTools, workbenchTools } from '@/lib/ai/tools'
 import { evaluateScript } from '@/lib/ai/scriptRuntime'
 import { workbenchFixture } from '../../fixtures/ai'
 
-describe('AI tools: background createScheme, render options, multi-scheme render & help("render")', () => {
+describe('AI tools: background createScheme, render options, multi-scheme render', () => {
   async function runCode(code: string) {
     const f = await workbenchFixture()
     const createSchemeSpy = vi.fn(async (name?: string, options?: { activate?: boolean }) => ({
@@ -50,40 +50,29 @@ describe('AI tools: background createScheme, render options, multi-scheme render
     expect(bad.output.error?.message).toContain('activate must be boolean')
   })
 
-  it('returns render documentation for api.help("render") and api.help("guide:render")', async () => {
-    const res1 = await runCode('return await api.help("render")')
-    expect(res1.output.ok).toBe(true)
-    expect(JSON.stringify(res1.output.data)).toContain('moundGrass')
-    expect(JSON.stringify(res1.output.data)).toContain('todMinute')
-
-    const res2 = await runCode('return await api.help("guide:render")')
-    expect(res2.output.ok).toBe(true)
-    expect(JSON.stringify(res2.output.data)).toContain('lightingMode')
+  it('includes rendering in execute_js without separate render help topics', async () => {
+    const description = workbenchTools.execute_js.description
+    expect(description).toContain('api.render(')
+    expect(description).toContain('todMinute')
+    expect(description).toContain('environment')
+    expect(description).not.toContain('api.help("render")')
+    for (const topic of ['render', 'guide:render']) {
+      const { output } = await runCode('return await api.help("' + topic + '")')
+      expect(output.ok).toBe(false)
+      expect(output.error?.code).toBe('invalid_input')
+    }
   })
 
-  it('forwards schemeId-only scene panels, multi-scheme panels, and all render controls while validating inputs', async () => {
+  it('forwards schemeId-only scene panels, multi-scheme panels, and rejects removed render controls while validating inputs', async () => {
     const ok = await runCode(`
       const items = await api.items()
       return await api.render([
         {
           items,
-          label: "FG Studio",
-          lights: false,
-          shadows: true,
-          ao: true,
-          lightingMode: "studio",
-          moundGrass: true,
-          background: "#1a2b3c",
         },
         {
           schemeId: "scheme-bg",
-          label: "BG Night",
-          lights: true,
-          shadows: true,
-          lightingMode: "home",
-          todMinute: 1260,
-          moundGrass: false,
-          background: "sky",
+          label: "BG Night", todMinute: 0,
         },
       ])
     `)
@@ -93,47 +82,44 @@ describe('AI tools: background createScheme, render options, multi-scheme render
     expect(topSchemeId).toBeNull()
     expect(panels).toHaveLength(2)
     expect(panels[0]).toMatchObject({
-      label: 'FG Studio',
+      label: '1',
       schemeId: 'scheme-1',
-      lights: false,
-      shadows: true,
-      ao: true,
-      lightingMode: 'studio',
-      moundGrass: true,
-      background: '#1a2b3c',
     })
     expect(panels[1]).toMatchObject({
       label: 'BG Night',
+      todMinute: 0,
       schemeId: 'scheme-bg',
-      lights: true,
-      shadows: true,
-      lightingMode: 'home',
-      todMinute: 1260,
-      moundGrass: false,
-      background: 'sky',
     })
     expect(panels[1]!.members).toBeUndefined()
 
-    const badTod = await runCode(
-      'await api.render([{ schemeId: "scheme-1", label: "x", todMinute: 1500 }])'
-    )
-    expect(badTod.output.ok).toBe(false)
-    expect(badTod.output.error?.message).toContain('todMinute')
-
-    const badBg = await runCode(
-      'await api.render([{ schemeId: "scheme-1", label: "x", background: "red" }])'
-    )
-    expect(badBg.output.ok).toBe(false)
-    expect(badBg.output.error?.message).toContain('background')
-
-    const badMode = await runCode(
-      'await api.render([{ schemeId: "scheme-1", label: "x", lightingMode: "neon" }])'
-    )
-    expect(badMode.output.ok).toBe(false)
-    expect(badMode.output.error?.message).toContain('lightingMode')
-
+    for (const [key, value] of Object.entries({
+      lights: true,
+      shadows: true,
+      ao: true,
+      lightingMode: 'home',
+      moundGrass: false,
+      background: 'sky',
+    })) {
+      const bad = await runCode(
+        `await api.render([{ schemeId: "scheme-1", label: "x", ${key}: ${JSON.stringify(value)} }])`
+      )
+      expect(bad.output.ok).toBe(false)
+      expect(bad.output.error?.message).toContain('Unknown parameter')
+      expect(bad.host.render).not.toHaveBeenCalled()
+    }
+    for (const panel of [
+      ...['-1', '1441', 'NaN', 'Infinity', '"720"', 'null'].map(
+        (value) => 'schemeId: "s", todMinute: ' + value
+      ),
+      'kind: "atlas", gameIds: [1170000010], todMinute: 720',
+      'kind: "viewport", todMinute: 720',
+    ]) {
+      const bad = await runCode('await api.render([{label: "x", ' + panel + '}])')
+      expect(bad.output.ok).toBe(false)
+      expect(bad.host.render).not.toHaveBeenCalled()
+    }
     const badAtlas = await runCode(
-      'await api.render([{ kind: "atlas", gameIds: [1170000010], label: "a", shadows: true }])'
+      'await api.render([{ kind: "atlas", gameIds: [1170000010], label: "a", labels: true }])'
     )
     expect(badAtlas.output.ok).toBe(false)
     expect(badAtlas.output.error?.message).toContain('atlas only accepts')

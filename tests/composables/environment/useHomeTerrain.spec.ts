@@ -23,6 +23,7 @@ import {
   disposeTerrain,
   useHomeTerrain,
 } from '@/composables/environment/useHomeTerrain'
+import { useRenderEnvironment } from '@/composables/environment/useRenderEnvironment'
 import { resolveTerrainTierUrls } from '@/lib/environment/terrainAssetUrl'
 import { HOME_DOCK_ZONES, useSettingsStore, type HomeDockSelection } from '@/stores/settingsStore'
 
@@ -184,6 +185,7 @@ async function flushAsync() {
 let pinia: ReturnType<typeof createPinia>
 
 beforeEach(() => {
+  vi.stubEnv('VITE_ENABLE_SECURE_MODE', 'true')
   const values = new Map<string, string>()
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => values.get(key) ?? null,
@@ -210,9 +212,91 @@ afterEach(() => {
   disposePinia(pinia)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
 })
 
 describe('useHomeTerrain', () => {
+  it('leases island terrain for an offscreen target without mounting it in a world-build viewport', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => encodeUrlTag(url),
+      }))
+    )
+    mocks.parseAsync.mockImplementation(async (bytes) => ({
+      scene: decodeUrlTag(bytes) === BASE_TERRAIN_URL ? makeBaseScene() : makeDockDefaultScene(),
+    }))
+    useSettingsStore().isAuthenticated = true
+    const { settings } = useSettingsStore()
+    settings.materialAssetProfile = 'full'
+    settings.showBackground = true
+    settings.homeTerrainEnabled = true
+    settings.homeGrassDistance = 'far'
+    const scope = effectScope()
+    const sky = new Group()
+    const isWorldBuildScheme = ref(true)
+    const invalidateCapture = vi.fn()
+    const env = scope.run(() =>
+      useRenderEnvironment({
+        isWorldBuildScheme,
+        isWebGpuActive: ref(true),
+        shadingQuality: 'original',
+        mapColor: ref(0xffffff),
+        clearColor: ref('#ffffff'),
+        grassEnabled: ref(true),
+        environment: () => ({
+          skyRoot: sky,
+          prepareCapture: vi.fn(),
+          currentLighting: () => ({ lightingMode: 'home', todMinute: 720 }),
+        }),
+        ready: () => true,
+        invalidateCapture,
+      })
+    )!
+    const task = { signal: new AbortController().signal, assertCurrent() {} }
+    try {
+      const world = await env.acquireEnvironment(true, task)
+      expect(world.roots).toEqual([sky])
+      expect(world.grassDistance).toBe('off')
+      world.release()
+      const island = await env.acquireEnvironment(false, task)
+      expect(env.terrainEnabled.value).toBe(false)
+      expect(env.viewportTerrain.value).toBeNull()
+      expect(island.roots).toContain(env.terrainObject.value)
+      expect(island.roots).toContain(sky)
+      expect(island.grassDistance).toBe('far')
+      expect(island.bounds).not.toBeNull()
+      expect(mocks.prepareSceneObject).toHaveBeenCalled()
+      for (const [, , options] of mocks.prepareSceneObject.mock.calls) {
+        expect(options).toEqual({ shadows: false })
+      }
+      expect(invalidateCapture).not.toHaveBeenCalled()
+      settings.antiAliasing = settings.antiAliasing === 'taa' ? 'fxaa' : 'taa'
+      expect(invalidateCapture).toHaveBeenCalledOnce()
+      settings.todMinute++
+      expect(invalidateCapture).toHaveBeenCalledTimes(2)
+      island.release()
+      await nextTick()
+      expect(env.terrainObject.value).toBeNull()
+      expect(mocks.invalidateScene).not.toHaveBeenCalled()
+
+      isWorldBuildScheme.value = false
+      await flushAsync()
+      expect(env.terrainObject.value).not.toBeNull()
+      expect(env.viewportTerrain.value?.base).toBe(env.terrainObject.value)
+      expect(mocks.prepareSceneObject).toHaveBeenLastCalledWith(
+        expect.any(Group),
+        expect.any(Function),
+        { shadows: true }
+      )
+      expect(mocks.invalidateScene).not.toHaveBeenCalled()
+    } finally {
+      scope.stop()
+    }
+  })
+
   it('uses v7 cache-busted terrain and dock URLs', () => {
     expect(BASE_TERRAIN_URL).toContain('home-terrain.glb?v=7')
     expect(DOCK_DEFAULT_URL).toContain('home-dock-default.glb?v=7')
@@ -433,7 +517,7 @@ describe('useHomeTerrain', () => {
     expect(state.combinedBounds.value?.max.x).toBe(3605)
 
     // Switching ground from prismatic -> journey shrinks combinedBounds to dock-2 / group-2 max (2605),
-    // bumps decorRevision, and invalidates shadows on the already-loaded glowup GLB.
+    // bumps decorRevision so the viewport can refresh the already-loaded glowup GLB.
     const prevRevision = state.decorRevision.value
     mocks.invalidateScene.mockClear()
     selection.value = { ...selection.value, ground: 'journey' }
@@ -442,7 +526,7 @@ describe('useHomeTerrain', () => {
     expect(dock3.visible).toBe(false)
     expect(state.combinedBounds.value?.min.x).toBe(-10)
     expect(state.combinedBounds.value?.max.x).toBe(2605)
-    expect(mocks.invalidateScene).toHaveBeenCalledWith({ shadows: true })
+    expect(mocks.invalidateScene).not.toHaveBeenCalled()
 
     // Switching to simple/off background clears decorObjects and combinedBounds completely.
     baseEnabled.value = false
@@ -752,7 +836,12 @@ describe('useHomeTerrain', () => {
     await flushAsync()
 
     // Base terrain tried -low (404) then fell back to -lite; dock-default succeeded directly on -low.
-    expect(fetchMock).toHaveBeenCalledWith(lowBaseUrl, expect.any(Object))
+    expect(fetchMock).toHaveBeenCalledWith(
+      lowBaseUrl,
+      expect.objectContaining({
+        headers: { Accept: 'model/gltf-binary' },
+      })
+    )
     expect(fetchMock).toHaveBeenCalledWith(liteBaseUrl, expect.any(Object))
     expect(fetchMock).toHaveBeenCalledWith(lowDockUrl, expect.any(Object))
     expect(fetchMock).not.toHaveBeenCalledWith(BASE_TERRAIN_URL, expect.any(Object))

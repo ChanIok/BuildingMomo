@@ -36,6 +36,7 @@ import {
   buildMoundInstanceMatrix,
   buildMoundInstanceMatrix3x4,
   buildOffscreenSchemeMoundPayload,
+  buildOffscreenGrassPayload,
   createGrassItemInfoCache,
   decodeMoundPatchBuffer,
   generateCoveragePreservingMipChain,
@@ -844,6 +845,16 @@ describe('useHomeGrass composable lifecycle', () => {
       InstancedMesh
     )
     expect(invalidate).toHaveBeenCalledWith()
+
+    mocks.hasActiveRenderContext.mockReturnValue(true)
+    const capture = await state.acquireCaptureMounds(items.value, new AbortController().signal)
+    expect(mocks.prepareSceneObject).toHaveBeenLastCalledWith(capture?.root, expect.any(Function), {
+      shadows: false,
+    })
+    expect(capture?.root).not.toBe(state.grassObject.value)
+    expect(capture?.root.getObjectByName('home-grass-mound-0')).toBeInstanceOf(InstancedMesh)
+    capture!.release()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
 
     // Economy shading quality keeps explicit foliage visible without hidden suppression.
     shadingQuality.value = 'economy'
@@ -2645,6 +2656,17 @@ describe('useHomeGrass composable lifecycle', () => {
     })
     const initialPayload = state.webgpuGrassPayload.value
     const initialMask = initialPayload!.terrainField!.data
+    const shared = await acquireSharedHomeGrassAsset()
+    try {
+      const empty = buildOffscreenGrassPayload(shared!, [], getItemInfo, 'far')
+      expect(empty.terrainEnabled).toBe(true)
+      expect(empty.terrainField!.data).not.toEqual(initialMask)
+      const occupied = buildOffscreenGrassPayload(shared!, items.value, getItemInfo, 'far')
+      expect(occupied.terrainField!.data).toEqual(initialMask)
+      expect(state.webgpuGrassPayload.value!.terrainField!.data).toBe(initialMask)
+    } finally {
+      releaseSharedHomeGrassAsset()
+    }
     invalidate.mockClear()
     getItemInfo.mockClear()
 

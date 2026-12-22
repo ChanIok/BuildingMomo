@@ -18,12 +18,11 @@ import type {
   WebGpuOffscreenRenderRequest,
 } from '@nuan5-pro/render'
 import type { AnalysisRenderSnapshot } from '@/lib/sceneAnalysis/images'
-import {
-  buildOffscreenLightingConfig,
-  createOffscreenSchemePool,
-} from '@/composables/viewport/offscreenSchemePool'
+import { createOffscreenSchemePool } from '@/composables/viewport/offscreenSchemePool'
 import { frameAnalysisCamera } from '@/composables/viewport/sceneCapture'
 import { makeAppItem } from '../../fixtures/item'
+
+import { captureTime, sceneEnvironment } from '../../fixtures/sceneEnvironment'
 
 function createFakeCanvasEnv() {
   const fillText = vi.fn()
@@ -32,6 +31,7 @@ function createFakeCanvasEnv() {
   const context = {
     font: '',
     fillStyle: '',
+    drawImage: vi.fn(),
     createImageData: (w: number, h: number) => ({
       width: w,
       height: h,
@@ -302,7 +302,7 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
       },
       acquireGrassAsset: vi.fn(async () => ({ hasMoundPatches: false, kernels: {} }) as never),
       releaseGrassAsset,
-      buildMoundPayload: vi.fn(
+      buildGrassPayload: vi.fn(
         () => ({ terrainEnabled: false, grassLods: [], moundBatches: [], kernels: {} }) as never
       ),
       frameCamera: (corners, settings, aspect, bounds) =>
@@ -340,7 +340,7 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
       ],
     }
 
-    // 1. Start WebGPU offscreen render with ao: true in economy quality + unsupported gameId 9999.
+    // 1. Start WebGPU offscreen render in economy quality + unsupported gameId 9999.
     const inFlight = pool.renderWebGpuOffscreen(
       snapshot,
       {
@@ -349,16 +349,16 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
         itemIds: ['ok', 'bad'],
         width: 128,
         height: 128,
-        ao: true,
       },
-      { signal, assertCurrent: () => {} }
+      { signal, assertCurrent: () => {} },
+      { ...sceneEnvironment(), antiAliasing: 'off' }
     )
     await vi.waitFor(() => expect(capturedRequests).toHaveLength(1))
 
     // Unsupported gameId 9999 must not be passed to layer.load().
     expect(createdLayers[0]!.load).toHaveBeenCalledWith([101], { signal })
-    // Economy quality disables AO both in request and reported metadata.
-    expect(capturedRequests[0]!.ao).toBe(false)
+    // 125% sampling with AA disabled, and no AO in the effective environment.
+    expect(capturedRequests[0]).toMatchObject({ ao: false, width: 160, height: 160 })
 
     // Calling clearAll() while draw is in flight must NOT dispose the pinned layer or GPU resources yet.
     pool.clearAll()
@@ -371,7 +371,6 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
     finishInFlightDraw()
     const out = await inFlight
     expect(out?.details).toMatchObject({
-      ao: false,
       renderedItemIds: ['ok'],
       missingItemIds: ['bad'],
     })
@@ -404,7 +403,7 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
     pool.dispose()
   })
 
-  it('renders WebGPU offscreen frames with lights, shadows, AO, TOD, moundGrass, solid/sky backdrop, labels, and incremental updates', async () => {
+  it('inherits editor lighting, samples before labeling, and updates instances incrementally', async () => {
     const fakeLayer = createFakeOffscreenLayer('bg-1')
     const capturedRequests: WebGpuOffscreenRenderRequest[] = []
     const renderOffscreenFrame = vi.fn(async (req: WebGpuOffscreenRenderRequest) => {
@@ -423,7 +422,7 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
       moundBatches: [],
       kernels: {},
     } as never
-    const buildMoundPayload = vi.fn(() => moundPayload)
+    const buildGrassPayload = vi.fn(() => moundPayload)
 
     const pool = createOffscreenSchemePool({
       getForegroundLayer: () => ({ getModelBounds: () => null }) as unknown as FurnitureLayer,
@@ -434,7 +433,7 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
       }),
       createLayer: () => fakeLayer.layer,
       acquireGrassAsset,
-      buildMoundPayload,
+      buildGrassPayload,
       frameCamera: (corners, settings, aspect, bounds) =>
         frameAnalysisCamera(corners, settings, aspect, bounds),
     })
@@ -458,7 +457,9 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
     }
     const task = { signal: new AbortController().signal, assertCurrent: () => {} }
 
-    // 1. Default studio render: moundGrass=true, lights/shadows/ao=false, background='#edf0f4'.
+    const terrain = new Group()
+    const environment = sceneEnvironment()
+    environment.roots.push(terrain)
     const studioOut = await pool.renderWebGpuOffscreen(
       snapshot,
       {
@@ -470,37 +471,40 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
         color: '#ff0000',
         labels: { i1: '42' },
       },
-      task
+      task,
+      environment
     )
-    expect(studioOut).not.toBeNull()
+    expect(studioOut).toMatchObject({ width: 256, height: 256 })
+    expect(capturedRequests[0]!.roots).toContain(terrain)
     expect(fakeLayer.flush).toHaveBeenCalledOnce()
     expect(fakeLayer.beginRender).toHaveBeenCalledOnce()
     expect(fakeLayer.endRender).toHaveBeenCalledOnce()
     expect(acquireGrassAsset).toHaveBeenCalledOnce()
-    expect(buildMoundPayload).toHaveBeenCalledOnce()
+    expect(buildGrassPayload).toHaveBeenCalledOnce()
     expect(capturedRequests[0]).toMatchObject({
-      width: 256,
-      height: 256,
+      width: 384,
+      height: 384,
       quality: 'original',
       lights: false,
       localLightingTier: 'off',
       shadows: false,
       shadowDistance: 'far',
       ao: false,
-      antiAliasing: 'fxaa',
+      antiAliasing: 'off',
+      postProcess: { fxaaEnabled: false },
       localLights: [],
       grassPayload: moundPayload,
       signal: task.signal,
     })
-    expect(capturedRequests[0]!.env.backgroundColor).toHaveLength(3)
-    expect(capturedRequests[0]!.postProcess.toneMode).toBe(1)
+    expect(capturedRequests[0]!.env).toBeUndefined()
+    expect(capturedRequests[0]!.outputUniforms).toBeUndefined()
     // Per-panel color tint must be restored to white after render.
     const restoredColor = new Color()
     fakeLayer.mesh.getColorAt(0, restoredColor)
     expect(restoredColor.toArray()).toEqual([1, 1, 1])
 
-    // 2. Home TOD sunset render with lights+shadows+ao, moundGrass=false, sky background, and moved item (incremental matrix update).
     const movedItem = { ...item1, x: 50 }
+    const night = captureTime(1320)
     const homeOut = await pool.renderWebGpuOffscreen(
       snapshot,
       {
@@ -509,65 +513,41 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
         itemIds: ['i1'],
         width: 256,
         height: 256,
-        lights: true,
-        shadows: true,
-        ao: true,
-        lightingMode: 'home',
-        todMinute: 1230,
-        moundGrass: false,
-        background: 'sky',
       },
-      task
+      task,
+      {
+        ...environment,
+        override: night,
+        todMinute: 1320,
+        antiAliasing: 'taa',
+        localLightingTier: 'standard',
+        shadows: true,
+        shadowDistance: 'standard',
+        ao: true,
+        grassEnabled: false,
+      }
     )
-    expect(homeOut?.details).toMatchObject({
-      lighting: 'home',
-      todMinute: 1230,
-      lights: true,
-      shadows: true,
-      ao: true,
-      moundGrass: false,
-      background: 'sky',
-      backend: 'webgpu-offscreen',
-    })
+    expect(homeOut?.details.backend).toBe('webgpu-offscreen')
     expect(fakeLayer.replaceAll).toHaveBeenCalledTimes(1)
     expect(fakeLayer.updateMatrices).toHaveBeenCalledOnce()
     expect(acquireGrassAsset).toHaveBeenCalledTimes(1)
+    expect(capturedRequests[1]!.env?.environmentMap).toBe(night.texture)
+    expect(capturedRequests[1]!.outputUniforms).toBe(night.output)
     expect(capturedRequests[1]).toMatchObject({
+      env: { todHour: 22, sunDirection: night.sample.sunDirectionWorld },
+      postProcess: { toneMode: 3, fxaaEnabled: false },
       lights: true,
-      localLightingTier: 'high',
+      width: 448,
+      height: 448,
+      antiAliasing: 'off',
+      localLightingTier: 'standard',
       shadows: true,
-      shadowDistance: 'far',
+      shadowDistance: 'standard',
       ao: true,
       grassPayload: null,
       localLights: [{ id: 'lamp-1', intensity: 500 }],
       signal: task.signal,
     })
-    expect(capturedRequests[1]!.env.backgroundColor).toBeNull()
-    expect(capturedRequests[1]!.postProcess.toneMode).toBe(3)
-
     pool.dispose()
-  })
-
-  it('builds deterministic studio and home TOD lighting bundles', () => {
-    const studio = buildOffscreenLightingConfig({ background: '#112233' })
-    expect(studio.mode).toBe('studio')
-    expect(studio.env.localLighting).toBe('off')
-    expect(studio.env.shadowsEnabled).toBe(false)
-    expect(studio.postProcess.toneMode).toBe(1)
-    expect(studio.env.shCoefficients).toHaveLength(27)
-
-    const home = buildOffscreenLightingConfig({
-      todMinute: 1230,
-      lights: true,
-      shadows: true,
-      background: 'sky',
-    })
-    expect(home.mode).toBe('home')
-    expect(home.todMinute).toBe(1230)
-    expect(home.env.localLighting).toBe('high')
-    expect(home.env.shadowsEnabled).toBe(true)
-    expect(home.env.backgroundColor).toBeNull()
-    expect(home.postProcess.toneMode).toBe(3)
-    expect(home.postProcess.homeColorToAp1).toHaveLength(9)
   })
 })

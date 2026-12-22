@@ -3448,6 +3448,58 @@ function writeGrassMoundTufts(
   return writeIdx
 }
 
+function terrainGrassInputs(
+  native: Pick<InternalSharedHomeGrassAsset, 'terrainField' | 'grassLods'>,
+  tier: HomeGrassDistancePreference,
+  data?: Uint8Array | null,
+  version?: number
+) {
+  const tierConfig = tier === 'off' ? null : HOME_GRASS_DISTANCE_CONFIGS[tier]
+
+  const terrainField: HomeGrassTerrainFieldInput | null = native.terrainField
+    ? {
+        ...native.terrainField,
+        data: data ?? native.terrainField.data,
+        version,
+        ...(tierConfig
+          ? { startCullCm: tierConfig.startCullCm, endCullCm: tierConfig.endCullCm }
+          : {}),
+      }
+    : null
+
+  const grassLods: readonly HomeGrassLodMeshInput[] = tierConfig
+    ? native.grassLods.map((lod, idx) => {
+        const range = tierConfig.lodRanges[idx]
+        if (!range) return lod
+        return {
+          geometry: lod.geometry,
+          kernelKey: lod.kernelKey,
+          minDistCm: range[0],
+          maxDistCm: range[1],
+        }
+      })
+    : native.grassLods
+
+  return { terrainField, grassLods }
+}
+
+export function buildOffscreenGrassPayload(
+  asset: SharedHomeGrassAsset,
+  items: readonly AppItem[],
+  getItemInfo: ((gameId: number) => GrassFlattenItemInfo | null) | undefined,
+  distance: HomeGrassDistancePreference
+): HomeGrassPayload {
+  const mounds = buildOffscreenSchemeMoundPayload(asset, items, getItemInfo)
+  const native = asset as InternalSharedHomeGrassAsset
+  const field = native.terrainField
+  if (!field || distance === 'off') return mounds
+  // Never borrow the active viewport's flatten mask, drag exclusions or camera culling.
+  const data = getItemInfo
+    ? rasterizeTerrainFlattenMask(field, field.data, items, getItemInfo)
+    : field.data
+  return { ...mounds, terrainEnabled: true, ...terrainGrassInputs(native, distance, data) }
+}
+
 /** Builds a standalone WebGPU mound-only payload for offscreen scheme captures using shared asset
  * geometries and kernels, applying neighbor item flattening via `MoundFlattenerGrid`. */
 export function buildOffscreenSchemeMoundPayload(
@@ -4737,31 +4789,12 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
 
     const tier: HomeGrassDistancePreference = options.grassDistance?.value ?? 'far'
     const terrainOn = effectiveTerrainEnabled.value
-    const tierConfig = tier === 'off' ? null : HOME_GRASS_DISTANCE_CONFIGS[tier]
-
-    const terrainField: HomeGrassTerrainFieldInput | null = native.terrainField
-      ? {
-          ...native.terrainField,
-          data: native.activeTerrainData ?? native.terrainField.data,
-          version: native.terrainFieldVersion,
-          ...(tierConfig
-            ? { startCullCm: tierConfig.startCullCm, endCullCm: tierConfig.endCullCm }
-            : {}),
-        }
-      : null
-
-    const grassLods: readonly HomeGrassLodMeshInput[] = tierConfig
-      ? native.grassLods.map((lod, idx) => {
-          const range = tierConfig.lodRanges[idx]
-          if (!range) return lod
-          return {
-            geometry: lod.geometry,
-            kernelKey: lod.kernelKey,
-            minDistCm: range[0],
-            maxDistCm: range[1],
-          }
-        })
-      : native.grassLods
+    const { terrainField, grassLods } = terrainGrassInputs(
+      native,
+      tier,
+      native.activeTerrainData,
+      native.terrainFieldVersion
+    )
 
     const moundBatches: HomeGrassMoundBatchInput[] = []
     for (const slot of native.flowerBatchSlots) {
@@ -5461,7 +5494,33 @@ export function useHomeGrass(options: UseHomeGrassOptions) {
     error.value = null
   })
 
+  // WebGL2 supports flower mounds only. Build instances for this panel, never the live drag set.
+  async function acquireCaptureMounds(items: readonly AppItem[], signal: AbortSignal) {
+    const asset = await loadSharedHomeGrassAssetInternal(resolvedMaterialProfile.value, signal)
+    if (
+      disposed ||
+      signal.aborted ||
+      !items.some((item) => asset.moundPatches.has(String(item.gameId)))
+    ) {
+      maybeDisposeSharedHomeGrassAsset(asset)
+      return null
+    }
+    retainForegroundSharedHomeGrassAsset(asset)
+    const rt = buildRuntime(asset, null, true)
+    try {
+      ensureLegacyMoundSlots(rt)
+      const { pending } = rebuildLegacyMoundInstances(rt, items)
+      if (pending.length && hasActiveRenderContext())
+        await prepareSceneObject(rt.root, () => disposed || signal.aborted, { shadows: false })
+      return { root: rt.root, release: () => disposeRuntime(rt) }
+    } catch (cause) {
+      disposeRuntime(rt)
+      throw cause
+    }
+  }
+
   return {
+    acquireCaptureMounds,
     grassObject,
     webgpuGrassPayload,
     error,

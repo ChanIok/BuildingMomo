@@ -1,6 +1,6 @@
 import type { Texture, WebGLRenderer } from 'three'
 
-function createUniforms() {
+export function createHomeTodCurveUniforms() {
   return {
     editorCloudTODCurve: { value: null as Texture | null },
     editorCloudTODTime: { value: 0 },
@@ -8,13 +8,13 @@ function createUniforms() {
   }
 }
 
-const states = new WeakMap<WebGLRenderer, ReturnType<typeof createUniforms>>()
+const states = new WeakMap<WebGLRenderer, ReturnType<typeof createHomeTodCurveUniforms>>()
 
 /** The sky owns the source atlas; clouds and the flat map share its manual TOD sample. */
 export function homeTodCurveUniforms(renderer: WebGLRenderer) {
   let state = states.get(renderer)
   if (!state) {
-    state = createUniforms()
+    state = createHomeTodCurveUniforms()
     states.set(renderer, state)
   }
   return state

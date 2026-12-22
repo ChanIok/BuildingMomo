@@ -126,14 +126,14 @@ function disposePackedAssets(root: Group, curve: Texture | null) {
 export function createHomeSky(
   renderer: WebGLRenderer,
   deferReveal = false,
-  initialProfile: MaterialAssetProfile = 'full'
+  initialProfile: MaterialAssetProfile = 'full',
+  todCurve = homeTodCurveUniforms(renderer),
+  output = homeOutputUniforms(renderer)
 ) {
   const root = new Group()
   root.name = 'home-sky'
   const mountains = createHomeMountains()
   root.add(mountains.root)
-  const output = homeOutputUniforms(renderer)
-  const todCurve = homeTodCurveUniforms(renderer)
   const width = 96,
     height = 64
   const radiance = new Float32Array(width * height * 4)
@@ -435,6 +435,7 @@ export function createHomeSky(
 
   return {
     root,
+    isCaptureReady: () => revealed && !pending && !atmospherePending && dome.visible,
     load,
     setMaterialProfile,
     reveal() {

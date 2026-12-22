@@ -11,8 +11,6 @@ import {
   Quaternion,
   Vector3,
   type Camera,
-  type IUniform,
-  type Object3D,
 } from 'three'
 import {
   createFurnitureLayer,
@@ -33,7 +31,7 @@ import {
 } from '@nuan5-pro/render/furniture'
 import {
   acquireSharedHomeGrassAsset,
-  buildOffscreenSchemeMoundPayload,
+  buildOffscreenGrassPayload,
   releaseSharedHomeGrassAsset,
   type GrassFlattenItemInfo,
   type SharedHomeGrassAsset,
@@ -42,13 +40,9 @@ import {
   offscreenRenderPoolCount,
   registerOffscreenRenderReleaser,
 } from '@/composables/renderer/furnitureRenderState'
-import {
-  HOME_LIGHT_UNIT_SCALE,
-  HOME_PAPER_CHAR_INDIRECT_SCALE,
-  computeHomeBounceEnvironment,
-} from '@/lib/environment/homeEnvironmentData'
-import { sampleHomeTod } from '@/lib/environment/homeTod'
-import { computeHomeColorToAP1, computeHomeExposure } from '@/composables/environment/homeOutput'
+import { computeHomeBounceEnvironment } from '@/lib/environment/homeEnvironmentData'
+import { computeHomeExposure } from '@/composables/environment/homeOutput'
+import type { SceneEnvironmentLease } from '@/composables/environment/useRenderEnvironment'
 import { SLIDE_PATH_GAME_ID, resolveFurnitureSize } from '@/lib/geometry/slidePath'
 import { decodeColorMapToGroupMap } from '@/lib/scheme/colorMap'
 import { resolveItemLampState } from '@/lib/scheme/lampState'
@@ -60,23 +54,68 @@ import {
 import {
   assertImageTask,
   canvasImage,
-  createAnalysisCanvas,
+  sceneSampleSize,
+  resolveScenePixels,
   type AnalysisCamera,
   type AnalysisImageOutput,
   type AnalysisImageTask,
   type AnalysisRenderSnapshot,
   type AnalysisViewRequest,
-  type SceneLightingMode,
 } from '@/lib/sceneAnalysis/images'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
 import type { AppItem } from '@/types/editor'
 import { appendSlidePathSegments, captureBoxCorners, drawSnapshotLabels } from './sceneCapture'
 
 const DEFAULT_OFFSCREEN_POOL_LIMIT = 2
-const DEFAULT_BACKGROUND_HEX = '#edf0f4'
-const DEFAULT_TOD_MINUTE = 720
-const SH_C0 = 0.886227
-const SH_C1 = 1.023328
+
+function captureLighting(
+  environment: SceneEnvironmentLease
+): Pick<WebGpuOffscreenRenderRequest, 'env' | 'postProcess' | 'outputUniforms'> {
+  if (!environment.override) return { postProcess: { fxaaEnabled: false } }
+  const { sample, output, texture } = environment.override
+  const bounce = computeHomeBounceEnvironment(sample)
+  const e = output.editorHomeColorToAP1.value.elements
+  return {
+    env: {
+      environmentMap: texture,
+      environmentRotation: new Matrix3().setFromMatrix4(
+        new Matrix4().makeRotationFromEuler(new Euler(-Math.PI / 2, 0, -Math.PI / 2))
+      ),
+      backgroundColor: null,
+      sunDirection: sample.sunDirectionWorld,
+      sunColor: sample.directSunColor,
+      sunIntensity: bounce.sunIntensity,
+      skyColor: sample.skyColor,
+      skyIntensity: 1,
+      groundColor: bounce.groundColor,
+      specularTint: sample.generalReflectionTint,
+      waterTint: sample.waterReflectionTint,
+      diffuseWeight: 0,
+      envIntensity: bounce.envIntensity,
+      dayWeight: bounce.dayWeight,
+      todHour: sample.minute / 60,
+      shCoefficients: bounce.shCoefficients,
+      distanceMidColor: sample.distanceMidColor,
+      distanceMidParams: [sample.distanceMidOffset, sample.distanceMidHardness, 1, 0],
+      distanceFarColor: sample.distanceFarColor,
+      distanceFarParams: [sample.distanceFarOffset, sample.distanceFarHardness, 1, 0],
+    },
+    outputUniforms: output,
+    postProcess: {
+      fxaaEnabled: false,
+      toneMode: 3,
+      exposure: computeHomeExposure(sample),
+      filmSlope: sample.filmSlope,
+      filmToe: sample.filmToe,
+      filmShoulder: sample.filmShoulder,
+      filmBlackClip: sample.filmBlackClip,
+      homeGamma: sample.colorGamma,
+      homeGrading: [sample.colorSaturation, sample.colorContrast, sample.colorSaturationMidtones],
+      homeShadowOffset: sample.colorOffsetShadows,
+      homeColorToAp1: [e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]],
+    },
+  }
+}
 
 export interface OffscreenWebGpuBridge {
   isActive(): boolean
@@ -84,175 +123,6 @@ export interface OffscreenWebGpuBridge {
     request: WebGpuOffscreenRenderRequest
   ): Promise<WebGpuOffscreenRenderResult | null>
   releaseOffscreenResources?(): void
-}
-
-export interface OffscreenLightingOptions {
-  readonly lightingMode?: SceneLightingMode
-  readonly todMinute?: number
-  readonly defaultTodMinute?: number
-  readonly lights?: boolean
-  readonly shadows?: boolean
-  readonly background?: string
-}
-
-export interface OffscreenLightingBundle {
-  readonly mode: SceneLightingMode
-  readonly todMinute: number | null
-  readonly background: string
-  readonly env: NonNullable<WebGpuOffscreenRenderRequest['env']>
-  readonly postProcess: NonNullable<WebGpuOffscreenRenderRequest['postProcess']>
-  readonly outputUniforms: Record<string, IUniform>
-}
-
-function linearColorTuple(hex: string): [number, number, number] {
-  const color = new Color(hex)
-  return [color.r, color.g, color.b]
-}
-
-export function resolveSceneLightingMode(options: {
-  lightingMode?: SceneLightingMode
-  todMinute?: number
-  background?: string
-}): SceneLightingMode {
-  if (options.lightingMode) return options.lightingMode
-  if (options.todMinute !== undefined || options.background === 'sky') return 'home'
-  return 'studio'
-}
-
-/**
- * 构建离屏帧所需的独立光照、SH9 漫反射与后处理配置，避免借用或污染前台环境状态。
- */
-export function buildOffscreenLightingConfig(
-  options: OffscreenLightingOptions
-): OffscreenLightingBundle {
-  const mode = resolveSceneLightingMode(options)
-  const shadowsEnabled = Boolean(options.shadows)
-  const localLighting = options.lights ? 'high' : 'off'
-  const requestedBg = options.background ?? DEFAULT_BACKGROUND_HEX
-
-  if (mode === 'home') {
-    const todMinute = options.todMinute ?? options.defaultTodMinute ?? DEFAULT_TOD_MINUTE
-    const sample = sampleHomeTod(todMinute)
-    const bounce = computeHomeBounceEnvironment(sample)
-    const useSkyBackdrop = requestedBg === 'sky'
-    const backgroundColor = useSkyBackdrop ? null : linearColorTuple(requestedBg)
-    const colorToAp1 = computeHomeColorToAP1(sample.whiteTemp, sample.sceneColorTint, new Matrix3())
-    const e = colorToAp1.elements
-
-    return {
-      mode: 'home',
-      todMinute: sample.minute,
-      background: requestedBg,
-      env: {
-        sunDirection: sample.sunDirectionWorld,
-        sunColor: sample.directSunColor,
-        sunIntensity: bounce.sunIntensity,
-        skyColor: sample.skyColor,
-        skyIntensity: 1,
-        groundColor: bounce.groundColor,
-        specularTint: sample.generalReflectionTint,
-        waterTint: sample.waterReflectionTint,
-        diffuseWeight: 0,
-        envIntensity: bounce.envIntensity,
-        dayWeight: bounce.dayWeight,
-        todHour: sample.minute / 60,
-        timeSec: 0,
-        shadowsEnabled,
-        shadowDistance: 'far',
-        localLighting,
-        shCoefficients: bounce.shCoefficients,
-        backgroundColor,
-        distanceMidColor: useSkyBackdrop ? sample.distanceMidColor : [1, 1, 1, 1],
-        distanceMidParams: useSkyBackdrop
-          ? [sample.distanceMidOffset, sample.distanceMidHardness, 1, 0]
-          : [0, 8000, 0, 0],
-        distanceFarColor: useSkyBackdrop ? sample.distanceFarColor : [1, 1, 1, 1],
-        distanceFarParams: useSkyBackdrop
-          ? [sample.distanceFarOffset, sample.distanceFarHardness, 1, 0]
-          : [0, 8000, 0, 0],
-      },
-      postProcess: {
-        toneMode: 3,
-        exposure: computeHomeExposure(sample),
-        fxaaEnabled: true,
-        antiAliasing: 'fxaa',
-        filmSlope: sample.filmSlope,
-        filmToe: sample.filmToe,
-        filmShoulder: sample.filmShoulder,
-        filmBlackClip: sample.filmBlackClip,
-        homeGamma: sample.colorGamma,
-        homeGrading: [sample.colorSaturation, sample.colorContrast, sample.colorSaturationMidtones],
-        homeShadowOffset: sample.colorOffsetShadows,
-        homeColorToAp1: [e[0]!, e[1]!, e[2]!, e[3]!, e[4]!, e[5]!, e[6]!, e[7]!, e[8]!],
-      },
-      outputUniforms: {
-        editorEmissiveScale: { value: 1 / HOME_LIGHT_UNIT_SCALE },
-        editorPaperCharSunScale: { value: bounce.paperCharSunScale },
-        editorPaperCharIndirectScale: { value: HOME_PAPER_CHAR_INDIRECT_SCALE },
-        editorPaperCharFillScale: { value: bounce.paperCharFillScale },
-      },
-    }
-  }
-
-  // Studio 模式：中性方向主光 + 半球补光 SH9 + 干净纯色背景。
-  const studioBg = requestedBg === 'sky' ? DEFAULT_BACKGROUND_HEX : requestedBg
-  const sunDir = new Vector3(1500, 2000, 3000).normalize()
-  const sunRgb = linearColorTuple('#fff4e6')
-  const skyRgb = [2, 2, 2] as const
-  const groundLinear = linearColorTuple('#888888')
-  const groundRgb = [groundLinear[0] * 2, groundLinear[1] * 2, groundLinear[2] * 2] as const
-
-  const sh = new Float32Array(27)
-  const inv2C0 = 0.5 / SH_C0
-  const inv2C1 = 0.5 / SH_C1
-  sh[0] = (skyRgb[0] + groundRgb[0]) * inv2C0
-  sh[1] = (skyRgb[1] + groundRgb[1]) * inv2C0
-  sh[2] = (skyRgb[2] + groundRgb[2]) * inv2C0
-  sh[6] = (skyRgb[0] - groundRgb[0]) * inv2C1
-  sh[7] = (skyRgb[1] - groundRgb[1]) * inv2C1
-  sh[8] = (skyRgb[2] - groundRgb[2]) * inv2C1
-
-  return {
-    mode: 'studio',
-    todMinute: null,
-    background: studioBg,
-    env: {
-      sunDirection: [sunDir.x, sunDir.y, sunDir.z],
-      sunColor: sunRgb,
-      sunIntensity: 2,
-      skyColor: [1, 1, 1],
-      skyIntensity: 1,
-      groundColor: [0, 0, 0],
-      specularTint: [1, 1, 1],
-      waterTint: [1, 1, 1],
-      diffuseWeight: 0,
-      envIntensity: 0.3,
-      dayWeight: 1,
-      todHour: 12,
-      timeSec: 0,
-      shadowsEnabled,
-      shadowDistance: 'far',
-      localLighting,
-      shCoefficients: sh,
-      backgroundColor: linearColorTuple(studioBg),
-      distanceMidColor: [1, 1, 1, 1],
-      distanceMidParams: [0, 8000, 0, 0],
-      distanceFarColor: [1, 1, 1, 1],
-      distanceFarParams: [0, 8000, 0, 0],
-    },
-    postProcess: {
-      toneMode: 1,
-      exposure: 1,
-      fxaaEnabled: true,
-      antiAliasing: 'fxaa',
-    },
-    outputUniforms: {
-      editorEmissiveScale: { value: 1 },
-      editorPaperCharSunScale: { value: 1 },
-      editorPaperCharIndirectScale: { value: 1 },
-      editorPaperCharFillScale: { value: 0 },
-    },
-  }
 }
 
 interface PooledOffscreenScheme {
@@ -276,7 +146,6 @@ export interface OffscreenSchemePoolOptions {
   getOpenSchemeIds?: () => readonly string[]
   getTiers?: () => FurnitureAssetSelection
   getShadingQuality?: () => ShadingQuality
-  getDefaultTodMinute?: () => number
   getFurnitureSize?: (gameId: number) => readonly [number, number, number] | null | undefined
   getFurnitureModelConfig?: (gameId: number) => FurnitureModelConfig | null | undefined
   getGrassItemInfo?: (gameId: number) => GrassFlattenItemInfo | null
@@ -285,11 +154,7 @@ export interface OffscreenSchemePoolOptions {
   createLayer?: (context: RenderContext, options: FurnitureLayerOptions) => FurnitureLayer
   acquireGrassAsset?: (signal?: AbortSignal) => Promise<SharedHomeGrassAsset | null>
   releaseGrassAsset?: () => void
-  buildMoundPayload?: (
-    asset: SharedHomeGrassAsset,
-    items: readonly AppItem[],
-    getItemInfo?: (gameId: number) => GrassFlattenItemInfo | null
-  ) => HomeGrassPayload | null
+  buildGrassPayload?: typeof buildOffscreenGrassPayload
   frameCamera: (
     corners: readonly Vector3[],
     settings: AnalysisCamera | undefined,
@@ -389,7 +254,8 @@ export interface OffscreenSchemePool {
   renderWebGpuOffscreen(
     snapshot: AnalysisRenderSnapshot,
     request: AnalysisViewRequest,
-    task: AnalysisImageTask
+    task: AnalysisImageTask,
+    environment: SceneEnvironmentLease
   ): Promise<AnalysisImageOutput | null>
   clearAll(): void
   dispose(): void
@@ -858,7 +724,8 @@ export function createOffscreenSchemePool(
   async function renderWebGpuOffscreen(
     snapshot: AnalysisRenderSnapshot,
     request: AnalysisViewRequest,
-    task: AnalysisImageTask
+    task: AnalysisImageTask,
+    environment: SceneEnvironmentLease
   ): Promise<AnalysisImageOutput | null> {
     const webgpu = options.getWebGpuBridge?.()
     if (!webgpu?.isActive() || typeof webgpu.renderOffscreenFrame !== 'function') {
@@ -887,6 +754,7 @@ export function createOffscreenSchemePool(
 
     try {
       await syncLayerItems(entry, panelItems, task.signal)
+      entry.layer.setLampStateOverride?.(environment.lampMode)
       assertImageTask(task)
 
       const bounds = slidePaths.bounds.clone()
@@ -940,34 +808,29 @@ export function createOffscreenSchemePool(
         throw new SceneAnalysisError('invalid_input', 'Focus has no available bounds')
       }
 
-      const camera = options.frameCamera(focusPoints, request.camera, width / height, bounds)
-      const moundGrassEnabled = request.moundGrass !== false
+      const clipBounds = environment.bounds ? bounds.clone().union(environment.bounds) : bounds
+      const camera = options.frameCamera(focusPoints, request.camera, width / height, clipBounds)
+      const size = sceneSampleSize(width, height, environment.antiAliasing)
       let grassPayload: HomeGrassPayload | null = null
-
-      if (moundGrassEnabled) {
+      if (environment.grassEnabled) {
         const acquireGrass = options.acquireGrassAsset ?? acquireSharedHomeGrassAsset
-        const buildMounds = options.buildMoundPayload ?? buildOffscreenSchemeMoundPayload
-        const grassAsset = await acquireGrass(task.signal)
-        if (grassAsset) acquiredGrassLease = true
+        const asset = await acquireGrass(task.signal)
+        if (asset) acquiredGrassLease = true
         assertImageTask(task)
-        if (grassAsset) {
-          const moundItems = panelItems.length > 0 ? panelItems : sourceSchemeItems
-          grassPayload = buildMounds(grassAsset, moundItems, options.getGrassItemInfo) ?? null
+        if (asset) {
+          const build = options.buildGrassPayload ?? buildOffscreenGrassPayload
+          grassPayload = build(
+            asset,
+            panelItems,
+            options.getGrassItemInfo,
+            environment.grassDistance
+          )
         }
       }
 
       const quality = resolveQuality()
-      const effectiveAo = Boolean(request.ao) && quality !== 'economy'
-      const lighting = buildOffscreenLightingConfig({
-        lightingMode: request.lightingMode,
-        todMinute: request.todMinute,
-        defaultTodMinute: options.getDefaultTodMinute?.(),
-        lights: request.lights,
-        shadows: request.shadows,
-        background: request.background,
-      })
-
-      const roots: Object3D[] = []
+      const lights = environment.localLightingTier !== 'off'
+      const roots = [...environment.roots]
       if (panelItems.length > 0) {
         if (entry.layer.root) roots.push(entry.layer.root)
         else {
@@ -981,22 +844,19 @@ export function createOffscreenSchemePool(
       let frame: WebGpuOffscreenRenderResult | null
       try {
         frame = await webgpu.renderOffscreenFrame({
-          width,
-          height,
+          ...size,
           camera,
           roots,
           quality,
-          env: lighting.env,
-          postProcess: lighting.postProcess,
-          outputUniforms: lighting.outputUniforms,
-          lights: Boolean(request.lights),
-          localLights: request.lights ? (entry.layer.getLocalLights?.() ?? []) : [],
-          localLightingTier: request.lights ? 'high' : 'off',
+          ...captureLighting(environment),
+          lights,
+          localLights: lights ? (entry.layer.getLocalLights?.() ?? []) : [],
+          localLightingTier: environment.localLightingTier,
           grassPayload,
-          shadows: Boolean(request.shadows),
-          shadowDistance: 'far',
-          ao: effectiveAo,
-          antiAliasing: 'fxaa',
+          shadows: environment.shadows,
+          shadowDistance: environment.shadowDistance,
+          ao: environment.ao,
+          antiAliasing: 'off',
           signal: task.signal,
         })
       } finally {
@@ -1006,10 +866,13 @@ export function createOffscreenSchemePool(
       if (!frame) return null
       assertImageTask(task)
 
-      const { canvas, context } = createAnalysisCanvas(frame.width, frame.height)
-      const image = context.createImageData(frame.width, frame.height)
-      image.data.set(frame.data)
-      context.putImageData(image, 0, 0)
+      if (
+        frame.width !== size.width ||
+        frame.height !== size.height ||
+        frame.data.length !== size.width * size.height * 4
+      )
+        throw new SceneAnalysisError('unavailable', 'Unexpected offscreen frame dimensions')
+      const { canvas, context } = resolveScenePixels(frame.data, size, width, height)
 
       if (request.labels) {
         drawSnapshotLabels(
@@ -1018,8 +881,8 @@ export function createOffscreenSchemePool(
           request.labels,
           new Set(renderedItemIds),
           camera,
-          frame.width,
-          frame.height
+          width,
+          height
         )
       }
 
@@ -1028,8 +891,8 @@ export function createOffscreenSchemePool(
 
       return {
         blob,
-        width: frame.width,
-        height: frame.height,
+        width,
+        height,
         details: {
           camera: {
             ...(camera.userData.analysis ?? {}),
@@ -1041,13 +904,6 @@ export function createOffscreenSchemePool(
           itemIds: request.itemIds,
           renderedItemIds,
           missingItemIds,
-          lighting: lighting.mode,
-          ...(lighting.todMinute !== null ? { todMinute: lighting.todMinute } : {}),
-          lights: Boolean(request.lights),
-          shadows: Boolean(request.shadows),
-          ao: effectiveAo,
-          moundGrass: moundGrassEnabled,
-          background: lighting.background,
           slidePaths: 'schematic',
           backend: 'webgpu-offscreen',
         },

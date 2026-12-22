@@ -471,14 +471,16 @@ it('tracks committed sceneVersion for viewport readiness, fails fast outside mod
 
   // Outside model mode, waiting for model capture must reject immediately instead of timing out.
   await expect(
-    renderer.waitUntilCaptureReady('model', new AbortController().signal, 10_000)
+    renderer.waitUntilCaptureReady('model', new AbortController().signal)
   ).rejects.toMatchObject({ code: 'unavailable' })
 
   // A new sceneVersion immediately marks viewport capture unready until rebuilt.
   scheme.items.value = [...scheme.items.value, item('added', 0, 500)]
   store.triggerSceneUpdate()
   expect(renderer.isViewportCaptureReady()).toBe(false)
-  await renderer.waitUntilCaptureReady('viewport', new AbortController().signal, 2_000)
+  await renderer.waitUntilCaptureReady('viewport', new AbortController().signal, {
+    remainingMs: 2_000,
+  })
   expect(renderer.isViewportCaptureReady()).toBe(true)
   expect(renderer.simpleBoxInstancedMesh.value?.count).toBe(4)
 
@@ -491,7 +493,9 @@ it('tracks committed sceneVersion for viewport readiness, fails fast outside mod
   expect(renderer.isViewportCaptureReady()).toBe(false)
 
   dragging.value = false
-  await renderer.waitUntilCaptureReady('viewport', new AbortController().signal, 2_000)
+  await renderer.waitUntilCaptureReady('viewport', new AbortController().signal, {
+    remainingMs: 2_000,
+  })
   expect(renderer.isViewportCaptureReady()).toBe(true)
   expect(renderer.simpleBoxInstancedMesh.value?.count).toBe(5)
 })

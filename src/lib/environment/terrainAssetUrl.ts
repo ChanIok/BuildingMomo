@@ -27,7 +27,8 @@ export async function fetchTerrainTierArrayBuffer(
   const urls = resolveTerrainTierUrls(stem, profile, query)
   for (let i = 0; i < urls.length; i++) {
     const url = urls[i]!
-    const response = await fetch(url, { signal })
+    // Avoid the SPA's HTML fallback: missing GLB tiers must return 404.
+    const response = await fetch(url, { signal, headers: { Accept: 'model/gltf-binary' } })
     if (response.status === 404 && i < urls.length - 1) continue
     if (!response.ok) throw new Error(`${errorPrefix} HTTP ${response.status}`)
     const bytes = await response.arrayBuffer()

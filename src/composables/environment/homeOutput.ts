@@ -17,7 +17,7 @@ import {
 import { homeExposureBiasCurve, type HomeTodColor } from '@/lib/environment/homeTodData'
 import { sampleCurve, type HomeTodSample } from '@/lib/environment/homeTod'
 
-const states = new WeakMap<WebGLRenderer, ReturnType<typeof createUniforms>>()
+const states = new WeakMap<WebGLRenderer, ReturnType<typeof createHomeOutputUniforms>>()
 
 const SRGB_TO_AP1 = new Matrix3().set(
   0.6130974,
@@ -156,7 +156,7 @@ export function computeHomeExposure(sample: HomeTodSample): number {
   return (2 ** (sample.exposureBias + curveBias) / clampedWhitePoint) * HOME_LIGHT_UNIT_SCALE
 }
 
-function createUniforms() {
+export function createHomeOutputUniforms() {
   return {
     editorEmissiveScale: { value: 1 },
     editorPaperCharSunScale: { value: 1 },
@@ -178,7 +178,7 @@ function createUniforms() {
 export function homeOutputUniforms(renderer: WebGLRenderer) {
   let state = states.get(renderer)
   if (!state) {
-    state = createUniforms()
+    state = createHomeOutputUniforms()
     states.set(renderer, state)
   }
   return state
@@ -285,7 +285,15 @@ export function updateHomeOutput(renderer: WebGLRenderer, sample: HomeTodSample)
       filmShader
     )
   }
-  const uniforms = homeOutputUniforms(renderer)
+  fillHomeOutput(homeOutputUniforms(renderer), sample)
+  renderer.toneMapping = CustomToneMapping
+  renderer.toneMappingExposure = computeHomeExposure(sample)
+}
+
+export function fillHomeOutput(
+  uniforms: ReturnType<typeof createHomeOutputUniforms>,
+  sample: HomeTodSample
+) {
   const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
   uniforms.editorEmissiveScale.value = 1 / HOME_LIGHT_UNIT_SCALE
   uniforms.editorPaperCharSunScale.value = computeHomePaperCharSunScale(sample.sunIntensityMultiply)
@@ -310,8 +318,6 @@ export function updateHomeOutput(renderer: WebGLRenderer, sample: HomeTodSample)
   uniforms.editorDistanceMidParams.value.set(sample.distanceMidOffset, sample.distanceMidHardness)
   uniforms.editorDistanceFarColor.value.set(...sample.distanceFarColor)
   uniforms.editorDistanceFarParams.value.set(sample.distanceFarOffset, sample.distanceFarHardness)
-  renderer.toneMapping = CustomToneMapping
-  renderer.toneMappingExposure = computeHomeExposure(sample)
 }
 
 export function resetHomeDistanceTint(renderer: WebGLRenderer) {

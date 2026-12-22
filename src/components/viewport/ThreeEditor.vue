@@ -20,11 +20,7 @@ import {
   furnitureRender,
   releaseOffscreenRenderCache,
 } from '@/composables/renderer/furnitureRenderState'
-import type {
-  LampCapableFurnitureLayer,
-  LampStateOverrideMode,
-  LocalLightingTier,
-} from '@/lib/scheme/lampState'
+import type { LampCapableFurnitureLayer } from '@/lib/scheme/lampState'
 import { createSceneCapture } from '@/composables/viewport/sceneCapture'
 import { analysisCaptureBridgeKey } from '@/lib/sceneAnalysis/captureBridge'
 import { homeOutputUniforms } from '@/composables/environment/homeOutput'
@@ -60,11 +56,12 @@ import {
   type WebGLRenderer,
   type Camera,
 } from 'three'
-import backgroundUrl from '@/assets/home.webp'
+import { isWorldBuildFilePath } from '@/lib/scheme/schemeValidation'
+import { useRenderEnvironment } from '@/composables/environment/useRenderEnvironment'
 import { useEditorStore } from '@/stores/editorStore'
 import { useCommandStore } from '@/stores/commandStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
-import { useSettingsStore, isWebGpuSupported, type HomeDockSelection } from '@/stores/settingsStore'
+import { useSettingsStore, isWebGpuSupported } from '@/stores/settingsStore'
 import { useLoadingStore } from '@/stores/loadingStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useThreeSelection } from '@/composables/viewport/useThreeSelection'
@@ -80,8 +77,6 @@ import { useThreeTooltip } from '@/composables/viewport/useThreeTooltip'
 import { useThreeCamera } from '@/composables/viewport/useThreeCamera'
 import type { ViewPreset } from '@/types/editor'
 import { useThreeGrid } from '@/composables/viewport/useThreeGrid'
-import { useThreeBackground } from '@/composables/environment/useThreeBackground'
-import { useHomeTerrain } from '@/composables/environment/useHomeTerrain'
 import {
   createGrassItemInfoCache,
   useHomeGrass,
@@ -126,7 +121,6 @@ import {
 } from '@/lib/perf/renderProfiler'
 import { computeTierRenderDpr, getRenderQuality } from '@/lib/viewport/renderQuality'
 import { useDevicePixelRatio } from '@vueuse/core'
-import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
 
 // 设置 Three.js 全局 Z 轴向上
 Object3D.DEFAULT_UP.set(0, 0, 1)
@@ -236,7 +230,6 @@ const orbitControlsRef = shallowRef<any | null>(null)
 const transformRef = shallowRef()
 const axesRef = shallowRef()
 const originMarkerRef = shallowRef()
-const backgroundMeshRef = shallowRef()
 const webglGridGroupRef = shallowRef()
 const gizmoPivot = ref<Object3D | null>(markRaw(new Object3D()))
 const webgpuGrid = markRaw(createWebGpuGridHelper({ cellSize: 1000 }))
@@ -284,62 +277,9 @@ const gizmoSize = computed(() => (isCoarsePointer.value ? 1.8 : 1))
 
 // 从 UI Store 获取当前视图预设
 const currentViewPreset = computed(() => uiStore.currentViewPreset)
-const isWorldBuildScheme = computed(
-  () => editorStore.activeScheme?.filePath.value?.startsWith('WORLDBUILD_') === true
+const isWorldBuildScheme = computed(() =>
+  isWorldBuildFilePath(editorStore.activeScheme?.filePath.value)
 )
-const terrainEnabled = computed(
-  () =>
-    settingsStore.settings.homeTerrainEnabled &&
-    settingsStore.settings.showBackground &&
-    !isWorldBuildScheme.value
-)
-const dockSelection = computed<HomeDockSelection>(() => {
-  const s = settingsStore.settings
-  return {
-    arch: s.homeDockArch,
-    gift: s.homeDockGift,
-    deck: s.homeDockDeck,
-    signpost: s.homeDockSignpost,
-    like: s.homeDockLike,
-    ground: s.homeDockGround,
-  }
-})
-const {
-  baseObject: terrainObject,
-  baseBounds: terrainBounds,
-  baseError: terrainError,
-  decorObjects: terrainDecorObjects,
-  decorError: terrainDecorError,
-  decorRevision: terrainDecorRevision,
-  combinedBounds: terrainCombinedBounds,
-} = useHomeTerrain(terrainEnabled, dockSelection, renderQuality.shadingQuality)
-
-const backgroundImageEnabled = computed(
-  () =>
-    settingsStore.settings.showBackground &&
-    !isWorldBuildScheme.value &&
-    (!terrainEnabled.value || Boolean(terrainError.value))
-)
-
-// 背景图管理（3D 地形覆盖或隐藏时按需释放 4096x4096 纹理）
-const {
-  backgroundTexture,
-  backgroundTodMaterial,
-  backgroundSize,
-  backgroundPosition,
-  backgroundRotation,
-  mapCenter,
-  shouldShowBackground,
-  isMapDepthDisabled,
-} = useThreeBackground(backgroundUrl, {
-  // Similarity fit to the overview's money-tree terrace, pavilion and like-button centers.
-  scale: 11.12,
-  offset: [-19752.35, -27276.3],
-  rotationZ: (0.25 * Math.PI) / 180,
-  defaultImageSize: { width: 4096, height: 4096 },
-  enabled: backgroundImageEnabled,
-})
-
 const prefersDark = usePreferredDark()
 const isDarkTheme = computed(
   () =>
@@ -389,14 +329,6 @@ function syncSceneBackdropClear(): void {
   }
 }
 
-const isHomeLightingActive = computed(() => settingsStore.settings.lightingMode === 'home')
-const effectiveFurnitureLighting = computed<LocalLightingTier>(() =>
-  isHomeLightingActive.value ? settingsStore.settings.furnitureLighting : 'off'
-)
-const effectiveLampPreviewMode = computed<LampStateOverrideMode>(() =>
-  isHomeLightingActive.value ? 'saved' : 'all-off'
-)
-
 const isCtrlPressed = computed(() => input.held.has('Ctrl'))
 const snapTemporarilyDisabled = computed(() => input.active('transform.disableSnap'))
 const effectiveTranslationSnap = computed(() =>
@@ -419,6 +351,36 @@ const grassEnabled = computed(
   () =>
     settingsStore.canUseExperimentalFeatures && settingsStore.settings.threeDisplayMode === 'model'
 )
+const {
+  terrainEnabled,
+  terrainObject,
+  terrainBounds,
+  terrainError,
+  terrainDecorObjects,
+  terrainDecorError,
+  viewportTerrain,
+  terrainCombinedBounds,
+  backgroundSize,
+  backgroundPosition,
+  mapCenter,
+  viewportBackground,
+  isHomeLightingActive,
+  effectiveFurnitureLighting,
+  effectiveLampPreviewMode,
+  acquireEnvironment,
+} = useRenderEnvironment({
+  isWorldBuildScheme,
+  shadingQuality: renderQuality.shadingQuality,
+  mapColor,
+  grassEnabled,
+  isWebGpuActive,
+  clearColor: viewportBackdropColor,
+  environment: () => sceneEnvironment,
+  ready: () => isCaptureEnvironmentReady() && Boolean(sceneEnvironment?.isSkyReady()),
+  invalidateCapture: () => {
+    offscreenCaptureRevision.value++
+  },
+})
 const grassShadingQuality = computed(() => renderQuality.shadingQuality)
 const grassAntialias = computed(() => renderQuality.antialias)
 const grassDistance = computed(() => settingsStore.settings.homeGrassDistance)
@@ -492,7 +454,7 @@ const grassTerrainEnabled = computed(
     currentViewPreset.value !== 'top'
 )
 const grassMaterialProfile = computed(() => settingsStore.settings.materialAssetProfile)
-const { grassObject, webgpuGrassPayload } = useHomeGrass({
+const { grassObject, webgpuGrassPayload, acquireCaptureMounds } = useHomeGrass({
   enabled: grassEnabled,
   shadingQuality: grassShadingQuality,
   antialias: grassAntialias,
@@ -726,7 +688,7 @@ const cameraNearPlane = 10
 
 function computeClipFarAt(x: number, y: number, z: number): number {
   let far = computeClipFarFromWorldBounds([x, y, z], sceneWorldBoundsMetrics.value)
-  const bounds = terrainCombinedBounds.value
+  const bounds = terrainEnabled.value ? terrainCombinedBounds.value : null
   if (bounds) {
     far = Math.max(
       far,
@@ -796,35 +758,8 @@ watch(modelMeshMap, () => {
   }
 })
 
-function isCaptureReady(mode: 'scene' | 'viewport') {
-  return (
-    !environmentTransition?.pending &&
-    (sceneEnvironment?.isEnvironmentReady() ?? true) &&
-    (mode === 'scene' ? isModelCaptureReady() : isViewportCaptureReady())
-  )
-}
-
-async function waitUntilCaptureReady(mode: 'scene' | 'viewport', signal: AbortSignal) {
-  const deadline = performance.now() + 10_000
-  while (!isCaptureReady(mode)) {
-    if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
-    if (mode === 'scene' && settingsStore.settings.threeDisplayMode !== 'model')
-      throw new SceneAnalysisError('unavailable', 'Switch to model view before scene rendering')
-    if (performance.now() >= deadline)
-      throw new SceneAnalysisError(
-        'unavailable',
-        mode === 'scene'
-          ? 'Model viewport did not finish preparing before capture timed out'
-          : 'The model viewport did not become ready before capture timed out'
-      )
-    if (!environmentTransition?.pending && (sceneEnvironment?.isEnvironmentReady() ?? true))
-      await waitUntilRendererCaptureReady(
-        mode === 'scene' ? 'model' : 'viewport',
-        signal,
-        Math.max(1, deadline - performance.now())
-      )
-    else await new Promise((resolve) => setTimeout(resolve, 16))
-  }
+function isCaptureEnvironmentReady() {
+  return !environmentTransition?.pending && (sceneEnvironment?.isEnvironmentReady() ?? true)
 }
 
 // Progressive model loading changes capture evidence. Compare borrowed resources,
@@ -1037,7 +972,7 @@ function hasWebGlOverlayContent(): boolean {
 
 function readDualCanvasSceneRoots(): DualCanvasSceneRoots {
   const scene = activeThreeScene
-  const skyRoot = scene?.children.find((child) => child.name === 'home-sky') ?? null
+  const skyRoot = sceneEnvironment?.skyRoot ?? null
   const furnitureRoot =
     furnitureRender.value?.root ??
     scene?.children.find((child) => child.name === 'furniture') ??
@@ -1051,7 +986,7 @@ function readDualCanvasSceneRoots(): DualCanvasSceneRoots {
     skyRoot,
     furnitureRoot,
     modelFallbackMesh: currentDisplayMode.value === 'model' ? modelFallbackMesh.value : null,
-    backgroundMesh: unwrapTresObject3D(backgroundMeshRef.value),
+    backgroundMesh: viewportBackground.value,
     originMarkerRoot: unwrapTresObject3D(originMarkerRef.value),
     webglAxesHelper: unwrapTresObject3D(axesRef.value),
     webglGridRoot: unwrapTresObject3D(webglGridGroupRef.value),
@@ -1471,69 +1406,69 @@ function handleTresReady(context: any) {
     )
     const environment = sceneEnvironment
     const furniture = furnitureContext
-    captureOwner = Object.assign(
-      createSceneCapture({
-        renderer,
-        scene,
-        getLayer: () => furnitureRender.value,
-        getRenderContext: () => furniture.getRenderContext(),
-        isReady: () => isCaptureReady('scene'),
-        waitUntilReady: (signal) => waitUntilCaptureReady('scene', signal),
-        beforeRender: () => {
-          furniture.beforeRender()
-          environment.beforeRender()
+    captureOwner = createSceneCapture({
+      renderer,
+      scene,
+      acquireEnvironment,
+      acquireCaptureMounds,
+      getLayer: () => furnitureRender.value,
+      getRenderContext: () => furniture.getRenderContext(),
+      isReady: () => isCaptureEnvironmentReady() && isModelCaptureReady(),
+      waitUntilReady: (signal, budget) =>
+        waitUntilRendererCaptureReady('model', signal, budget, isCaptureEnvironmentReady),
+      beforeRender: (captureSun) => {
+        furniture.beforeRender()
+        environment.beforeRender(captureSun)
+      },
+      invalidate: requestWorldRender,
+      getRevision: () => captureRevision.value,
+      offscreenRevision: () => offscreenCaptureRevision.value,
+      getViewportCamera: () => activeCameraRef.value,
+      isViewportReady: () => isCaptureEnvironmentReady() && isViewportCaptureReady(),
+      waitUntilViewportReady: (signal, budget) =>
+        waitUntilRendererCaptureReady('viewport', signal, budget, isCaptureEnvironmentReady),
+      webgpu: {
+        isActive: () => getActiveWebGpuBridge() !== null,
+        renderFrame: (camera) => {
+          const bridge = getActiveWebGpuBridge()
+          if (!bridge) return
+          renderWebGpuWorldFrame(bridge, camera)
         },
-        invalidate: requestWorldRender,
-        getRevision: () => captureRevision.value,
-        getViewportCamera: () => activeCameraRef.value,
-        isViewportReady: () => isCaptureReady('viewport'),
-        waitUntilViewportReady: (signal) => waitUntilCaptureReady('viewport', signal),
-        webgpu: {
-          isActive: () => getActiveWebGpuBridge() !== null,
-          renderFrame: (camera) => {
-            const bridge = getActiveWebGpuBridge()
-            if (!bridge) return
-            renderWebGpuWorldFrame(bridge, camera)
-          },
-          captureCanvas: async () => {
-            const bridge = getActiveWebGpuBridge()
-            if (!bridge) return null
-            return bridge.captureCanvas()
-          },
-          renderOffscreenFrame: async (request) => {
-            const bridge = getActiveWebGpuBridge()
-            if (!bridge?.renderOffscreenFrame) return null
-            return bridge.renderOffscreenFrame(request)
-          },
-          releaseOffscreenResources: () => {
-            const bridge = furnitureContext?.webgpu ?? null
-            if (bridge?.active) {
-              bridge.releaseOffscreenResources?.()
-            }
-          },
-          withOverlayPass: (draw) => {
-            webglOverlayTracker.markDirty()
-            webglOverlayTracker.markPainted()
-            return withWebGlWorldHidden(collectWebGlHiddenRoots(readDualCanvasSceneRoots()), draw)
-          },
-          markOverlayDirty: () => {
-            webglOverlayTracker.markDirty()
-          },
+        captureCanvas: async () => {
+          const bridge = getActiveWebGpuBridge()
+          if (!bridge) return null
+          return bridge.captureCanvas()
         },
-        withCamera(camera, draw) {
-          const previous = captureCamera
-          captureCamera = camera
-          try {
-            return draw()
-          } finally {
-            captureCamera = previous
+        renderOffscreenFrame: async (request) => {
+          const bridge = getActiveWebGpuBridge()
+          if (!bridge?.renderOffscreenFrame) return null
+          return bridge.renderOffscreenFrame(request)
+        },
+        releaseOffscreenResources: () => {
+          const bridge = furnitureContext?.webgpu ?? null
+          if (bridge?.active) {
+            bridge.releaseOffscreenResources?.()
           }
         },
-      }),
-      {
-        offscreenRevision: () => offscreenCaptureRevision.value,
-      }
-    )
+        withOverlayPass: (draw) => {
+          webglOverlayTracker.markDirty()
+          webglOverlayTracker.markPainted()
+          return withWebGlWorldHidden(collectWebGlHiddenRoots(readDualCanvasSceneRoots()), draw)
+        },
+        markOverlayDirty: () => {
+          webglOverlayTracker.markDirty()
+        },
+      },
+      withCamera(camera, draw) {
+        const previous = captureCamera
+        captureCamera = camera
+        try {
+          return draw()
+        } finally {
+          captureCamera = previous
+        }
+      },
+    })
     publishCapture()
     const loading = useLoadingStore()
     let session: number | undefined
@@ -1956,10 +1891,7 @@ watch(
     settingsStore.settings.modelAssetProfile,
     settingsStore.settings.materialAssetProfile,
   ],
-  () => {
-    offscreenCaptureRevision.value++
-    releaseOffscreenRenderCache()
-  }
+  () => releaseOffscreenRenderCache()
 )
 watch(
   () => settingsStore.settings.materialAssetProfile,
@@ -2046,7 +1978,7 @@ watch(renderDpr, () => {
   }
 })
 watch(
-  [terrainEnabled, terrainObject, terrainDecorObjects, terrainDecorRevision],
+  viewportTerrain,
   () => {
     syncWebGpuSceneObjects(true)
     invalidateScene({ shadows: true })
@@ -2095,7 +2027,7 @@ watch(
   { flush: 'post' }
 )
 watch(
-  [backgroundTexture, shouldShowBackground, isWorldBuildScheme, terrainError],
+  viewportBackground,
   () => {
     if (!isWebGpuActive.value) return
     syncWebGpuSceneObjects(true)
@@ -2675,40 +2607,9 @@ onDeactivated(() => {
           />
         </template>
 
+        <primitive v-if="viewportBackground" :object="viewportBackground" :dispose="false" />
         <!-- 场景内容容器：Y轴翻转以实现左手坐标系视觉（Y轴朝南） -->
         <TresGroup :scale="[1, -1, 1]">
-          <!-- 背景地图 -->
-          <!-- 由于父级 Group 翻转了 Y 轴，这里再次翻转 Y 轴以保持地图图片方向正确（北朝上） -->
-          <TresMesh
-            v-if="
-              backgroundTexture &&
-              shouldShowBackground &&
-              !isWorldBuildScheme &&
-              (!terrainEnabled || terrainError)
-            "
-            ref="backgroundMeshRef"
-            :position="backgroundPosition"
-            :rotation="backgroundRotation"
-            :scale="[1, -1, 1]"
-            :render-order="isMapDepthDisabled ? -1 : 0"
-          >
-            <TresPlaneGeometry :args="[backgroundSize.width, backgroundSize.height]" />
-            <primitive
-              v-if="settingsStore.settings.lightingMode === 'home'"
-              :object="backgroundTodMaterial"
-              attach="material"
-              :dispose="false"
-            />
-            <TresMeshBasicMaterial
-              v-else
-              :map="backgroundTexture"
-              :color="mapColor"
-              :tone-mapped="false"
-              :side="2"
-              :depth-write="!isMapDepthDisabled"
-            />
-          </TresMesh>
-
           <TresAxesHelper ref="axesRef" :args="[5000]" />
           <primitive :object="webgpuAxes.group" :dispose="false" />
 

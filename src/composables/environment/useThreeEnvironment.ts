@@ -29,7 +29,20 @@ import {
   type ShadingQuality,
 } from '@nuan5-pro/render'
 import { createHomeSky } from './homeSky'
-import { homeOutputUniforms, resetHomeDistanceTint, updateHomeOutput } from './homeOutput'
+import {
+  createHomeOutputUniforms,
+  fillHomeOutput,
+  homeOutputUniforms,
+  resetHomeDistanceTint,
+  updateHomeOutput,
+} from './homeOutput'
+import { createHomeTodCurveUniforms } from './homeTodCurve'
+import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
+import {
+  waitForCaptureReady,
+  assertImageTask,
+  type AnalysisImageTask,
+} from '@/lib/sceneAnalysis/images'
 import { preparePmrem } from './preparePmrem'
 import type { MaterialAssetProfile } from '@/stores/settingsStore'
 
@@ -90,6 +103,10 @@ export function createSceneEnvironment(
   const probe = new LightProbe()
   probe.intensity = 0
   probe.name = 'editor-home-source-irradiance'
+  let captureSky: ReturnType<typeof createHomeSky> | undefined
+  let captureProfile: MaterialAssetProfile | undefined
+  const curve = createHomeTodCurveUniforms()
+  const output = createHomeOutputUniforms()
   const homeSky = createHomeSky(renderer, Boolean(options?.prepareObject), options?.materialProfile)
   homeSky.root.visible = false
   sun.castShadow = true
@@ -210,27 +227,27 @@ export function createSceneEnvironment(
     }
   }
 
-  function positionLight() {
+  function positionLight(sunLight = sun, bounds = shadowBounds) {
     // One world-space shadow volume covers all casters and receivers. Camera
     // navigation must not move its edges or consume another shadow pass.
-    if (shadowBounds.isEmpty()) center.set(0, 0, 0)
-    else shadowBounds.getCenter(center)
-    const radius = shadowBounds.isEmpty() ? 1 : shadowBounds.getSize(direction).length() / 2
+    if (bounds.isEmpty()) center.set(0, 0, 0)
+    else bounds.getCenter(center)
+    const radius = bounds.isEmpty() ? 1 : bounds.getSize(direction).length() / 2
     const padding = Math.max(100, radius * 0.01)
-    sun.target.position.copy(center)
+    sunLight.target.position.copy(center)
     if (mode === 'home' && sample) direction.fromArray(sample.sunDirectionWorld)
     else direction.set(1500, 2000, 3000)
-    sun.position
+    sunLight.position
       .copy(direction.normalize())
       .multiplyScalar(radius + padding + 1)
       .add(center)
-    sun.target.updateMatrixWorld()
-    sun.updateMatrixWorld()
-    sun.shadow.updateMatrices(sun)
+    sunLight.target.updateMatrixWorld()
+    sunLight.updateMatrixWorld()
+    sunLight.shadow.updateMatrices(sunLight)
 
-    const camera = sun.shadow.camera
-    if (shadowBounds.isEmpty()) meshBounds.setFromCenterAndSize(center, new Vector3(2, 2, 2))
-    else meshBounds.copy(shadowBounds)
+    const camera = sunLight.shadow.camera
+    if (bounds.isEmpty()) meshBounds.setFromCenterAndSize(center, new Vector3(2, 2, 2))
+    else meshBounds.copy(bounds)
     meshBounds.applyMatrix4(camera.matrixWorldInverse)
     camera.left = meshBounds.min.x - padding
     camera.right = meshBounds.max.x + padding
@@ -241,13 +258,13 @@ export function createSceneEnvironment(
     const depthSpan = Math.max(1000, camera.far - camera.near)
     const texelSize =
       Math.hypot(camera.right - camera.left, camera.top - camera.bottom) / (Math.SQRT2 * shadowSize)
-    sun.shadow.normalBias = Math.min(42, Math.max(3, texelSize * 1.1))
-    sun.shadow.bias = -Math.min(
+    sunLight.shadow.normalBias = Math.min(42, Math.max(3, texelSize * 1.1))
+    sunLight.shadow.bias = -Math.min(
       0.0008,
       Math.max(0.00008, Math.max(10, texelSize * 1.25) / depthSpan)
     )
     camera.updateProjectionMatrix()
-    sun.shadow.updateMatrices(sun)
+    sunLight.shadow.updateMatrices(sunLight)
     renderer.shadowMap.needsUpdate = true
   }
 
@@ -342,7 +359,13 @@ export function createSceneEnvironment(
     }
     if (entry) cache.set(key, entry)
     selectedKey = selection
-    scene.environment = entry?.texture ?? null
+    applyLighting(entry?.texture ?? null)
+    positionLight()
+    invalidate()
+  }
+
+  function applyLighting(texture: Texture | null) {
+    scene.environment = texture
     scene.background = sample ? null : previous.background
     if (sample) {
       // CUE4Parse HDR direction -> UE=(Z,-X,Y) -> world=(Z,X,Y).
@@ -411,15 +434,95 @@ export function createSceneEnvironment(
       setEnvironmentDiffuseWeight(renderer, 0)
       setEnvironmentReflection(renderer, WHITE, WHITE, STUDIO_ENV_SKY_TINT, STUDIO_ENV_GROUND_TINT)
     }
-    positionLight()
-    invalidate()
+  }
+
+  // Captures are serialized. Keep the async sky work private, including the map's
+  // cloud curve. Only WebGL's synchronous draw needs the renderer-bound uniforms.
+  async function prepareCapture(
+    minute: number,
+    profile: MaterialAssetProfile,
+    task: AnalysisImageTask
+  ) {
+    if (disposed || homeFailed)
+      throw new SceneAnalysisError('unavailable', 'Home lighting unavailable')
+    const next = sampleHomeTod(minute)
+    if (!captureSky || captureProfile !== profile) {
+      captureSky?.dispose()
+      captureSky = createHomeSky(renderer, false, profile, curve, output)
+      captureProfile = profile
+    }
+    const sky = captureSky
+    const version = generation
+    fillHomeOutput(output, next)
+    let ready = false
+    const prepare = async () => {
+      await Promise.all([ensureHomePmrem(), sky.load(), sky.update(next)])
+      ready = true
+    }
+    await waitForCaptureReady(
+      task.signal,
+      () => {
+        task.assertCurrent()
+        return ready
+      },
+      'Timed out preparing home lighting',
+      task.waitBudget,
+      prepare
+    )
+    assertImageTask(task)
+    const entry = cache.get('home')
+    if (disposed || version !== generation || !entry || !sky.isCaptureReady())
+      throw new SceneAnalysisError('unavailable', 'Home lighting unavailable')
+
+    const homeTexture = entry.texture
+    function drawWebGl(draw: () => Uint8Array) {
+      const previousSample = sample
+      const previousMode = mode
+      const texture = scene.environment
+      const background = scene.background
+      const tone = renderer.toneMapping
+      const exposure = renderer.toneMappingExposure
+      const uniforms = homeOutputUniforms(renderer)
+      // Shader bindings keep the uniform objects. Swap their values so the live
+      // vectors and matrices are never overwritten by the capture grading.
+      const bindings = Object.keys(uniforms).map((key) => {
+        const name = key as keyof typeof uniforms
+        const uniform = uniforms[name]
+        return { uniform, saved: uniform.value, value: output[name].value }
+      })
+      try {
+        for (const { uniform, value } of bindings) uniform.value = value
+        mode = 'home'
+        sample = next
+        updateHomeOutput(renderer, next)
+        applyLighting(homeTexture)
+        return draw()
+      } finally {
+        mode = previousMode
+        sample = previousSample
+        applyLighting(texture)
+        renderer.toneMapping = tone
+        renderer.toneMappingExposure = exposure
+        scene.background = background
+        for (const { uniform, saved } of bindings) uniform.value = saved
+      }
+    }
+    return { sample: next, texture: homeTexture, sky: sky.root, curve, output, drawWebGl }
   }
 
   return {
+    prepareCapture,
+    currentLighting: () => ({ lightingMode: mode, todMinute: sample?.minute ?? null }),
     update,
     prepare,
+    skyRoot: homeSky.root,
+    isSkyReady: () => mode === 'studio' || homeSky.isCaptureReady(),
     setMaterialProfile(profile: MaterialAssetProfile): Promise<void> {
       if (disposed) return Promise.resolve()
+      if (captureSky && captureProfile !== profile) {
+        captureSky.dispose()
+        captureSky = undefined
+      }
       const reload = homeSky.setMaterialProfile(profile)
       const version = generation
       invalidate()
@@ -451,6 +554,8 @@ export function createSceneEnvironment(
       )
     },
     reset() {
+      captureSky?.dispose()
+      captureSky = undefined
       generation++
       selectedKey = ''
       homeLoading = undefined
@@ -477,10 +582,12 @@ export function createSceneEnvironment(
       invalidate()
     },
     materialLighting() {
-      const direction = sun
-        .getWorldPosition(new Vector3())
-        .sub(sun.target.getWorldPosition(new Vector3()))
-        .normalize()
+      const direction = sample
+        ? new Vector3().fromArray(sample.sunDirectionWorld).normalize()
+        : sun
+            .getWorldPosition(new Vector3())
+            .sub(sun.target.getWorldPosition(new Vector3()))
+            .normalize()
       return {
         primaryDirection: direction.toArray() as [number, number, number],
         primaryColor: [
@@ -491,9 +598,9 @@ export function createSceneEnvironment(
         tod: sample ?? sampleHomeTod(720),
       }
     },
-    beforeRender() {
+    beforeRender(captureSun?: DirectionalLight) {
       if (options?.isWebGpuActive?.()) return
-      if (!renderer.shadowMap.enabled || !renderer.shadowMap.needsUpdate) return
+      if (!captureSun && (!renderer.shadowMap.enabled || !renderer.shadowMap.needsUpdate)) return
       scene.updateMatrixWorld()
       sceneBounds.makeEmpty()
       scene.traverseVisible((object) => {
@@ -516,6 +623,7 @@ export function createSceneEnvironment(
         if (meshBounds.min.z < -4000) meshBounds.min.z = -4000
         sceneBounds.union(meshBounds)
       })
+      if (captureSun) return positionLight(captureSun, sceneBounds)
       if (sceneBounds.equals(shadowBounds)) return
       shadowBounds.copy(sceneBounds)
       positionLight()
@@ -523,6 +631,8 @@ export function createSceneEnvironment(
     dispose() {
       disposed = true
       scene.remove(sun, sun.target, hemisphere, probe)
+      captureSky?.dispose()
+      captureSky = undefined
       homeSky.dispose()
       sun.shadow.dispose()
       scene.environment = previous.environment

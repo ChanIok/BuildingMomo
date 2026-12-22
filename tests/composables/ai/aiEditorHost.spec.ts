@@ -10,7 +10,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { makeAppItem } from '../../fixtures/item'
 import { analysisInput } from '../../fixtures/sceneAnalysis'
 import { createAnalysisSnapshot } from '@/lib/sceneAnalysis/snapshot'
-import type { AnalysisImageOutput } from '@/lib/sceneAnalysis/images'
+import type { AnalysisCaptureProvider, AnalysisImageOutput } from '@/lib/sceneAnalysis/images'
 
 vi.mock('@/composables/app/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 const scopes: ReturnType<typeof effectScope>[] = []
@@ -86,7 +86,7 @@ it('rejects the whole explicit set instead of silently filtering missing/hidden/
   expect(() => host.snapshot(scheme.id, ['missing', 'b'])).toThrow()
   expect(host.snapshot(scheme.id, ['b']).items).toHaveLength(1)
 })
-it.each(['abort', 'edit', 'dispose'])(
+it.each(['abort', 'edit', 'dispose', 'time', 'map'])(
   'rejects a pending capture after %s, before composing or publishing',
   async (action) => {
     let release!: (output: AnalysisImageOutput) => void
@@ -96,7 +96,7 @@ it.each(['abort', 'edit', 'dispose'])(
           release = resolve
         })
     )
-    const provider = { render }
+    const provider = { render, offscreenRevision: () => useSettingsStore().settings.todMinute }
     const { host, scheme, scope } = setup({ getCaptureProvider: () => provider }),
       controller = new AbortController()
     const run = host.render(
@@ -106,11 +106,17 @@ it.each(['abort', 'edit', 'dispose'])(
     )
     expect(render).toHaveBeenCalledOnce()
     expect(Object.isFrozen(render.mock.calls[0]?.[0])).toBe(true)
+    if (action === 'time') useSettingsStore().settings.todMinute++
+    if (action === 'map') scheme.filePath.value = 'WORLDBUILD_test'
     if (action === 'abort') controller.abort()
     if (action === 'edit') scheme.items.value = scheme.items.value.map((i) => ({ ...i, x: 1 }))
     if (action === 'dispose') scope.stop()
     release({ blob: new Blob(['png']), width: 10, height: 10, details: {} })
-    await expect(run).rejects.toBeDefined()
+    if (action === 'abort') await expect(run).rejects.toMatchObject({ name: 'AbortError' })
+    else
+      await expect(run).rejects.toMatchObject({
+        code: action === 'dispose' ? 'cancelled' : 'stale',
+      })
     expect(scheme.history.value).toBeUndefined()
   }
 )
@@ -128,17 +134,18 @@ it('keeps per-scheme data revisions stable across focus and render-policy change
 })
 
 it('renders background scheme scene panels with that scheme’s own items and options without switching viewport', async () => {
+  const environment = {
+    lightingMode: 'home',
+    todMinute: 1320,
+    shadows: true,
+    furnitureLighting: 'standard',
+  }
   const render = vi.fn(async (_snapshot, request) => ({
     ...sceneImage(),
     details: {
+      environment,
       renderedItemIds: request.itemIds,
       missingItemIds: [],
-      lighting: request.lightingMode ?? 'studio',
-      lights: Boolean(request.lights),
-      shadows: Boolean(request.shadows),
-      ao: Boolean(request.ao),
-      moundGrass: request.moundGrass !== false,
-      background: request.background ?? '#edf0f4',
     },
   }))
   const provider = { render }
@@ -152,15 +159,9 @@ it('renders background scheme scene panels with that scheme’s own items and op
     [
       {
         label: 'BG Whole',
+        todMinute: 1320,
         kind: 'scene',
         schemeId: scheme.id,
-        lights: true,
-        shadows: true,
-        ao: true,
-        lightingMode: 'home',
-        todMinute: 1230,
-        moundGrass: false,
-        background: 'sky',
       },
     ],
     new AbortController().signal
@@ -175,25 +176,15 @@ it('renders background scheme scene panels with that scheme’s own items and op
   expect(request).toMatchObject({
     schemeId: scheme.id,
     itemIds: ['a', 'b'],
-    lights: true,
-    shadows: true,
-    ao: true,
-    lightingMode: 'home',
-    todMinute: 1230,
-    moundGrass: false,
-    background: 'sky',
+    worldBuild: false,
+    todMinute: 1320,
   })
   expect(result.details).toMatchObject({
     panels: [
       {
         panel: 1,
+        environment,
         schemeId: scheme.id,
-        lighting: 'home',
-        lights: true,
-        shadows: true,
-        ao: true,
-        moundGrass: false,
-        background: 'sky',
       },
     ],
   })
@@ -809,8 +800,8 @@ it('waits for model readiness before snapshotting bounds and sampling captureRev
         : undefined,
   } as never
 
-  const render = vi.fn(async () => sceneImage())
-  const waitUntilReady = vi.fn(async () => {
+  const render = vi.fn<AnalysisCaptureProvider['render']>(async () => sceneImage())
+  const waitUntilReady = vi.fn<NonNullable<AnalysisCaptureProvider['waitUntilReady']>>(async () => {
     loaded = true
     generation++
   })
@@ -822,8 +813,11 @@ it('waits for model readiness before snapshotting bounds and sampling captureRev
     [{ label: 'Cold model', kind: 'scene', members: ['a'] }],
     new AbortController().signal
   )
-  expect(waitUntilReady).toHaveBeenCalledWith('scene', expect.any(AbortSignal))
+  expect(waitUntilReady).toHaveBeenCalledWith('scene', expect.any(AbortSignal), {
+    remainingMs: 10_000,
+  })
   expect(render).toHaveBeenCalledOnce()
+  expect(render.mock.calls[0]![2].waitBudget).toBe(waitUntilReady.mock.calls[0]![2])
   const descriptor = render.mock.calls[0]![0]
   expect(descriptor.items[0]).toMatchObject({
     itemId: 'a',
@@ -833,7 +827,46 @@ it('waits for model readiness before snapshotting bounds and sampling captureRev
   expect(result.details).toMatchObject({ panels: [{ panel: 1, rendered: 1 }] })
 })
 
-it.each(['edit', 'provider'])(
+it('settles the viewport before a mixed board and rejects environment changes during model loading', async () => {
+  imageEnvironment()
+  let projection = 0
+  const provider = {
+    render: vi.fn(async () => sceneImage()),
+    captureViewport: vi.fn(async () => sceneImage()),
+    revision: () => projection,
+    offscreenRevision: () => useSettingsStore().settings.todMinute,
+    waitUntilReady: vi.fn(async () => {
+      projection++
+    }),
+    ensureModelBounds: vi.fn(async () => {
+      projection++
+    }),
+  }
+  const { host, scheme } = setup({ getCaptureProvider: () => provider })
+  const render = () =>
+    host.render(
+      scheme.id,
+      [
+        { kind: 'viewport', label: 'Live' },
+        { kind: 'scene', label: 'Scene', members: ['a'] },
+      ],
+      new AbortController().signal
+    )
+  await render()
+  expect(provider.waitUntilReady).toHaveBeenCalledWith(
+    'viewport',
+    expect.any(AbortSignal),
+    expect.any(Object)
+  )
+  provider.ensureModelBounds.mockImplementationOnce(async () => {
+    useSettingsStore().settings.todMinute++
+  })
+  await expect(render()).rejects.toMatchObject({ code: 'stale' })
+  expect(provider.captureViewport).toHaveBeenCalledOnce()
+  expect(provider.render).toHaveBeenCalledOnce()
+})
+
+it.each(['edit', 'provider', 'time'])(
   'rejects as stale when %s changes while waiting for capture readiness',
   async (action) => {
     let release!: () => void
@@ -844,7 +877,11 @@ it.each(['edit', 'provider'])(
           release = resolve
         })
     )
-    let activeProvider: Record<string, unknown> = { render, waitUntilReady }
+    let activeProvider: Record<string, unknown> = {
+      render,
+      waitUntilReady,
+      offscreenRevision: () => useSettingsStore().settings.todMinute,
+    }
     const { host, scheme } = setup({ getCaptureProvider: () => activeProvider as never })
     const run = host.render(
       scheme.id,
@@ -854,6 +891,7 @@ it.each(['edit', 'provider'])(
     expect(waitUntilReady).toHaveBeenCalledOnce()
     if (action === 'edit')
       scheme.items.value = scheme.items.value.map((item) => ({ ...item, x: 5 }))
+    if (action === 'time') useSettingsStore().settings.todMinute++
     if (action === 'provider') activeProvider = { render: vi.fn(), waitUntilReady: vi.fn() }
     release()
     await expect(run).rejects.toMatchObject({ code: 'stale' })

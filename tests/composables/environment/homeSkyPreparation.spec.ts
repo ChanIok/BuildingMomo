@@ -87,11 +87,13 @@ it('yields sky-table calculations and publishes a complete texture atomically', 
   const { sky, texture, frames, drain } = setup()
   try {
     const task = sky.update(sampleHomeTod(720))
+    expect(sky.isCaptureReady()).toBe(false)
     expect(frames.length).toBe(1)
     expect(texture.version).toBe(0)
     expect((texture.image.data as Float32Array).every((value) => value === 0)).toBe(true)
     await drain()
     await task
+    expect(sky.isCaptureReady()).toBe(true)
     expect(texture.version).toBe(1)
     const count = (texture.image.data as Float32Array).filter(
       (_, index) => index % 4 === 3 && texture.image.data[index] === 1

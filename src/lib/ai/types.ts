@@ -8,7 +8,6 @@ import type {
   CallWarning,
 } from 'ai'
 import type { AiProvider, AiReasoning } from './connection'
-import type { SceneRenderControls } from '@/lib/sceneAnalysis/images'
 
 export interface UserImageInput {
   blob: Blob
@@ -302,13 +301,14 @@ export interface SchemeLoadOptions {
   topCells?: number
   topSpecies?: number
 }
-export interface RenderPanel extends SceneRenderControls {
+export interface RenderPanel {
   label: string
   schemeId?: string
   members?: string[]
   gameIds?: number[]
   kind: 'scene' | 'atlas' | 'viewport'
   focus?: string[]
+  todMinute?: number
   camera?: import('@/lib/sceneAnalysis/images').AnalysisCamera
   width?: number
   height?: number
