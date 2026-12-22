@@ -77,7 +77,12 @@ watch(
 const tabStore = useTabStore()
 const uiStore = useUIStore()
 const desktopStore = useDesktopStore()
-const { restore: restoreWorkspace, isWorkerActive, startMonitoring } = useWorkspaceWorker()
+const {
+  restore: restoreWorkspace,
+  isWorkerActive,
+  startMonitoring,
+  acquireTabOwnership,
+} = useWorkspaceWorker()
 // 注册云协同单连接与「激活 tab ↔ 房间」同步（内有单例 watch）
 useCloudSchemeSync()
 
@@ -261,6 +266,9 @@ onMounted(async () => {
   if (shouldRestore) {
     isAppReady.value = true
   }
+
+  // 在启动 Worker 监控前先协商多标签页写入权：冲突时先暂停本标签页 AutoSave 再启动监控并弹窗提示
+  await acquireTabOwnership()
 
   // restore 已完成（或已跳过）后再 init worker，避免空内存快照写回 IndexedDB
   if (isWorkerActive.value) {

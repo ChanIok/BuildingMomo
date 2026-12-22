@@ -4,6 +4,7 @@ import type { AppItem } from '@/types/editor'
 import type { useEditorStore } from '@/stores/editorStore'
 import type { useSettingsStore } from '@/stores/settingsStore'
 import type { useNotification } from '@/composables/app/useNotification'
+import { isAutoSavePausedByOtherTab } from '@/composables/workspace/workspaceTabState'
 import { SCHEME_HISTORY_DIR_NAME, SCHEME_HISTORY_ROOT_DIR_NAME } from '@/types/schemeHistory'
 import type { SchemeHistoryEntry, SchemeHistorySlot } from '@/types/schemeHistory'
 import {
@@ -362,6 +363,7 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
 
   async function flushPending(force: boolean) {
     if (!settingsStore.settings.enableAutoSave) return
+    if (isAutoSavePausedByOtherTab.value) return
     if (dirtySchemeIds.size === 0) return
 
     const now = Date.now()

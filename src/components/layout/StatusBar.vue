@@ -13,8 +13,14 @@ import type { CloudPresenceUser } from '@/types/cloudScheme'
 import { useI18n } from '@/composables/app/useI18n'
 import { useNotification } from '@/composables/app/useNotification'
 import { useCloudSchemeSync } from '@/composables/workspace/useCloudSchemeSync'
+import {
+  isAutoSavePausedByOtherTab,
+  isTakingOverAutoSave,
+  requestWorkspaceAutoSaveTakeover,
+} from '@/composables/workspace/workspaceTabState'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import {
+  CirclePause,
   Copy,
   AlertTriangle,
   Layers,
@@ -290,16 +296,20 @@ async function handleCloudStatusClick() {
     notification.error(t('cloudScheme.error.connectFailed'))
   }
 }
+
+function handleMultiTabTakeoverClick() {
+  void requestWorkspaceAutoSaveTakeover()
+}
 </script>
 
 <template>
   <div class="h-6 bg-statusbar text-statusbar-foreground">
     <div
       class="flex h-full items-center justify-between gap-4 px-3 pb-2 text-sm"
-      v-if="schemeCount > 0"
+      v-if="schemeCount > 0 || isAutoSavePausedByOtherTab"
     >
       <!-- 左: 方案信息 -->
-      <div class="flex min-w-0 items-center gap-2 text-muted-foreground">
+      <div v-if="schemeCount > 0" class="flex min-w-0 items-center gap-2 text-muted-foreground">
         <span v-if="schemeCount > 1" class="shrink-0 text-xs text-muted-foreground">
           [{{ currentIndex }}/{{ schemeCount }}]
         </span>
@@ -325,244 +335,267 @@ async function handleCloudStatusClick() {
           </TooltipContent>
         </Tooltip>
       </div>
+      <div v-else />
 
       <!-- 右: 统计信息、组信息、工作坐标系 -->
       <div class="flex shrink-0 items-center gap-4">
-        <Tooltip v-if="isCloudSchemeActive">
+        <!-- 多标签页自动保存暂停提示 -->
+        <Tooltip v-if="isAutoSavePausedByOtherTab">
           <TooltipTrigger as-child>
-            <div
-              class="flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-xs"
-              :class="
-                currentCloudStatus === 'disconnected'
-                  ? 'cursor-pointer text-destructive hover:bg-accent'
-                  : 'text-muted-foreground'
-              "
-              @click="handleCloudStatusClick"
+            <button
+              type="button"
+              class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-amber-600 transition-colors hover:bg-amber-500/10 disabled:cursor-wait disabled:opacity-60 dark:text-amber-400"
+              :disabled="isTakingOverAutoSave"
+              @click="handleMultiTabTakeoverClick"
             >
-              <CloudAlert v-if="currentCloudStatus === 'disconnected'" :size="14" />
-              <Cloud v-else :size="14" />
-              <span>{{ cloudStatusLabel }}</span>
-              <template v-if="showCloudOnlineSummary">
-                <span>·</span>
-                <span>{{ t('cloudScheme.onlineUsers', { n: currentCloudUserCount }) }}</span>
-              </template>
-              <template v-if="cloudStatusShowPending">
-                <span>·</span>
-                <span>{{
-                  t('cloudScheme.pendingTransactionsShort', { n: cloudPendingTransactionCount })
-                }}</span>
-              </template>
-              <template v-if="cloudUndoStale">
-                <span>·</span>
-                <span class="text-amber-600 dark:text-amber-400">{{
-                  t('cloudScheme.undoStaleShort')
-                }}</span>
-              </template>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent class="max-w-sm whitespace-pre-line">
-            {{ cloudStatusTooltip }}
-          </TooltipContent>
-        </Tooltip>
-
-        <!-- 限制警告：坐标超限 -->
-        <Tooltip v-if="limitIssues.outOfBoundsItemIds.length > 0">
-          <TooltipTrigger as-child>
-            <div
-              class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-500/90"
-              @click="selectOutOfBoundsItems()"
-            >
-              <AlertTriangle :size="14" />
+              <CirclePause :size="14" />
               <span class="text-xs">{{
-                t('status.limit.outOfBounds').replace(
-                  '{count}',
-                  String(limitIssues.outOfBoundsItemIds.length)
-                )
+                isTakingOverAutoSave ? t('status.multiTab.takingOver') : t('status.multiTab.paused')
               }}</span>
-            </div>
+            </button>
           </TooltipTrigger>
           <TooltipContent>
-            {{
-              t('status.limit.outOfBoundsTip').replace(
-                '{count}',
-                String(limitIssues.outOfBoundsItemIds.length)
-              )
-            }}
+            {{ t('status.multiTab.pausedTip') }}
           </TooltipContent>
         </Tooltip>
 
-        <!-- 限制警告：缩放超限 -->
-        <Tooltip v-if="limitIssues.invalidScaleItemIds.length > 0">
-          <TooltipTrigger as-child>
-            <div
-              class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-500/90"
-              @click="selectInvalidScaleItems()"
-            >
-              <Maximize2 :size="14" />
-              <span class="text-xs">{{
-                t('status.limit.invalidScale').replace(
-                  '{count}',
-                  String(limitIssues.invalidScaleItemIds.length)
-                )
-              }}</span>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent>
-            {{
-              t('status.limit.invalidScaleTip').replace(
-                '{count}',
-                String(limitIssues.invalidScaleItemIds.length)
-              )
-            }}
-          </TooltipContent>
-        </Tooltip>
+        <template v-if="schemeCount > 0">
+          <Tooltip v-if="isCloudSchemeActive">
+            <TooltipTrigger as-child>
+              <div
+                class="flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-xs"
+                :class="
+                  currentCloudStatus === 'disconnected'
+                    ? 'cursor-pointer text-destructive hover:bg-accent'
+                    : 'text-muted-foreground'
+                "
+                @click="handleCloudStatusClick"
+              >
+                <CloudAlert v-if="currentCloudStatus === 'disconnected'" :size="14" />
+                <Cloud v-else :size="14" />
+                <span>{{ cloudStatusLabel }}</span>
+                <template v-if="showCloudOnlineSummary">
+                  <span>·</span>
+                  <span>{{ t('cloudScheme.onlineUsers', { n: currentCloudUserCount }) }}</span>
+                </template>
+                <template v-if="cloudStatusShowPending">
+                  <span>·</span>
+                  <span>{{
+                    t('cloudScheme.pendingTransactionsShort', { n: cloudPendingTransactionCount })
+                  }}</span>
+                </template>
+                <template v-if="cloudUndoStale">
+                  <span>·</span>
+                  <span class="text-amber-600 dark:text-amber-400">{{
+                    t('cloudScheme.undoStaleShort')
+                  }}</span>
+                </template>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent class="max-w-sm whitespace-pre-line">
+              {{ cloudStatusTooltip }}
+            </TooltipContent>
+          </Tooltip>
 
-        <!-- 限制警告：旋转违规 -->
-        <Tooltip v-if="limitIssues.invalidRotationItemIds.length > 0">
-          <TooltipTrigger as-child>
-            <div
-              class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-orange-600 transition-colors hover:bg-orange-500/10 dark:text-orange-500/90"
-              @click="selectInvalidRotationItems()"
-            >
-              <RotateCw :size="14" />
-              <span class="text-xs">{{
-                t('status.limit.invalidRotation').replace(
-                  '{count}',
-                  String(limitIssues.invalidRotationItemIds.length)
-                )
-              }}</span>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent>
-            {{
-              t('status.limit.invalidRotationTip').replace(
-                '{count}',
-                String(limitIssues.invalidRotationItemIds.length)
-              )
-            }}
-          </TooltipContent>
-        </Tooltip>
-
-        <template v-for="issue in ['invalidColor', 'conflictingColor'] as const" :key="issue">
-          <Tooltip v-if="limitIssues[`${issue}ItemIds`].length > 0">
+          <!-- 限制警告：坐标超限 -->
+          <Tooltip v-if="limitIssues.outOfBoundsItemIds.length > 0">
             <TooltipTrigger as-child>
               <div
                 class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-500/90"
-                @click="selectColorIssueItems(`${issue}ItemIds`)"
+                @click="selectOutOfBoundsItems()"
               >
                 <AlertTriangle :size="14" />
                 <span class="text-xs">{{
-                  t(`status.limit.${issue}`, { count: limitIssues[`${issue}ItemIds`].length })
+                  t('status.limit.outOfBounds').replace(
+                    '{count}',
+                    String(limitIssues.outOfBoundsItemIds.length)
+                  )
                 }}</span>
               </div>
             </TooltipTrigger>
-            <TooltipContent>{{
-              t(`status.limit.${issue}Tip`, { count: limitIssues[`${issue}ItemIds`].length })
-            }}</TooltipContent>
+            <TooltipContent>
+              {{
+                t('status.limit.outOfBoundsTip').replace(
+                  '{count}',
+                  String(limitIssues.outOfBoundsItemIds.length)
+                )
+              }}
+            </TooltipContent>
           </Tooltip>
-        </template>
 
-        <!-- 限制警告：组超限 -->
-        <Tooltip v-if="limitIssues.oversizedGroups.length > 0">
-          <TooltipTrigger as-child>
-            <div
-              class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-orange-600 transition-colors hover:bg-orange-500/10 dark:text-orange-500/90"
-              @click="selectOversizedGroupItems()"
-            >
-              <Layers :size="14" />
-              <span class="text-xs">{{
-                t('status.limit.oversized').replace(
+          <!-- 限制警告：缩放超限 -->
+          <Tooltip v-if="limitIssues.invalidScaleItemIds.length > 0">
+            <TooltipTrigger as-child>
+              <div
+                class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-500/90"
+                @click="selectInvalidScaleItems()"
+              >
+                <Maximize2 :size="14" />
+                <span class="text-xs">{{
+                  t('status.limit.invalidScale').replace(
+                    '{count}',
+                    String(limitIssues.invalidScaleItemIds.length)
+                  )
+                }}</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent>
+              {{
+                t('status.limit.invalidScaleTip').replace(
+                  '{count}',
+                  String(limitIssues.invalidScaleItemIds.length)
+                )
+              }}
+            </TooltipContent>
+          </Tooltip>
+
+          <!-- 限制警告：旋转违规 -->
+          <Tooltip v-if="limitIssues.invalidRotationItemIds.length > 0">
+            <TooltipTrigger as-child>
+              <div
+                class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-orange-600 transition-colors hover:bg-orange-500/10 dark:text-orange-500/90"
+                @click="selectInvalidRotationItems()"
+              >
+                <RotateCw :size="14" />
+                <span class="text-xs">{{
+                  t('status.limit.invalidRotation').replace(
+                    '{count}',
+                    String(limitIssues.invalidRotationItemIds.length)
+                  )
+                }}</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent>
+              {{
+                t('status.limit.invalidRotationTip').replace(
+                  '{count}',
+                  String(limitIssues.invalidRotationItemIds.length)
+                )
+              }}
+            </TooltipContent>
+          </Tooltip>
+
+          <template v-for="issue in ['invalidColor', 'conflictingColor'] as const" :key="issue">
+            <Tooltip v-if="limitIssues[`${issue}ItemIds`].length > 0">
+              <TooltipTrigger as-child>
+                <div
+                  class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-500/90"
+                  @click="selectColorIssueItems(`${issue}ItemIds`)"
+                >
+                  <AlertTriangle :size="14" />
+                  <span class="text-xs">{{
+                    t(`status.limit.${issue}`, { count: limitIssues[`${issue}ItemIds`].length })
+                  }}</span>
+                </div>
+              </TooltipTrigger>
+              <TooltipContent>{{
+                t(`status.limit.${issue}Tip`, { count: limitIssues[`${issue}ItemIds`].length })
+              }}</TooltipContent>
+            </Tooltip>
+          </template>
+
+          <!-- 限制警告：组超限 -->
+          <Tooltip v-if="limitIssues.oversizedGroups.length > 0">
+            <TooltipTrigger as-child>
+              <div
+                class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-orange-600 transition-colors hover:bg-orange-500/10 dark:text-orange-500/90"
+                @click="selectOversizedGroupItems()"
+              >
+                <Layers :size="14" />
+                <span class="text-xs">{{
+                  t('status.limit.oversized').replace(
+                    '{count}',
+                    String(limitIssues.oversizedGroups.length)
+                  )
+                }}</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent>
+              {{
+                t('status.limit.oversizedTip').replace(
                   '{count}',
                   String(limitIssues.oversizedGroups.length)
                 )
-              }}</span>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent>
-            {{
-              t('status.limit.oversizedTip').replace(
-                '{count}',
-                String(limitIssues.oversizedGroups.length)
-              )
-            }}
-          </TooltipContent>
-        </Tooltip>
+              }}
+            </TooltipContent>
+          </Tooltip>
 
-        <!-- 重复物品检测 -->
-        <Tooltip v-if="duplicateDetectionEnabled && hasDuplicate">
-          <TooltipTrigger as-child>
-            <div
-              class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-amber-600 transition-colors hover:bg-amber-500/10 dark:text-amber-500/90"
-              @click="handleDuplicateClick"
+          <!-- 重复物品检测 -->
+          <Tooltip v-if="duplicateDetectionEnabled && hasDuplicate">
+            <TooltipTrigger as-child>
+              <div
+                class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-amber-600 transition-colors hover:bg-amber-500/10 dark:text-amber-500/90"
+                @click="handleDuplicateClick"
+              >
+                <Copy :size="14" />
+                <span class="text-xs">{{
+                  t('status.duplicate.label').replace('{count}', String(duplicateItemCount))
+                }}</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent>
+              {{ duplicateTooltip }}
+            </TooltipContent>
+          </Tooltip>
+
+          <!-- 渲染限制警告 -->
+          <Tooltip v-if="isRenderLimitExceeded">
+            <TooltipTrigger as-child>
+              <div
+                class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-destructive transition-colors hover:bg-destructive/10"
+              >
+                <EyeOff :size="14" />
+                <span class="text-xs">{{ t('status.render.limited') }}</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent>
+              {{
+                t('status.render.limitedTip')
+                  .replace('{total}', String(stats.total))
+                  .replace('{max}', String(MAX_RENDER_INSTANCES))
+              }}
+            </TooltipContent>
+          </Tooltip>
+
+          <!-- 统计信息 -->
+          <div class="flex shrink-0 items-center gap-3 text-muted-foreground">
+            <span class="text-xs">{{
+              t('status.stats.total').replace('{count}', String(stats.total))
+            }}</span>
+            <span class="text-border">|</span>
+            <span
+              class="text-xs"
+              :class="
+                stats.selected > 0 ? 'text-blue-500 dark:text-blue-400/90' : 'text-muted-foreground'
+              "
             >
-              <Copy :size="14" />
-              <span class="text-xs">{{
-                t('status.duplicate.label').replace('{count}', String(duplicateItemCount))
-              }}</span>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent>
-            {{ duplicateTooltip }}
-          </TooltipContent>
-        </Tooltip>
+              {{ t('status.stats.selected').replace('{count}', String(stats.selected)) }}
+            </span>
+          </div>
 
-        <!-- 渲染限制警告 -->
-        <Tooltip v-if="isRenderLimitExceeded">
-          <TooltipTrigger as-child>
-            <div
-              class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 font-medium text-destructive transition-colors hover:bg-destructive/10"
-            >
-              <EyeOff :size="14" />
-              <span class="text-xs">{{ t('status.render.limited') }}</span>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent>
-            {{
-              t('status.render.limitedTip')
-                .replace('{total}', String(stats.total))
-                .replace('{max}', String(MAX_RENDER_INSTANCES))
-            }}
-          </TooltipContent>
-        </Tooltip>
+          <!-- 组信息 -->
+          <div class="flex shrink-0 items-center gap-1 text-purple-600 dark:text-purple-400">
+            <span class="text-xs">{{
+              t('status.stats.groups').replace('{count}', String(stats.groupsCount))
+            }}</span>
+          </div>
 
-        <!-- 统计信息 -->
-        <div class="flex shrink-0 items-center gap-3 text-muted-foreground">
-          <span class="text-xs">{{
-            t('status.stats.total').replace('{count}', String(stats.total))
-          }}</span>
-          <span class="text-border">|</span>
-          <span
-            class="text-xs"
-            :class="
-              stats.selected > 0 ? 'text-blue-500 dark:text-blue-400/90' : 'text-muted-foreground'
-            "
-          >
-            {{ t('status.stats.selected').replace('{count}', String(stats.selected)) }}
-          </span>
-        </div>
-
-        <!-- 组信息 -->
-        <div class="flex shrink-0 items-center gap-1 text-purple-600 dark:text-purple-400">
-          <span class="text-xs">{{
-            t('status.stats.groups').replace('{count}', String(stats.groupsCount))
-          }}</span>
-        </div>
-
-        <!-- 坐标系显示 -->
-        <Tooltip>
-          <TooltipTrigger as-child @mouseenter="isCoordinateTooltipAllowed = true">
-            <div
-              class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-muted-foreground transition-colors hover:bg-accent"
-              @click="handleCoordinateClick"
-            >
-              <RotateCw :size="14" />
-              <span class="text-xs">{{ currentCoordinateLabel }}</span>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent v-if="isCoordinateTooltipAllowed">
-            {{ coordinateTooltip }}
-          </TooltipContent>
-        </Tooltip>
+          <!-- 坐标系显示 -->
+          <Tooltip>
+            <TooltipTrigger as-child @mouseenter="isCoordinateTooltipAllowed = true">
+              <div
+                class="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-muted-foreground transition-colors hover:bg-accent"
+                @click="handleCoordinateClick"
+              >
+                <RotateCw :size="14" />
+                <span class="text-xs">{{ currentCoordinateLabel }}</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent v-if="isCoordinateTooltipAllowed">
+              {{ coordinateTooltip }}
+            </TooltipContent>
+          </Tooltip>
+        </template>
       </div>
     </div>
 

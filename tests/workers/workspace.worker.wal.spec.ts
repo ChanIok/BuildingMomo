@@ -493,4 +493,55 @@ describe('workspace.worker incremental patches, validation & WAL checkpointing',
     expect(api.revalidate()).not.toBeNull()
     expect(api.updateSettings({ enableLimitDetection: true }).validation).toBeDefined()
   })
+
+  it('flushSave cancels pending debounce timer and awaits IndexedDB persistence completion', async () => {
+    const snapshot = createSnapshot()
+    const meta = {
+      tabs: snapshot.tab.tabs,
+      activeTabId: 'tab-1',
+      schemes: [{ id: 'scheme-1', name: 'Scheme 1', lastModified: 10 }],
+    }
+
+    let finishSave!: () => void
+    vi.mocked(saveWorkspaceSnapshot).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishSave = resolve
+        })
+    )
+
+    await api.initWorkspace(snapshot)
+    api.updateSettings({
+      enableAutoSave: true,
+      enableDuplicateDetection: false,
+      enableLimitDetection: false,
+    })
+
+    // 2 秒防抖尚未到期，saveWorkspaceSnapshot 尚未触发。
+    await api.updateState({
+      meta,
+      schemePatches: [
+        {
+          id: 'scheme-1',
+          upserts: [makeAppItem({ internalId: 'a', instanceId: 1001, x: 42, y: 0, z: 0 })],
+          removals: [],
+          lastModified: 500,
+        },
+      ],
+    })
+    expect(saveWorkspaceSnapshot).not.toHaveBeenCalled()
+
+    // flushSave 立即取消防抖并启动写盘，在写盘 Promise 完成前不会提前 resolve。
+    let flushed = false
+    const flushPromise = api.flushSave().then(() => {
+      flushed = true
+    })
+    await flushMicrotasks()
+    expect(saveWorkspaceSnapshot).toHaveBeenCalledTimes(1)
+    expect(flushed).toBe(false)
+
+    finishSave()
+    await flushPromise
+    expect(flushed).toBe(true)
+  })
 })

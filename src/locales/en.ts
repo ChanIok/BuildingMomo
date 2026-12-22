@@ -850,6 +850,20 @@ export const enLocale = {
       toggleFailed:
         'Failed to toggle fullscreen. Please check browser permissions or do it manually.',
     },
+    multiTab: {
+      conflictTitle: 'Another Tab Holds Auto-Save',
+      conflictDesc:
+        'Another browser tab currently owns workspace auto-save. Auto-save is paused in this tab to prevent overwriting changes (you can still view, edit locally, and export).\n\nTake over auto-save in this tab?',
+      takeOver: 'Take Over Auto-Save',
+      pause: 'Keep Paused (View Only)',
+      overwriteTitle: 'Newer Auto-Save Found',
+      overwriteDesc:
+        'Another tab saved a newer workspace snapshot, and this tab also has local edits made while paused. Taking over will overwrite the saved workspace with this tab’s current state.',
+      confirmOverwrite: 'Overwrite & Take Over',
+      yielded: 'Another tab took over auto-save; auto-save is now paused here',
+      takenOver: 'Auto-save resumed in this tab',
+      takenOverReloaded: 'Auto-save resumed and reloaded the latest workspace',
+    },
     success: 'Success',
     error: 'Error',
     warning: 'Warning',
@@ -1352,6 +1366,11 @@ export const enLocale = {
     render: {
       limited: 'Render Limited',
       limitedTip: 'Render limit exceeded: {total} items, showing first {max}',
+    },
+    multiTab: {
+      paused: 'Auto-save paused - Click to take over',
+      takingOver: 'Taking over auto-save...',
+      pausedTip: 'Another tab holds auto-save. Click to transfer auto-save ownership to this tab',
     },
     stats: {
       total: 'Total {count}',

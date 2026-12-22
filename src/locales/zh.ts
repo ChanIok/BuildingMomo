@@ -802,6 +802,20 @@ export const zhLocale = {
     fullscreen: {
       toggleFailed: '切换全屏失败，请检查浏览器权限或手动操作。',
     },
+    multiTab: {
+      conflictTitle: '其他标签页正在自动保存',
+      conflictDesc:
+        '检测到另一个标签页已持有工作区自动保存权。为避免覆盖彼此的修改，本标签页已暂停自动保存（仍可正常浏览、编辑与手动导出）。\n\n是否接管自动保存？',
+      takeOver: '接管自动保存',
+      pause: '暂停保存（仅浏览）',
+      overwriteTitle: '其他标签页有更新的保存',
+      overwriteDesc:
+        '检测到其他标签页保存了更新的工作区记录，而本标签页在暂停期间也进行了修改。接管将使用本标签页当前内容覆盖之前的自动保存。',
+      confirmOverwrite: '确认覆盖并接管',
+      yielded: '另一标签页已接管自动保存，本标签页自动保存已暂停',
+      takenOver: '已接管自动保存',
+      takenOverReloaded: '已接管自动保存，并同步了最新工作区',
+    },
     success: '成功',
     error: '错误',
     warning: '警告',
@@ -1299,6 +1313,11 @@ export const zhLocale = {
     render: {
       limited: '渲染受限',
       limitedTip: '渲染数量超限：当前物品 {total} 个，仅显示前 {max} 个',
+    },
+    multiTab: {
+      paused: '自动保存已暂停 - 点击接管',
+      takingOver: '正在接管自动保存...',
+      pausedTip: '其他标签页正在自动保存，点击可将自动保存权切换到本标签页',
     },
     stats: {
       total: '总计 {count}',

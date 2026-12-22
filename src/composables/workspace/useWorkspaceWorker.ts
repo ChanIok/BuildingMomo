@@ -1,13 +1,30 @@
 import { createGroupState } from '@/lib/scheme/groupState'
-import { ref, shallowRef, toRaw, watch, onUnmounted, computed } from 'vue'
+import { ref, readonly, shallowRef, toRaw, watch, onUnmounted, computed } from 'vue'
+import {
+  bindWorkspaceTabStateHost,
+  isAutoSavePausedByOtherTab,
+  isTakingOverAutoSave,
+  requestWorkspaceAutoSaveTakeover,
+  syncWorkspaceTabStateHost,
+  unbindWorkspaceTabStateHost,
+} from './workspaceTabState'
 import { useDebounceFn } from '@vueuse/core'
 import { loadWorkspaceSnapshotCandidates } from '@/lib/persistence/workspaceSnapshotStore'
+import {
+  createWorkspaceTabLock,
+  type WorkspaceTabLock,
+  type WorkspaceTabLockAcquireResult,
+  type WorkspaceTabLockOptions,
+  type WorkspaceTabOwnershipState,
+} from '@/lib/persistence/workspaceTabLock'
 import { storeToRefs } from 'pinia'
 import { useEditorStore } from '@/stores/editorStore'
 import { useTabStore } from '@/stores/tabStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useValidationStore } from '@/stores/validationStore'
+import { useNotification } from '@/composables/app/useNotification'
+import { useI18n } from '@/composables/app/useI18n'
 import { workerApi } from '@/workers/client'
 import type { AppItem, HomeScheme } from '@/types/editor'
 import type {
@@ -27,11 +44,21 @@ const MAX_SCHEME_PATCH_ITEMS = 4096
 /** localStorage 快路径标记：有 tab 时为 true，App 启动时据此决定是否读取 IndexedDB */
 const SESSION_MARKER_KEY = 'has_unsaved_session'
 
-export function useWorkspaceWorker() {
+const MULTI_TAB_DIALOG_CATEGORY = 'workspace-multi-tab'
+
+export { isAutoSavePausedByOtherTab, isTakingOverAutoSave, requestWorkspaceAutoSaveTakeover }
+
+export interface UseWorkspaceWorkerOptions {
+  tabLock?: WorkspaceTabLockOptions
+}
+
+export function useWorkspaceWorker(options: UseWorkspaceWorkerOptions = {}) {
   const editorStore = useEditorStore()
   const tabStore = useTabStore()
   const settingsStore = useSettingsStore()
   const validationStore = useValidationStore()
+  const notification = useNotification()
+  const { t } = useI18n()
 
   const gameDataStore = useGameDataStore()
   const { buildableAreas, isBuildableAreaLoaded } = storeToRefs(gameDataStore)
@@ -39,11 +66,33 @@ export function useWorkspaceWorker() {
   const isRestoring = ref(false)
   let preserveCorruptSnapshot = false
 
+  // --- 多标签页单写者状态 ---
+  const hostToken = Symbol('workspace-worker-host')
+  const localOwnershipState = ref<WorkspaceTabOwnershipState>('owner')
+  const localTakingOver = ref(false)
+  const localAutoSavePaused = computed(
+    () => settingsStore.settings.enableAutoSave && localOwnershipState.value === 'paused'
+  )
+  let tabLockManaged = false
+  let tabLock: WorkspaceTabLock | null = null
+  let lastRestoredUpdatedAt = 0
+  let workspaceVersionAtHydrate = editorStore.workspaceVersion
+  let tabCountAtHydrate = tabStore.tabs.length
+  let hasEditedWhilePaused = false
+
+  function syncSharedMultiTabState() {
+    syncWorkspaceTabStateHost(hostToken, localAutoSavePaused.value, localTakingOver.value)
+  }
+
+  bindWorkspaceTabStateHost(hostToken, () => requestTakeover())
+  syncSharedMultiTabState()
+
   const hasWorkspaceContent = () => tabStore.tabs.length > 0 || editorStore.schemes.length > 0
 
   // 辅助：更新会话标记 (Local Storage)
   // 启动时用于快路径：有标记才读取 IndexedDB，无标记则跳过以加快首屏。
   const updateSessionMarker = () => {
+    if (localAutoSavePaused.value) return
     if (preserveCorruptSnapshot && !hasWorkspaceContent()) return
     const hasTabs = tabStore.tabs.length > 0
     if (hasTabs) {
@@ -298,12 +347,17 @@ export function useWorkspaceWorker() {
   const syncSettings = async () => {
     const s = settingsStore.settings
     const observedExternalValidationVersion = validationStore.externalWriteVersion
+    const effectiveAutoSave =
+      !preserveCorruptSnapshot &&
+      !localAutoSavePaused.value &&
+      (!tabLockManaged || localOwnershipState.value === 'owner') &&
+      s.enableAutoSave
     try {
       // 1. 发送命令：更新设置
       const result = await workerApi.updateSettings({
         enableDuplicateDetection: s.enableDuplicateDetection,
         enableLimitDetection: s.enableLimitDetection,
-        enableAutoSave: preserveCorruptSnapshot ? false : s.enableAutoSave,
+        enableAutoSave: effectiveAutoSave,
       })
 
       // 2. 更新 UI
@@ -511,8 +565,43 @@ export function useWorkspaceWorker() {
     { deep: true }
   )
 
+  watch([localAutoSavePaused, localTakingOver], syncSharedMultiTabState)
+
+  // 暂停自动保存期间记录用户是否进行了本地编辑，供后续接管时决定自动重载还是覆盖确认。
+  watch(
+    [
+      () => editorStore.workspaceVersion,
+      () => tabStore.tabs.map((tab) => `${tab.id}:${tab.title}:${tab.schemeId ?? ''}`).join('|'),
+    ],
+    () => {
+      if (isRestoring.value || localOwnershipState.value !== 'paused') return
+      hasEditedWhilePaused = true
+    }
+  )
+
+  // 用户在设置中将自动保存从关闭切到开启（或反向关闭）时，同步协商或释放多标签页写入锁。
+  watch(
+    () => settingsStore.settings.enableAutoSave,
+    (enabled) => {
+      if (!tabLockManaged) return
+      if (enabled) {
+        if (localOwnershipState.value === 'idle') {
+          void acquireTabOwnership()
+        }
+        return
+      }
+      tabLock?.release()
+      localOwnershipState.value = 'idle'
+      hasEditedWhilePaused = false
+      syncSharedMultiTabState()
+    }
+  )
+
   onUnmounted(() => {
     stopMonitoring()
+    tabLock?.dispose()
+    tabLock = null
+    unbindWorkspaceTabStateHost(hostToken)
   })
 
   const isValidSnapshot = (value: unknown): value is WorkspaceSnapshot => {
@@ -571,8 +660,214 @@ export function useWorkspaceWorker() {
     tabStore.activeTabId = snapshot.tab.activeTabId
     editorStore.triggerSelectionUpdate()
 
+    lastRestoredUpdatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0
+    hasEditedWhilePaused = false
+    workspaceVersionAtHydrate = editorStore.workspaceVersion
+    tabCountAtHydrate = tabStore.tabs.length
+
     // 恢复完成后，确认一下标记状态 (防止极端情况下的不一致)
     updateSessionMarker()
+  }
+
+  async function findLatestValidSnapshot(): Promise<WorkspaceSnapshot | null> {
+    try {
+      const candidates = await loadWorkspaceSnapshotCandidates()
+      for (const candidate of candidates) {
+        if (isValidSnapshot(candidate.snapshot)) {
+          return candidate.snapshot
+        }
+      }
+    } catch (error) {
+      console.error('[Persistence] Failed to inspect latest workspace snapshot:', error)
+    }
+    return null
+  }
+
+  function ensureTabLock(): WorkspaceTabLock {
+    if (tabLock) return tabLock
+    tabLock = createWorkspaceTabLock({
+      ...options.tabLock,
+      onBeforeYield: async () => {
+        if (isMonitoring.value && !preserveCorruptSnapshot) {
+          if (
+            contentPending ||
+            immediatePending ||
+            pendingViewStates.size > 0 ||
+            pendingSelectionStates.size > 0
+          ) {
+            await syncWorkspace()
+          }
+          await workerApi.flushSave?.()
+        }
+        lastRestoredUpdatedAt = Math.max(lastRestoredUpdatedAt, Date.now())
+        hasEditedWhilePaused = false
+        localOwnershipState.value = 'paused'
+        syncSharedMultiTabState()
+        if (isMonitoring.value) {
+          await syncSettings()
+        }
+      },
+      onYielded: () => {
+        if (localOwnershipState.value !== 'paused') {
+          localOwnershipState.value = 'paused'
+          syncSharedMultiTabState()
+          if (isMonitoring.value) {
+            void syncSettings()
+          }
+        }
+        notification.warning(t('notification.multiTab.yielded'))
+      },
+    })
+    return tabLock
+  }
+
+  async function reinitWorkerForActiveOwnership(saveImmediately: boolean): Promise<void> {
+    const snap = createCurrentSnapshot()
+    await workerApi.initWorkspace(snap)
+    isWorkerInitialized.value = true
+    resetSyncedState()
+    for (const scheme of editorStore.schemes) {
+      syncedContent.set(scheme.id, schemeContent(scheme))
+    }
+    if (editorStore.activeScheme) {
+      syncedSceneVersions.set(editorStore.activeScheme.id, editorStore.sceneVersion)
+      lastSyncedActiveSchemeId = editorStore.activeScheme.id
+    }
+    await syncSettings()
+    updateSessionMarker()
+    lastRestoredUpdatedAt = Math.max(lastRestoredUpdatedAt, snap.updatedAt)
+
+    if (saveImmediately) {
+      await workerApi.flushSave?.()
+    }
+
+    if (!isMonitoring.value && isWorkerActive.value) {
+      await startMonitoring()
+    }
+  }
+
+  async function requestTakeover(): Promise<boolean> {
+    if (!settingsStore.settings.enableAutoSave) return false
+    if (localOwnershipState.value === 'owner') return true
+    if (localTakingOver.value) return false
+
+    localTakingOver.value = true
+    syncSharedMultiTabState()
+
+    try {
+      await ensureTabLock().takeOver()
+
+      const latest = await findLatestValidSnapshot()
+      const idbIsNewer = latest !== null && latest.updatedAt > lastRestoredUpdatedAt
+
+      if (!hasEditedWhilePaused && idbIsNewer) {
+        isRestoring.value = true
+        try {
+          hydrate(latest)
+        } finally {
+          isRestoring.value = false
+        }
+        localOwnershipState.value = 'owner'
+        hasEditedWhilePaused = false
+        syncSharedMultiTabState()
+        await reinitWorkerForActiveOwnership(false)
+        notification.success(t('notification.multiTab.takenOverReloaded'))
+        return true
+      }
+
+      if (hasEditedWhilePaused && idbIsNewer) {
+        const confirmed = await notification.confirm({
+          category: MULTI_TAB_DIALOG_CATEGORY,
+          title: t('notification.multiTab.overwriteTitle'),
+          description: t('notification.multiTab.overwriteDesc'),
+          confirmText: t('notification.multiTab.confirmOverwrite'),
+          cancelText: t('common.cancel'),
+        })
+        if (!confirmed) {
+          tabLock?.release()
+          localOwnershipState.value = 'paused'
+          syncSharedMultiTabState()
+          return false
+        }
+
+        localOwnershipState.value = 'owner'
+        hasEditedWhilePaused = false
+        syncSharedMultiTabState()
+        await reinitWorkerForActiveOwnership(true)
+        notification.success(t('notification.multiTab.takenOver'))
+        return true
+      }
+
+      const shouldSaveNow = hasEditedWhilePaused || hasWorkspaceContent()
+      localOwnershipState.value = 'owner'
+      hasEditedWhilePaused = false
+      syncSharedMultiTabState()
+      await reinitWorkerForActiveOwnership(shouldSaveNow)
+      notification.success(t('notification.multiTab.takenOver'))
+      return true
+    } catch (error) {
+      console.error('[Persistence] Failed to take over workspace auto-save:', error)
+      tabLock?.release()
+      localOwnershipState.value = 'paused'
+      syncSharedMultiTabState()
+      return false
+    } finally {
+      localTakingOver.value = false
+      syncSharedMultiTabState()
+    }
+  }
+
+  async function promptConflictTakeover(): Promise<void> {
+    const confirmed = await notification.confirm({
+      category: MULTI_TAB_DIALOG_CATEGORY,
+      title: t('notification.multiTab.conflictTitle'),
+      description: t('notification.multiTab.conflictDesc'),
+      confirmText: t('notification.multiTab.takeOver'),
+      cancelText: t('notification.multiTab.pause'),
+    })
+    if (
+      confirmed &&
+      localOwnershipState.value === 'paused' &&
+      settingsStore.settings.enableAutoSave
+    ) {
+      await requestTakeover()
+    }
+  }
+
+  async function acquireTabOwnership(): Promise<WorkspaceTabLockAcquireResult> {
+    tabLockManaged = true
+    if (!settingsStore.settings.enableAutoSave) {
+      tabLock?.release()
+      localOwnershipState.value = 'idle'
+      hasEditedWhilePaused = false
+      syncSharedMultiTabState()
+      return 'acquired'
+    }
+
+    const result = await ensureTabLock().tryAcquireInitial()
+    if (result === 'acquired') {
+      localOwnershipState.value = 'owner'
+      hasEditedWhilePaused = false
+      syncSharedMultiTabState()
+      if (isMonitoring.value) {
+        await syncSettings()
+      }
+      return 'acquired'
+    }
+
+    localOwnershipState.value = 'paused'
+    if (
+      editorStore.workspaceVersion !== workspaceVersionAtHydrate ||
+      tabStore.tabs.length !== tabCountAtHydrate
+    ) {
+      hasEditedWhilePaused = true
+    }
+    syncSharedMultiTabState()
+    if (isMonitoring.value) {
+      await syncSettings()
+    }
+    void promptConflictTakeover()
+    return 'conflict'
   }
 
   /**
@@ -607,6 +902,7 @@ export function useWorkspaceWorker() {
 
         if (snapshot.tab.tabs.length === 0 && snapshot.editor.schemes.length === 0) {
           console.log(`[Persistence] Empty snapshot found (${candidate.source})`)
+          lastRestoredUpdatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0
           foundValidEmpty = true
           break
         }
@@ -680,5 +976,9 @@ export function useWorkspaceWorker() {
     restore,
     isWorkerActive,
     startMonitoring,
+    acquireTabOwnership,
+    requestTakeover,
+    isAutoSavePausedByOtherTab: localAutoSavePaused,
+    isTakingOverAutoSave: readonly(localTakingOver),
   }
 }

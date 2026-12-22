@@ -126,7 +126,7 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null
 let checkpointTimer: ReturnType<typeof setTimeout> | null = null
 let persistenceGeneration = 0
 let saveQueued = false
-let saveRunning = false
+let activeSaveDrain: Promise<void> | null = null
 let hasSavedBaseCheckpoint = false
 let needsFullCheckpoint = true
 let hasUncheckpointedWal = false
@@ -280,11 +280,12 @@ function schedulePeriodicCheckpoint() {
   }, WAL_CHECKPOINT_INTERVAL_MS)
 }
 
-function enqueueSave(): void {
+function enqueueSave(): Promise<void> {
   saveQueued = true
-  if (saveRunning) return
-  saveRunning = true
-  void drainSaveQueue()
+  if (!activeSaveDrain) {
+    activeSaveDrain = drainSaveQueue()
+  }
+  return activeSaveDrain
 }
 
 async function drainSaveQueue(): Promise<void> {
@@ -294,7 +295,7 @@ async function drainSaveQueue(): Promise<void> {
       await performSingleSave()
     }
   } finally {
-    saveRunning = false
+    activeSaveDrain = null
   }
 }
 
@@ -618,6 +619,26 @@ const api = {
     const shouldValidate = settings.enableDuplicateDetection || settings.enableLimitDetection
     if (!shouldValidate) return null
     return runValidationOnSnapshot()
+  },
+
+  // 5. 立即刷出待写盘的自动保存（用于多标签页让出写入权前确保落盘）
+  async flushSave(): Promise<void> {
+    const hadSaveTimer = saveTimer !== null
+    clearSaveTimer()
+
+    if (!currentSnapshot || !settings.enableAutoSave) {
+      if (activeSaveDrain) await activeSaveDrain
+      return
+    }
+
+    if (hadSaveTimer || pendingWal !== null || needsFullCheckpoint || !hasSavedBaseCheckpoint) {
+      await enqueueSave()
+      return
+    }
+
+    if (activeSaveDrain) {
+      await activeSaveDrain
+    }
   },
 
   // 6. 更新设置
