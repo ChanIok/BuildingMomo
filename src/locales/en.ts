@@ -859,6 +859,10 @@ export const enLocale = {
       confirm: 'Import Now',
       cancel: 'Later',
     },
+    appUpdate: {
+      message: 'A new version is available. Reload to use the latest update.',
+      reload: 'Reload',
+    },
     fullscreen: {
       toggleFailed:
         'Failed to toggle fullscreen. Please check browser permissions or do it manually.',

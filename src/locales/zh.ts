@@ -810,6 +810,10 @@ export const zhLocale = {
       confirm: '立即导入',
       cancel: '稍后',
     },
+    appUpdate: {
+      message: '发现新版本，刷新页面即可使用最新内容',
+      reload: '立即刷新',
+    },
     fullscreen: {
       toggleFailed: '切换全屏失败，请检查浏览器权限或手动操作。',
     },

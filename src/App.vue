@@ -20,6 +20,7 @@ import EditorLayout from '@/components/layout/EditorLayout.vue'
 import 'vue-sonner/style.css'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useKeyboardShortcuts } from '@/composables/app/useKeyboardShortcuts'
+import { useAppUpdate } from '@/composables/app/useAppUpdate'
 import { useWorkspaceWorker } from '@/composables/workspace/useWorkspaceWorker'
 import { useCloudSchemeSync } from '@/composables/workspace/useCloudSchemeSync'
 import { useUIStore } from '@/stores/uiStore'
@@ -144,6 +145,9 @@ watch(
 
 // 全局快捷键系统（单例）
 useKeyboardShortcuts()
+
+// 版本更新检测与离线入口预热（生产环境生效）
+useAppUpdate()
 
 // 首屏就绪：有会话标记时需等 restore 完成；无标记时立即 true，避免 WelcomeScreen 闪烁
 const isAppReady = ref(false)

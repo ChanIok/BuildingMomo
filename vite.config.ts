@@ -10,9 +10,9 @@ import { incrementalPublicAssets } from './scripts/incrementalPublicAssets'
 import { pruneFurnitureCache } from './scripts/pruneFurnitureCache'
 
 // https://vite.dev/config/
-export default defineConfig(({ mode }) => {
-  // Config-only variable in ignored .env.local; never exposed to client code.
-  const localRender = loadEnv(mode, process.cwd(), 'NUAN5_').NUAN5_RENDER_SOURCE
+export default defineConfig(({ command, mode }) => {
+  const localRender =
+    command === 'serve' ? loadEnv(mode, process.cwd(), 'NUAN5_').NUAN5_RENDER_SOURCE : ''
   const renderSource = localRender ? resolve(localRender, 'src') : null
   const isRenderModule = (id: string) =>
     id.includes('/node_modules/@nuan5-pro/render/') ||
@@ -28,6 +28,7 @@ export default defineConfig(({ mode }) => {
     }).trim(),
     time: new Date().toISOString(),
   }
+  const buildId = `${buildInfo.commit}:${buildInfo.time}`
 
   return {
     define: {
@@ -35,24 +36,55 @@ export default defineConfig(({ mode }) => {
     },
     plugins: [
       incrementalPublicAssets(),
+      {
+        name: 'building-momo:build-id-meta',
+        transformIndexHtml() {
+          return [
+            {
+              tag: 'meta',
+              attrs: { name: 'bm-build', content: buildId },
+              injectTo: 'head',
+            },
+          ]
+        },
+      },
       vue({
         // TresJS 模板编译器配置，让 Vue 识别 Tres 组件
         ...templateCompilerOptions,
       }),
       tailwindcss(),
       VitePWA({
+        injectRegister: null,
         registerType: 'autoUpdate',
         workbox: {
+          // 排除 HTML 预缓存：避免旧 SW 在后台尚未下完新分包前用 CacheFirst 拦截刷新请求返回旧版 index.html
+          globPatterns: ['**/*.{js,css,wasm}'],
           // 禁用默认的 navigation fallback（否则 /en/ 可能会被错误回退到 /index.html）
           navigateFallback: null,
           // 运行时缓存：访问时才缓存
           runtimeCaching: [
             {
-              // HTML 页面导航
-              urlPattern: ({ request }) => request.mode === 'navigate',
-              handler: 'StaleWhileRevalidate',
+              // HTML 页面导航与入口版本探测：联网时始终绕过 HTTP 缓存拉取最新 index.html，离线或超时才回退本地缓存
+              urlPattern: ({ request, sameOrigin, url }) =>
+                request.mode === 'navigate' ||
+                (sameOrigin &&
+                  request.destination !== 'script' &&
+                  request.destination !== 'style' &&
+                  (url.pathname.endsWith('/') || url.pathname.endsWith('/index.html')) &&
+                  !url.pathname.startsWith('/api/')),
+              handler: 'NetworkFirst',
               options: {
                 cacheName: 'html-pages',
+                networkTimeoutSeconds: 5,
+                fetchOptions: {
+                  cache: 'no-cache',
+                },
+                matchOptions: {
+                  ignoreSearch: true,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
               },
             },
             {

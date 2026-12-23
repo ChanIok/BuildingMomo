@@ -42,4 +42,22 @@ describe('render entry tree shaking', () => {
       expect(rule(file, false)).toBeUndefined()
     }
   })
+
+  it('ignores NUAN5_RENDER_SOURCE during production builds so dist always uses hardened package output', async () => {
+    const prev = process.env.NUAN5_RENDER_SOURCE
+    process.env.NUAN5_RENDER_SOURCE = '/mock/local-render'
+    try {
+      const buildCfg = await loadConfigFromFile({ command: 'build', mode: 'production' })
+      const buildAlias = buildCfg?.config.resolve?.alias as Record<string, string> | undefined
+      expect(buildAlias?.['@nuan5-pro/render']).toBeUndefined()
+      expect(buildAlias?.['@nuan5-pro/render/furniture']).toBeUndefined()
+
+      const serveCfg = await loadConfigFromFile({ command: 'serve', mode: 'development' })
+      const serveAlias = serveCfg?.config.resolve?.alias as Record<string, string> | undefined
+      expect(serveAlias?.['@nuan5-pro/render']).toBeDefined()
+    } finally {
+      if (prev === undefined) delete process.env.NUAN5_RENDER_SOURCE
+      else process.env.NUAN5_RENDER_SOURCE = prev
+    }
+  })
 })
