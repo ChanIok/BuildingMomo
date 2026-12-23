@@ -40,6 +40,7 @@ export interface WebGpuBackendBridge {
   setLocalLighting?(tier: LocalLightingTier): void
   setAoEnabled?(enabled: boolean): void
   setHomeGrass?(payload: HomeGrassPayload | null): void
+  setInteractiveDrag?(active: boolean): void
   renderFrame(camera: Camera): void
   invalidateShadow(): void
   getStats?(): { gpuFrameMs: number | null; gpuFrameSampledAt: number } | null

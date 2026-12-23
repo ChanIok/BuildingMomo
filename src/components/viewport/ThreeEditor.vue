@@ -1131,6 +1131,7 @@ function applyWebGpuActiveState(active: boolean): void {
     furnitureContext?.webgpu?.setLocalLighting?.(effectiveFurnitureLighting.value)
     furnitureContext?.webgpu?.setAoEnabled?.(isHomeLightingActive.value)
     furnitureContext?.webgpu?.setHomeGrass?.(webgpuGrassPayload.value)
+    furnitureContext?.webgpu?.setInteractiveDrag?.(Boolean(isTransformDragging.value))
     syncWebGpuViewportSize()
     syncWebGpuSceneObjects(true)
     furnitureContext?.webgpu?.invalidateShadow()
@@ -1139,6 +1140,7 @@ function applyWebGpuActiveState(active: boolean): void {
     return
   }
 
+  furnitureContext?.webgpu?.setInteractiveDrag?.(false)
   furnitureContext?.webgpu?.setHomeGrass?.(null)
   furnitureContext?.webgpu?.setGpuFrameListener?.(null)
   syncSceneBackdropClear()
@@ -1257,6 +1259,7 @@ onUnmounted(() => {
   environmentTransition = null
   sceneEnvironment?.dispose()
   sceneEnvironment = null
+  furnitureContext?.webgpu?.setInteractiveDrag?.(false)
   furnitureContext?.webgpu?.setHomeGrass?.(null)
   furnitureContext?.webgpu?.setGpuFrameListener?.(null)
   furnitureContext?.dispose()
@@ -1284,6 +1287,7 @@ function handleTresReady(context: any) {
   environmentTransition = null
   sceneEnvironment?.dispose()
   sceneEnvironment = null
+  furnitureContext?.webgpu?.setInteractiveDrag?.(false)
   furnitureContext?.webgpu?.setHomeGrass?.(null)
   furnitureContext?.webgpu?.setGpuFrameListener?.(null)
   furnitureContext?.dispose()
@@ -1969,6 +1973,13 @@ watch(isHomeLightingActive, (enabled) => {
     invalidateScene()
   }
 })
+watch(
+  isTransformDragging,
+  (dragging) => {
+    furnitureContext?.webgpu?.setInteractiveDrag?.(Boolean(dragging))
+  },
+  { flush: 'sync' }
+)
 watch(
   [effectiveLampPreviewMode, furnitureRender],
   ([mode, layer], previous) => {

@@ -564,4 +564,55 @@ describe('useThreeInstancedRenderer model-mode hover outline fast path', () => {
       scope.stop()
     }
   })
+
+  it('syncs setVfxSuspended and setDraggedIds on transform drag start, spline point drag, drag end, and mode switch cleanup', async () => {
+    const { selectedIds } = setupSceneState(2)
+    mocks.ui.activeSlidePathPoint = null
+    mocks.outline = createMockOutline(true)
+
+    const setVfxSuspended = vi.fn()
+    const setDraggedIds = vi.fn()
+    const prevRender = furnitureRender.value
+    furnitureRender.value = { setVfxSuspended, setDraggedIds } as any
+
+    const isTransformDragging = ref(false)
+    const scope = effectScope()
+    try {
+      const renderer = scope.run(() => useThreeInstancedRenderer(isTransformDragging))!
+      await vi.waitFor(() => expect(renderer.isInteractionReady.value).toBe(true))
+
+      setVfxSuspended.mockClear()
+      setDraggedIds.mockClear()
+
+      // 1. Whole-selection drag sends selectedItemIds to setDraggedIds and suspends VFX.
+      isTransformDragging.value = true
+      expect(setVfxSuspended).toHaveBeenCalledExactlyOnceWith(true)
+      expect(setDraggedIds).toHaveBeenCalledExactlyOnceWith(selectedIds)
+
+      // 2. Ending drag resets both to false / null.
+      setVfxSuspended.mockClear()
+      setDraggedIds.mockClear()
+      isTransformDragging.value = false
+      expect(setVfxSuspended).toHaveBeenCalledExactlyOnceWith(false)
+      expect(setDraggedIds).toHaveBeenCalledExactlyOnceWith(null)
+
+      // 3. Spline control-point drag sends [activeSlidePathPoint.itemId] instead of full selection.
+      setVfxSuspended.mockClear()
+      setDraggedIds.mockClear()
+      mocks.ui.activeSlidePathPoint = { itemId: 'slide-9', pointIndex: 1 }
+      isTransformDragging.value = true
+      expect(setVfxSuspended).toHaveBeenCalledExactlyOnceWith(true)
+      expect(setDraggedIds).toHaveBeenCalledExactlyOnceWith(['slide-9'])
+
+      // 4. Switching display mode triggers invalidateVisibleInstances and resets drag state cleanly.
+      setVfxSuspended.mockClear()
+      setDraggedIds.mockClear()
+      mocks.settings.threeDisplayMode = 'box'
+      expect(setVfxSuspended).toHaveBeenCalledWith(false)
+      expect(setDraggedIds).toHaveBeenCalledWith(null)
+    } finally {
+      furnitureRender.value = prevRender
+      scope.stop()
+    }
+  })
 })

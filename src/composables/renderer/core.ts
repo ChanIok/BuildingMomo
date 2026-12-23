@@ -55,7 +55,10 @@ import { waitForCaptureReady, type CaptureWaitBudget } from '@/lib/sceneAnalysis
 // 全局 BVH 初始化标志（确保只初始化一次）
 let bvhInitialized = false
 
-type VfxSuspendableLayer = FurnitureLayer & { setVfxSuspended?: (suspended: boolean) => void }
+type InteractiveDragLayer = FurnitureLayer & {
+  setVfxSuspended?: (suspended: boolean) => void
+  setDraggedIds?: (ids: Iterable<string> | null) => void
+}
 
 export function useThreeInstancedRenderer(
   isTransformDragging?: Ref<boolean>,
@@ -199,8 +202,16 @@ export function useThreeInstancedRenderer(
     return null
   }
 
-  function syncLayerVfxSuspended(suspended: boolean) {
-    ;(modelMode.getLayer?.() as VfxSuspendableLayer | null)?.setVfxSuspended?.(suspended)
+  function resolveDraggedItemIds(): ReadonlySet<string> | readonly string[] {
+    const activePoint = uiStore.activeSlidePathPoint
+    if (activePoint) return [activePoint.itemId]
+    return editorStore.activeScheme?.selectedItemIds.value ?? []
+  }
+
+  function syncLayerInteractiveDrag(dragging: boolean) {
+    const layer = modelMode.getLayer?.() as InteractiveDragLayer | null
+    layer?.setVfxSuspended?.(dragging)
+    layer?.setDraggedIds?.(dragging ? resolveDraggedItemIds() : null)
   }
 
   function syncModelSelectionOutline(
@@ -368,7 +379,7 @@ export function useThreeInstancedRenderer(
           return
         }
 
-        syncLayerVfxSuspended(Boolean(isTransformDragging?.value))
+        syncLayerInteractiveDrag(Boolean(isTransformDragging?.value))
         committedScheme = currentScheme
         committedSceneVersion = version
         interactionReady.value = true
@@ -1106,7 +1117,7 @@ export function useThreeInstancedRenderer(
     ]) {
       if (mesh) mesh.count = 0
     }
-    syncLayerVfxSuspended(false)
+    syncLayerInteractiveDrag(false)
     modelMode.hideInstances()
     indexToIdMap.value = new Map()
     idToIndexMap.value = new Map()
@@ -1181,7 +1192,7 @@ export function useThreeInstancedRenderer(
     watch(
       isTransformDragging,
       (dragging) => {
-        syncLayerVfxSuspended(Boolean(dragging))
+        syncLayerInteractiveDrag(Boolean(dragging))
         invalidateScene()
         if (!dragging && deferredRebuildAfterDrag) {
           deferredRebuildAfterDrag = false
@@ -1526,7 +1537,7 @@ export function useThreeInstancedRenderer(
     deferredRebuildAfterDrag = false
     modelPickBVH = null
     modelPickMeshMap = null
-    syncLayerVfxSuspended(false)
+    syncLayerInteractiveDrag(false)
     boxMode.dispose()
     iconMode.dispose()
     simpleBoxMode.dispose()
