@@ -43,7 +43,13 @@ import {
 import { computeHomeBounceEnvironment } from '@/lib/environment/homeEnvironmentData'
 import { computeHomeExposure } from '@/composables/environment/homeOutput'
 import type { SceneEnvironmentLease } from '@/composables/environment/useRenderEnvironment'
-import { SLIDE_PATH_GAME_ID, resolveFurnitureSize } from '@/lib/geometry/slidePath'
+import {
+  SLIDE_PATH_GAME_ID,
+  getSlidePathPoints,
+  isSlidePathItem,
+  resolveFurnitureSize,
+  sameSlidePathPoints,
+} from '@/lib/geometry/slidePath'
 import { decodeColorMapToGroupMap } from '@/lib/scheme/colorMap'
 import { resolveItemLampState } from '@/lib/scheme/lampState'
 import { resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
@@ -536,13 +542,17 @@ export function createOffscreenSchemePool(
   function buildFurnitureInstance(layer: FurnitureLayer, item: AppItem): FurnitureInstance | null {
     const config = layer.getConfig?.(item.gameId)
     if (!config) return null
-    return {
+    const instance: FurnitureInstance = {
       id: item.internalId,
       assetId: item.gameId,
       matrix: matrixForItem(item, layer),
       customData: resolveCustomData(config, decodeColorMapToGroupMap(item.extra.ColorMap)),
       state: resolveItemLampState(item.extra),
     }
+    if (isSlidePathItem(item)) {
+      instance.splinePoints = getSlidePathPoints(item)
+    }
+    return instance
   }
 
   async function syncLayerItems(
@@ -556,7 +566,6 @@ export function createOffscreenSchemePool(
     const targetMap = new Map<string, AppItem>()
     const uniqueAssetIds = new Set<number>()
     for (const item of items) {
-      if (item.gameId === SLIDE_PATH_GAME_ID) continue
       if (!entry.layer.getConfig?.(item.gameId)) continue
       targetMap.set(item.internalId, item)
       uniqueAssetIds.add(item.gameId)
@@ -572,14 +581,34 @@ export function createOffscreenSchemePool(
       }
     }
     if (missingAssets.length > 0 && typeof entry.layer.load === 'function') {
-      await entry.layer.load(missingAssets, { signal })
-      cacheBoundsFromLayer(entry.layer, missingAssets)
+      try {
+        await entry.layer.load(missingAssets, { signal })
+        cacheBoundsFromLayer(entry.layer, missingAssets)
+      } catch (error) {
+        if (signal.aborted || !missingAssets.includes(SLIDE_PATH_GAME_ID)) {
+          throw error
+        }
+        console.warn(
+          '[OffscreenSchemePool] Slide path asset preload failed; falling back to schematic segments',
+          error
+        )
+        uniqueAssetIds.delete(SLIDE_PATH_GAME_ID)
+        for (const [id, item] of targetMap) {
+          if (item.gameId === SLIDE_PATH_GAME_ID) targetMap.delete(id)
+        }
+        const retryAssets = missingAssets.filter((id) => id !== SLIDE_PATH_GAME_ID)
+        if (retryAssets.length > 0) {
+          await entry.layer.load(retryAssets, { signal })
+          cacheBoundsFromLayer(entry.layer, retryAssets)
+        }
+      }
     }
 
     const prevMap = entry.syncedItems
     const removedIds: string[] = []
     const addedItems: AppItem[] = []
     const movedItems: AppItem[] = []
+    const splineChangedItems: AppItem[] = []
     const dyedItems: AppItem[] = []
     const lampChangedItems: AppItem[] = []
 
@@ -594,7 +623,11 @@ export function createOffscreenSchemePool(
         addedItems.push(nextItem)
         continue
       }
-      if (!sameItemTransform(prevItem, nextItem)) movedItems.push(nextItem)
+      if (isSlidePathItem(nextItem) && !sameSlidePathPoints(prevItem, nextItem)) {
+        splineChangedItems.push(nextItem)
+      } else if (!sameItemTransform(prevItem, nextItem)) {
+        movedItems.push(nextItem)
+      }
       if (!sameColorMap(prevItem.extra.ColorMap, nextItem.extra.ColorMap)) dyedItems.push(nextItem)
       if (resolveItemLampState(prevItem.extra) !== resolveItemLampState(nextItem.extra)) {
         lampChangedItems.push(nextItem)
@@ -605,6 +638,7 @@ export function createOffscreenSchemePool(
       removedIds.length +
       addedItems.length +
       movedItems.length +
+      splineChangedItems.length +
       dyedItems.length +
       lampChangedItems.length
     const useFullReplace =
@@ -625,14 +659,27 @@ export function createOffscreenSchemePool(
         if (removedIds.length > 0) {
           entry.layer.remove(removedIds)
         }
-        if (addedItems.length > 0) {
+        const hasUpdateSplinePoints = typeof entry.layer.updateSplinePoints === 'function'
+        const upsertItems = hasUpdateSplinePoints
+          ? addedItems
+          : [...addedItems, ...splineChangedItems]
+        if (upsertItems.length > 0) {
           const upserts: FurnitureInstance[] = []
-          for (const item of addedItems) {
+          for (const item of upsertItems) {
             const instance = buildFurnitureInstance(entry.layer, item)
             if (instance) upserts.push(instance)
           }
           if (upserts.length > 0) {
             await entry.layer.upsert(upserts, { signal })
+          }
+        }
+        if (splineChangedItems.length > 0 && hasUpdateSplinePoints) {
+          for (const item of splineChangedItems) {
+            entry.layer.updateSplinePoints(
+              item.internalId,
+              getSlidePathPoints(item),
+              matrixForItem(item, entry.layer)
+            )
           }
         }
         if (movedItems.length > 0) {
@@ -743,7 +790,7 @@ export function createOffscreenSchemePool(
     const panelItems = sourceSchemeItems.filter((item) => wantedIds.has(item.internalId))
 
     const { entry, transient, clearGen } = acquireEntry(schemeId)
-    const slidePaths = buildSlidePathRoots(snapshot, wantedIds, request.color)
+    let slidePaths: ReturnType<typeof buildSlidePathRoots> | null = null
     const restoredColors: Array<{
       mesh: {
         setColorAt(index: number, color: Color): void
@@ -757,17 +804,43 @@ export function createOffscreenSchemePool(
       entry.layer.setLampStateOverride?.(environment.lampMode)
       assertImageTask(task)
 
+      const splineMeshes = entry.layer.getSplineMeshes?.()
+      const resolveLayerInstance = (itemId: string, isSlide: boolean) => {
+        if (isSlide) {
+          const splineMesh = splineMeshes?.get(itemId)
+          return splineMesh && splineMesh.count > 0 ? { mesh: splineMesh, index: 0 } : undefined
+        }
+        return entry.layer.getInstance(itemId)
+      }
+
+      const schematicSlidePathIds = new Set<string>()
+      let hasNativeSlidePaths = false
+      for (const item of snapshot.items) {
+        if (!wantedIds.has(item.itemId) || !item.points || item.points.length <= 1) continue
+        if (resolveLayerInstance(item.itemId, item.gameId === SLIDE_PATH_GAME_ID)) {
+          hasNativeSlidePaths = true
+        } else {
+          schematicSlidePathIds.add(item.itemId)
+        }
+      }
+
+      slidePaths = buildSlidePathRoots(snapshot, schematicSlidePathIds, request.color)
       const bounds = slidePaths.bounds.clone()
       const framingPoints = new Map<string, Vector3[]>(slidePaths.framingPoints)
       const renderedItemIds = [...slidePaths.renderedItemIds]
+      const renderedSchematicIds = new Set(slidePaths.renderedItemIds)
       const missingItemIds: string[] = []
       const overrideColor = request.color ? new Color(request.color) : null
 
       for (const item of snapshot.items) {
         if (!wantedIds.has(item.itemId)) continue
-        if (item.points && item.points.length > 1) continue
+        if (renderedSchematicIds.has(item.itemId)) continue
+        if (schematicSlidePathIds.has(item.itemId)) {
+          missingItemIds.push(item.itemId)
+          continue
+        }
 
-        const instance = entry.layer.getInstance(item.itemId)
+        const instance = resolveLayerInstance(item.itemId, item.gameId === SLIDE_PATH_GAME_ID)
         if (!instance || !item.bounds) {
           missingItemIds.push(item.itemId)
           continue
@@ -786,8 +859,9 @@ export function createOffscreenSchemePool(
         )
         bounds.union(box)
         const localBox = instance.mesh.geometry.boundingBox
+        const isSplinePath = Boolean(item.points && item.points.length > 1)
         const corners =
-          localBox && item.worldMatrix
+          !isSplinePath && localBox && item.worldMatrix
             ? captureBoxCorners(localBox, new Matrix4().fromArray(item.worldMatrix))
             : captureBoxCorners(box)
         framingPoints.set(item.itemId, corners)
@@ -837,7 +911,7 @@ export function createOffscreenSchemePool(
           for (const mesh of entry.layer.batches.values()) roots.push(mesh)
         }
       }
-      if (slidePaths.hasSegments) roots.push(slidePaths.group)
+      if (slidePaths?.hasSegments) roots.push(slidePaths.group)
 
       entry.layer.flush?.()
       entry.layer.beginRender?.(camera)
@@ -904,7 +978,7 @@ export function createOffscreenSchemePool(
           itemIds: request.itemIds,
           renderedItemIds,
           missingItemIds,
-          slidePaths: 'schematic',
+          slidePaths: hasNativeSlidePaths && !slidePaths?.hasSegments ? 'native' : 'schematic',
           backend: 'webgpu-offscreen',
         },
       }
@@ -916,7 +990,7 @@ export function createOffscreenSchemePool(
           if (item.mesh.instanceColor) item.mesh.instanceColor.needsUpdate = true
         }
       }
-      slidePaths.dispose()
+      slidePaths?.dispose()
       unpinEntry(entry, transient, clearGen)
     }
   }

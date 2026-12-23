@@ -1,5 +1,5 @@
 import { selectRenderItems } from '@/composables/renderer/shared/renderItems'
-import { computed, markRaw, onUnmounted, ref, watch } from 'vue'
+import { computed, markRaw, onUnmounted, ref, watch, type Ref } from 'vue'
 import {
   BoxGeometry,
   Color,
@@ -42,7 +42,7 @@ import {
 import type { AppItem } from '@/types/editor'
 import type { InteractionAdapter, RaycastHit, RegionCenterCandidate } from './types'
 
-const POINT_RADIUS = 90
+const POINT_RADIUS = 34
 const SEGMENT_OPACITY = 0.9
 const POINT_OPACITY = 0.9
 // 未选中/未 hover 的节点颜色（浅灰）
@@ -74,11 +74,17 @@ function initializeInstanceColors(mesh: InstancedMesh, capacity: number) {
   mesh.instanceColor.setUsage(DynamicDrawUsage)
 }
 
-// 飞花道专用渲染器：独立于标准 instanced renderer，用 segment mesh + point mesh 渲染路径
-// 原因：飞花道没有标准家具模型和体型数据，标准 renderer 会 fallback 为白色方块
-export function useSlidePathRenderer() {
+export interface UseSlidePathRendererOptions {
+  nativeSplineActive?: Ref<boolean>
+}
+
+// 飞花道专用渲染器：在模型模式下原生 SplineMesh 渲染道路，仅对选中路径显示紧凑控制节点；
+// 其余模式或缺少模型配置时回退为 segment mesh + point mesh 示意渲染。
+export function useSlidePathRenderer(options?: UseSlidePathRendererOptions) {
   const editorStore = useEditorStore()
   const uiStore = useUIStore()
+
+  const isNativeSplineActive = computed(() => options?.nativeSplineActive?.value ?? false)
 
   const segmentGeometry = markRaw(new BoxGeometry(1, 1, 1))
   const pointGeometry = markRaw(new SphereGeometry(1, 16, 12))
@@ -96,9 +102,12 @@ export function useSlidePathRenderer() {
   const segmentMesh = ref<InstancedMesh | null>(null)
   const pointMesh = ref<InstancedMesh | null>(null)
 
-  let segmentIndexMap = new Map<number, SegmentEntry>()
-  let pointIndexMap = new Map<number, PointEntry>()
+  const segmentIndexMap = new Map<number, SegmentEntry>()
+  const pointIndexMap = new Map<number, PointEntry>()
+  let cachedSlidePathItems: AppItem[] = []
+  let slidePathItemsDirty = true
   let activeSlidePathIds = new Set<string>()
+  let lastPointHandleIds = new Set<string>()
   let lastSceneVersion = -1
   let lastSchemeId: string | null = null
   let lastRenderItemIds: ReadonlySet<string> | null = null
@@ -117,7 +126,6 @@ export function useSlidePathRenderer() {
   const scratchQuaternion = new Quaternion()
   const scratchScale = new Vector3()
   const scratchColor = new Color()
-  const scratchWorldMatrix = new Matrix4()
   const scratchWorldPoint = new Vector3()
   const scratchCameraForward = new Vector3()
   const scratchCameraDelta = new Vector3()
@@ -253,6 +261,19 @@ export function useSlidePathRenderer() {
     return nextAlignRefId !== lastAlignRefSlidePathId
   }
 
+  function hasPointHandleVisibilityChanged(): boolean {
+    const selectedIds = editorStore.activeScheme?.selectedItemIds.value
+    const activePointItemId = uiStore.activeSlidePathPoint?.itemId ?? null
+    let nextCount = 0
+    for (const id of activeSlidePathIds) {
+      if (selectedIds?.has(id) || activePointItemId === id) {
+        if (!lastPointHandleIds.has(id)) return true
+        nextCount++
+      }
+    }
+    return nextCount !== lastPointHandleIds.size
+  }
+
   // 节点颜色：正在编辑的节点用橙色，否则继承 segment 颜色或用默认浅灰
   function getPointColor(item: AppItem, pointIndex: number): number {
     const itemColor = getItemColor(item)
@@ -264,24 +285,44 @@ export function useSlidePathRenderer() {
     return DEFAULT_POINT_COLOR
   }
 
-  // 全量重建：遍历所有飞花道物品，计算 segment/point 数量，分配 mesh pool，逐实例写入 matrix 和 color
+  // 重建可见飞花道缓冲：仅在场景/范围变脏时扫描全量 items，拖拽预览帧直接复用缓存列表 O(K) 更新
   function rebuild() {
     if (isDisposed) return
 
     const hadInstances = segmentIndexMap.size > 0 || pointIndexMap.size > 0
-    const items = selectRenderItems(
-      editorStore.activeScheme?.items.value ?? [],
-      editorStore.renderItemIds ?? null
-    ).filter(shouldRenderAsSlidePath)
+    const nativeSpline = isNativeSplineActive.value
+    const selectedIds = editorStore.activeScheme?.selectedItemIds.value
+    const activePointItemId = uiStore.activeSlidePathPoint?.itemId ?? null
+
+    if (slidePathItemsDirty) {
+      cachedSlidePathItems = selectRenderItems(
+        editorStore.activeScheme?.items.value ?? [],
+        editorStore.renderItemIds ?? null
+      ).filter(shouldRenderAsSlidePath)
+      activeSlidePathIds = new Set(cachedSlidePathItems.map((item) => item.internalId))
+      slidePathItemsDirty = false
+    }
+    const items = cachedSlidePathItems
+
+    const nextPointHandleIds = new Set<string>()
+    const entries: Array<{ item: AppItem; points: Vector3[]; showPoints: boolean }> = []
     let requiredSegments = 0
     let requiredPoints = 0
     for (const item of items) {
-      const pointCount = getSlidePathScenePoints(getPreviewItem(item)).length
-      requiredPoints += pointCount
-      requiredSegments += Math.max(0, pointCount - 1)
+      const showPoints =
+        !nativeSpline ||
+        Boolean(selectedIds?.has(item.internalId)) ||
+        activePointItemId === item.internalId
+      if (showPoints) nextPointHandleIds.add(item.internalId)
+      if (!showPoints && nativeSpline) continue
+
+      const points = getSlidePathScenePoints(getPreviewItem(item))
+      entries.push({ item, points, showPoints })
+      if (showPoints) requiredPoints += points.length
+      if (!nativeSpline) requiredSegments += Math.max(0, points.length - 1)
     }
 
-    const segmentCount = requiredInstanceCount(requiredSegments)
+    const segmentCount = nativeSpline ? 0 : requiredInstanceCount(requiredSegments)
     const pointCount = requiredInstanceCount(requiredPoints)
     ensureSegmentMeshPool(segmentCount)
     ensurePointMeshPool(pointCount)
@@ -290,52 +331,52 @@ export function useSlidePathRenderer() {
     const currentPointMesh = pointMesh.value
     if (!currentSegmentMesh || !currentPointMesh) return
 
-    segmentIndexMap = new Map()
-    pointIndexMap = new Map()
-    activeSlidePathIds = new Set()
+    segmentIndexMap.clear()
+    pointIndexMap.clear()
+    lastPointHandleIds = nextPointHandleIds
     currentSegmentMesh.count = 0
     currentPointMesh.count = 0
 
     let segmentRenderIndex = 0
     let pointRenderIndex = 0
 
-    for (const item of items) {
-      activeSlidePathIds.add(item.internalId)
-      const renderItem = getPreviewItem(item)
-      const points = getSlidePathScenePoints(renderItem)
-
-      for (
-        let pointIndex = 0;
-        pointIndex < points.length && pointRenderIndex < pointCount;
-        pointIndex++
-      ) {
-        const point = points[pointIndex]!
-        scratchScale.set(POINT_RADIUS, POINT_RADIUS, POINT_RADIUS)
-        scratchPointMatrix.compose(point, scratchQuaternion.identity(), scratchScale)
-        currentPointMesh.setMatrixAt(pointRenderIndex, scratchPointMatrix)
-        scratchColor.setHex(getPointColor(item, pointIndex))
-        currentPointMesh.setColorAt(pointRenderIndex, scratchColor)
-        pointIndexMap.set(pointRenderIndex, { internalId: item.internalId, pointIndex })
-        pointRenderIndex++
+    for (const { item, points, showPoints } of entries) {
+      if (showPoints) {
+        for (
+          let pointIndex = 0;
+          pointIndex < points.length && pointRenderIndex < pointCount;
+          pointIndex++
+        ) {
+          const point = points[pointIndex]!
+          scratchScale.set(POINT_RADIUS, POINT_RADIUS, POINT_RADIUS)
+          scratchPointMatrix.compose(point, scratchQuaternion.identity(), scratchScale)
+          currentPointMesh.setMatrixAt(pointRenderIndex, scratchPointMatrix)
+          scratchColor.setHex(getPointColor(item, pointIndex))
+          currentPointMesh.setColorAt(pointRenderIndex, scratchColor)
+          pointIndexMap.set(pointRenderIndex, { internalId: item.internalId, pointIndex })
+          pointRenderIndex++
+        }
       }
 
-      for (
-        let segmentIndex = 0;
-        segmentIndex < points.length - 1 && segmentRenderIndex < segmentCount;
-        segmentIndex++
-      ) {
-        const matrix = buildSlidePathSegmentLocalMatrix(
-          points[segmentIndex]!,
-          points[segmentIndex + 1]!,
-          scratchMatrix
-        )
-        if (!matrix) continue
+      if (!nativeSpline) {
+        for (
+          let segmentIndex = 0;
+          segmentIndex < points.length - 1 && segmentRenderIndex < segmentCount;
+          segmentIndex++
+        ) {
+          const matrix = buildSlidePathSegmentLocalMatrix(
+            points[segmentIndex]!,
+            points[segmentIndex + 1]!,
+            scratchMatrix
+          )
+          if (!matrix) continue
 
-        currentSegmentMesh.setMatrixAt(segmentRenderIndex, matrix)
-        scratchColor.setHex(getItemColor(item))
-        currentSegmentMesh.setColorAt(segmentRenderIndex, scratchColor)
-        segmentIndexMap.set(segmentRenderIndex, { internalId: item.internalId, segmentIndex })
-        segmentRenderIndex++
+          currentSegmentMesh.setMatrixAt(segmentRenderIndex, matrix)
+          scratchColor.setHex(getItemColor(item))
+          currentSegmentMesh.setColorAt(segmentRenderIndex, scratchColor)
+          segmentIndexMap.set(segmentRenderIndex, { internalId: item.internalId, segmentIndex })
+          segmentRenderIndex++
+        }
       }
     }
 
@@ -427,18 +468,12 @@ export function useSlidePathRenderer() {
     return findClosestHit(raycaster, segmentMesh.value, segmentIndexMap, 'slide-path-segment')
   }
 
-  // 将 instanced mesh 的实例中心投影到屏幕坐标，用于框选/套索的 hit test
-  // 返回 false 表示实例在相机背面或投影失败
-  function projectInstanceCenter(
-    mesh: InstancedMesh,
-    instanceId: number,
+  // 将 scratchWorldPoint 中的世界坐标点投影到屏幕坐标，用于框选/套索的 hit test
+  // 返回 false 表示点在相机背面或投影失败
+  function projectScratchWorldPoint(
     camera: Camera,
     viewport: { width: number; height: number }
   ): boolean {
-    mesh.getMatrixAt(instanceId, scratchMatrix)
-    scratchWorldMatrix.multiplyMatrices(mesh.matrixWorld, scratchMatrix)
-    scratchWorldPoint.set(0, 0, 0).applyMatrix4(scratchWorldMatrix)
-
     camera.getWorldDirection(scratchCameraForward)
     scratchCameraDelta.subVectors(scratchWorldPoint, camera.position)
     if (scratchCameraDelta.dot(scratchCameraForward) <= 0) return false
@@ -453,23 +488,35 @@ export function useSlidePathRenderer() {
     return true
   }
 
-  // 遍历 mesh 所有实例，将屏幕中心点交给 visitor 回调，由 selection 判断是否在选区内
+  // 直接按数学几何投影所有可见飞花道的节点与线段中点，不依赖 pointMesh/segmentMesh 渲染缓冲
   function visitRegionCandidates(
-    mesh: InstancedMesh | null,
-    indexMap: Map<number, SegmentEntry | PointEntry>,
     camera: Camera,
     viewport: { width: number; height: number },
     visitor: (candidate: RegionCenterCandidate) => void
   ) {
-    if (!mesh || mesh.count === 0) return
-    mesh.updateWorldMatrix(true, false)
+    if (activeSlidePathIds.size === 0) return
+    const itemsMap = editorStore.itemsMap
 
-    for (let instanceId = 0; instanceId < mesh.count; instanceId++) {
-      const entry = indexMap.get(instanceId)
-      if (!entry) continue
-      if (!projectInstanceCenter(mesh, instanceId, camera, viewport)) continue
+    for (const internalId of activeSlidePathIds) {
+      const item = itemsMap.get(internalId)
+      if (!item) continue
+      const points = getSlidePathScenePoints(getPreviewItem(item))
+      if (points.length < 2) continue
 
-      visitor({ internalId: entry.internalId, center: scratchScreenPoint })
+      for (let i = 0; i < points.length; i++) {
+        const p = points[i]!
+        scratchWorldPoint.set(p.x, -p.y, p.z)
+        if (!projectScratchWorldPoint(camera, viewport)) continue
+        visitor({ internalId, center: scratchScreenPoint })
+      }
+
+      for (let i = 0; i < points.length - 1; i++) {
+        const a = points[i]!
+        const b = points[i + 1]!
+        scratchWorldPoint.set((a.x + b.x) * 0.5, -(a.y + b.y) * 0.5, (a.z + b.z) * 0.5)
+        if (!projectScratchWorldPoint(camera, viewport)) continue
+        visitor({ internalId, center: scratchScreenPoint })
+      }
     }
   }
 
@@ -478,8 +525,7 @@ export function useSlidePathRenderer() {
     pickAsync: async (raycaster) => pick(raycaster),
     cancelPick: () => {},
     forEachRegionCenterCandidate: (camera, viewport, visitor) => {
-      visitRegionCandidates(pointMesh.value, pointIndexMap, camera, viewport, visitor)
-      visitRegionCandidates(segmentMesh.value, segmentIndexMap, camera, viewport, visitor)
+      visitRegionCandidates(camera, viewport, visitor)
     },
   }))
 
@@ -495,16 +541,26 @@ export function useSlidePathRenderer() {
     updateAllColors()
   }
 
-  // Gizmo 拖拽时接收所有物品的新矩阵，过滤出飞花道物品后触发重建
+  // Gizmo 拖拽时接收所有物品的新矩阵，仅追踪有可见实例的飞花道物品后触发重建
   function updateItemWorldMatrices(idToWorldMatrixMap: Map<string, Matrix4>) {
     if (activeSlidePathIds.size === 0 && itemPreviewMatrices.size === 0) {
       return
     }
 
+    const nativeSpline = isNativeSplineActive.value
+    const selectedIds = nativeSpline ? editorStore.activeScheme?.selectedItemIds.value : undefined
+    const activePointItemId = nativeSpline ? (uiStore.activeSlidePathPoint?.itemId ?? null) : null
     const nextMap = new Map<string, Matrix4>()
+
     for (const [id, matrix] of idToWorldMatrixMap.entries()) {
-      const item = editorStore.itemsMap.get(id)
-      if (isSlidePathItem(item)) {
+      if (!activeSlidePathIds.has(id)) continue
+      if (nativeSpline && !selectedIds?.has(id) && activePointItemId !== id) continue
+
+      const existing = itemPreviewMatrices.get(id)
+      if (existing) {
+        existing.copy(matrix)
+        nextMap.set(id, existing)
+      } else {
         nextMap.set(id, matrix.clone())
       }
     }
@@ -536,6 +592,7 @@ export function useSlidePathRenderer() {
       lastSchemeId = schemeId
       lastSceneVersion = editorStore.sceneVersion
       lastRenderItemIds = renderItemIds ?? null
+      slidePathItemsDirty = true
       rebuild()
     },
     {
@@ -584,20 +641,36 @@ export function useSlidePathRenderer() {
       lastSchemeId = schemeId
       lastSceneVersion = sceneVersion
       lastRenderItemIds = normalizedRenderIds
+      slidePathItemsDirty = true
       rebuild()
     }
   )
 
+  watch(isNativeSplineActive, () => {
+    if (activeSlidePathIds.size > 0 || segmentIndexMap.size > 0 || pointIndexMap.size > 0) {
+      rebuild()
+    }
+  })
+
   watch(
     [
+      () => editorStore.activeScheme?.selectedItemIds.value,
       () => editorStore.selectionVersion,
       () => uiStore.activeSlidePathPoint,
       () => uiStore.sidebarHoveredGameId,
       () => uiStore.alignReferenceItemId,
     ],
     () => {
-      if (segmentIndexMap.size === 0 && pointIndexMap.size === 0) return
-      if (!hasColorStateChanged()) return
+      if (activeSlidePathIds.size === 0 && segmentIndexMap.size === 0 && pointIndexMap.size === 0) {
+        return
+      }
+      if (isNativeSplineActive.value && hasPointHandleVisibilityChanged()) {
+        rebuild()
+        return
+      }
+      if ((segmentIndexMap.size === 0 && pointIndexMap.size === 0) || !hasColorStateChanged()) {
+        return
+      }
       updateAllColors()
     }
   )

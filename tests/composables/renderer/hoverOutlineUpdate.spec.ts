@@ -52,6 +52,7 @@ vi.mock('@/composables/renderer/modes/useModelMode', () => ({
     meshToLocalIndexMap: mocks.modelMeshToLocalIndexMap,
     internalIdToMeshInfo: mocks.modelInfoMap,
     fallbackMesh: mocks.modelFallbackMesh,
+    getLayer: () => furnitureRender.value,
     structureChanged: true,
     matricesChanged: true,
     changedItems: [],
@@ -513,6 +514,53 @@ describe('useThreeInstancedRenderer model-mode hover outline fast path', () => {
       expect(hit!.distance).toBeLessThan(100)
     } finally {
       furnitureRender.value = prevRender
+      scope.stop()
+    }
+  })
+
+  it('excludes spline:* keys from model marquee candidates and derives isNativeSlidePathActive from live layer config', async () => {
+    const { mesh } = setupSceneState(1)
+    mesh.boundingSphere = new Sphere(new Vector3(0, 0, 0), 50)
+    mesh.frustumCulled = false
+
+    const splineMesh = new InstancedMesh(new BoxGeometry(10, 10, 10), new MeshBasicMaterial(), 1)
+    splineMesh.count = 1
+    splineMesh.setMatrixAt(0, new Matrix4().makeTranslation(0, 0, 0))
+    mocks.modelMeshMap.value.set('spline:slide-1', splineMesh)
+    mocks.modelMeshToLocalIndexMap.value.set(splineMesh, new Map([[0, 'slide-1']]))
+    mocks.outline = createMockOutline(true)
+
+    const prevRender = furnitureRender.value
+    furnitureRender.value = {
+      getConfig: (id: number) => (id === 1170000618 ? { id } : undefined),
+    } as any
+
+    const scope = effectScope()
+    try {
+      const renderer = scope.run(() => useThreeInstancedRenderer())!
+      await vi.waitFor(() => expect(renderer.isInteractionReady.value).toBe(true))
+
+      expect(renderer.isNativeSlidePathActive.value).toBe(true)
+
+      const camera = new OrthographicCamera(-500, 500, 500, -500, 1, 2000)
+      camera.position.set(0, 0, 1000)
+      camera.lookAt(0, 0, 0)
+      camera.updateMatrixWorld(true)
+
+      const visitedIds: string[] = []
+      renderer.interactionAdapter.value.forEachRegionCenterCandidate(
+        camera,
+        { width: 1000, height: 1000 },
+        ({ internalId }) => visitedIds.push(internalId)
+      )
+
+      expect(visitedIds).toContain('item-0')
+      expect(visitedIds).not.toContain('slide-1')
+    } finally {
+      furnitureRender.value = prevRender
+      splineMesh.geometry.dispose()
+      ;(splineMesh.material as MeshBasicMaterial).dispose()
+      splineMesh.dispose()
       scope.stop()
     }
   })

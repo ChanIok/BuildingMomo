@@ -1,4 +1,4 @@
-import { markRaw, shallowRef } from 'vue'
+import { markRaw, ref, shallowRef } from 'vue'
 import {
   BoxGeometry,
   Color,
@@ -25,7 +25,15 @@ import {
   applyScaleRenderCompensationToPositionInPlace,
   resolveDisplayGeometryInfo,
 } from '@/lib/transform/scaleRenderCompensation'
-import { resolveFurnitureSize } from '@/lib/geometry/slidePath'
+import {
+  getSlidePathPoints,
+  isSlidePathItem,
+  resolveFurnitureSize,
+  sameSlidePathPoints,
+  shouldRenderAsSlidePath,
+  SLIDE_PATH_GAME_ID,
+  withSlidePathWorldPoint,
+} from '@/lib/geometry/slidePath'
 import { invalidateScene } from '@/composables/viewport/useSceneInvalidate'
 import { beginPhase, endPhase, markPendingFirstFrame, recordEvent } from '@/lib/perf/renderProfiler'
 import { createBoxMaterial } from '@nuan5-pro/render'
@@ -33,9 +41,35 @@ import { nextInstancedPoolCapacity } from '@/lib/viewport/renderInstanceBudget'
 import { diffRenderItems, selectRenderItems } from '@/composables/renderer/shared/renderItems'
 import { retainInstances } from '@/composables/renderer/shared/retainInstances'
 
-type LampFurnitureInstance = FurnitureInstance & { state?: number }
-
 export const MODEL_FALLBACK_MESH_KEY = '-1'
+const SPLINE_MESH_KEY_PREFIX = 'spline:'
+
+function splineMeshKey(id: string): string {
+  return `${SPLINE_MESH_KEY_PREFIX}${id}`
+}
+
+function hasLayerInstance(layer: FurnitureLayer, id: string): boolean {
+  if (layer.getInstance(id)) return true
+  return Boolean(layer.getSplineMeshes?.().has(id))
+}
+
+function collectLayerInstanceIds(layer: FurnitureLayer): string[] {
+  const ids: string[] = []
+  for (const assetId of layer.batches.keys()) {
+    const batch = layer.getBatchInstances(assetId)
+    // Remove from the tail to avoid copying slots in a discarded batch.
+    for (let i = batch.length - 1; i >= 0; i--) {
+      ids.push(batch[i]!)
+    }
+  }
+  const splineMeshes = layer.getSplineMeshes?.()
+  if (splineMeshes) {
+    for (const id of splineMeshes.keys()) {
+      ids.push(id)
+    }
+  }
+  return ids
+}
 
 /** Unique-asset threshold above which full scene loads stream progressively in camera-prioritized chunks. */
 export const PROGRESSIVE_STREAM_ASSET_THRESHOLD = 16
@@ -179,10 +213,28 @@ export function useModelMode() {
   let structureChanged = true
   let matricesChanged = true
   let matricesApplied = true
+  let splineChanged = false
   let projectionDirty = false
   let changedItems: AppItem[] = []
   const failedAssets = new Set<number>()
+  const slidePathAssetFailed = ref(false)
   const lastPreviewMatrices = new Map<string, Matrix4>()
+  let activeSlidePathPreviewId: string | null = null
+
+  function markAssetFailed(assetId: number) {
+    failedAssets.add(assetId)
+    if (assetId === SLIDE_PATH_GAME_ID) slidePathAssetFailed.value = true
+  }
+
+  function clearAssetFailed(assetId: number) {
+    failedAssets.delete(assetId)
+    if (assetId === SLIDE_PATH_GAME_ID) slidePathAssetFailed.value = false
+  }
+
+  function clearAllFailedAssets() {
+    failedAssets.clear()
+    slidePathAssetFailed.value = false
+  }
 
   function matrixFor(item: AppItem, model: boolean): Matrix4 {
     position.set(item.x, item.y, item.z)
@@ -215,8 +267,8 @@ export function useModelMode() {
     return new Matrix4().compose(position, quaternion, scale)
   }
 
-  function buildRenderInstance(layer: FurnitureLayer, item: AppItem): LampFurnitureInstance {
-    return {
+  function buildRenderInstance(layer: FurnitureLayer, item: AppItem): FurnitureInstance {
+    const instance: FurnitureInstance = {
       id: item.internalId,
       assetId: item.gameId,
       matrix: matrixFor(item, true),
@@ -226,6 +278,10 @@ export function useModelMode() {
       ),
       state: resolveItemLampState(item.extra),
     }
+    if (isSlidePathItem(item)) {
+      instance.splinePoints = getSlidePathPoints(item)
+    }
+    return instance
   }
 
   function rebuildFallback(fallback: readonly AppItem[]) {
@@ -264,9 +320,49 @@ export function useModelMode() {
     }
   }
 
+  function syncSplineMeshMapping(layer: FurnitureLayer, id: string) {
+    const splineMeshes = layer.getSplineMeshes?.()
+    const key = splineMeshKey(id)
+    const oldMesh = meshMap.value.get(key)
+    const nextMesh = splineMeshes?.get(id)
+
+    if (!nextMesh || nextMesh.count === 0) {
+      if (oldMesh) {
+        meshToLocalIndexMap.value.delete(oldMesh)
+        meshMap.value.delete(key)
+      }
+      if (internalIdToMeshInfo.value.get(id)?.meshKey === key) {
+        internalIdToMeshInfo.value.delete(id)
+      }
+      return
+    }
+
+    const rawMesh = markRaw(nextMesh)
+    if (oldMesh && oldMesh !== rawMesh) {
+      meshToLocalIndexMap.value.delete(oldMesh)
+    }
+    meshMap.value.set(key, rawMesh)
+    meshToLocalIndexMap.value.set(rawMesh, new Map([[0, id]]))
+    internalIdToMeshInfo.value.set(id, { meshKey: key, localIndex: 0 })
+    if (!idToIndexMap.value.has(id)) {
+      const nextIndex = indexToIdMap.value.size
+      indexToIdMap.value.set(nextIndex, id)
+      idToIndexMap.value.set(id, nextIndex)
+    }
+  }
+
+  function applySplinePoints(layer: FurnitureLayer, id: string, item: AppItem): boolean {
+    if (typeof layer.updateSplinePoints !== 'function') return false
+    const updated = layer.updateSplinePoints(id, getSlidePathPoints(item), matrixFor(item, true))
+    if (!updated) return false
+    syncSplineMeshMapping(layer, id)
+    return true
+  }
+
   function syncMappings(items: readonly AppItem[], fallback: readonly AppItem[]) {
     const layer = furnitureRender.value!
-    meshMap.value = new Map([...layer.batches].map(([id, mesh]) => [String(id), markRaw(mesh)]))
+    const nextMeshMap = new Map([...layer.batches].map(([id, mesh]) => [String(id), markRaw(mesh)]))
+    const splineMeshes = layer.getSplineMeshes?.()
     const local = new Map<InstancedMesh, Map<number, string>>()
     const info = new Map<string, { meshKey: string; localIndex: number }>()
     const ids = new Map<number, string>(),
@@ -275,6 +371,19 @@ export function useModelMode() {
       info.set(item.internalId, { meshKey: MODEL_FALLBACK_MESH_KEY, localIndex: index })
     })
     for (const item of items) {
+      const splineMesh = splineMeshes?.get(item.internalId)
+      if (splineMesh) {
+        if (splineMesh.count > 0) {
+          const key = splineMeshKey(item.internalId)
+          const rawMesh = markRaw(splineMesh)
+          nextMeshMap.set(key, rawMesh)
+          info.set(item.internalId, { meshKey: key, localIndex: 0 })
+          local.set(rawMesh, new Map([[0, item.internalId]]))
+          indexes.set(item.internalId, ids.size)
+          ids.set(ids.size, item.internalId)
+        }
+        continue
+      }
       const instance = layer.getInstance(item.internalId)
       const fallbackInfo = info.get(item.internalId)
       const mesh = instance?.mesh ?? (fallbackInfo ? fallbackMesh.value : null)
@@ -290,6 +399,7 @@ export function useModelMode() {
       indexes.set(item.internalId, ids.size)
       ids.set(ids.size, item.internalId)
     }
+    meshMap.value = nextMeshMap
     indexToIdMap.value = ids
     idToIndexMap.value = indexes
     meshToLocalIndexMap.value = local
@@ -298,11 +408,21 @@ export function useModelMode() {
 
   function syncChangedModels(changes: ReadonlyMap<string, AppItem | null>) {
     const layer = furnitureRender.value!
+    const splineMeshes = layer.getSplineMeshes?.()
     const affected = new Set<number>()
+    const affectedSplines = new Set<string>()
     for (const [id, item] of changes) {
       const old = previous.get(id)
       if (old) affected.add(old.gameId)
       if (item) affected.add(item.gameId)
+      if (
+        (old && isSlidePathItem(old)) ||
+        (item && isSlidePathItem(item)) ||
+        meshMap.value.has(splineMeshKey(id)) ||
+        splineMeshes?.has(id)
+      ) {
+        affectedSplines.add(id)
+      }
       const index = idToIndexMap.value.get(id)
       if (!item && index !== undefined) {
         const last = indexToIdMap.value.size - 1
@@ -342,6 +462,9 @@ export function useModelMode() {
       meshMap.value.set(key, mesh)
       meshToLocalIndexMap.value.set(mesh, local)
     }
+    for (const id of affectedSplines) {
+      syncSplineMeshMapping(layer, id)
+    }
   }
 
   // Remove only obsolete instances before asynchronous preparation. Existing batches stay visible.
@@ -353,14 +476,12 @@ export function useModelMode() {
       return
     }
     const desired = new Set(items.map((item) => item.internalId))
-    const removed: string[] = []
-    for (const assetId of layer.batches.keys()) {
-      for (const id of layer.getBatchInstances(assetId)) if (!desired.has(id)) removed.push(id)
-    }
+    const removed = collectLayerInstanceIds(layer).filter((id) => !desired.has(id))
     projectionDirty = true
     const removesFallback = [...internalIdToMeshInfo.value].some(
       ([id, info]) =>
-        info.meshKey === MODEL_FALLBACK_MESH_KEY && (!desired.has(id) || !!layer.getInstance(id))
+        info.meshKey === MODEL_FALLBACK_MESH_KEY &&
+        (!desired.has(id) || hasLayerInstance(layer, id))
     )
     // Pure expansion needs no matrix rewrite or remapping of the retained projection.
     if (!removed.length && !removesFallback) return
@@ -370,7 +491,7 @@ export function useModelMode() {
     for (const [id, info] of internalIdToMeshInfo.value) {
       if (info.meshKey !== MODEL_FALLBACK_MESH_KEY) continue
       fallbackIndices.set(info.localIndex, id)
-      if (desired.has(id) && !layer.getInstance(id)) desiredFallback.add(id)
+      if (desired.has(id) && !hasLayerInstance(layer, id)) desiredFallback.add(id)
     }
     const fallback = fallbackMesh.value
       ? [...retainInstances(fallbackMesh.value, fallbackIndices, desiredFallback).values()].map(
@@ -379,7 +500,7 @@ export function useModelMode() {
       : []
     if (fallbackMesh.value) fallbackMesh.value.visible = fallbackMesh.value.count > 0
     const retained = items.filter(
-      (item) => layer.getInstance(item.internalId) || desiredFallback.has(item.internalId)
+      (item) => hasLayerInstance(layer, item.internalId) || desiredFallback.has(item.internalId)
     )
     syncMappings(retained, fallback)
     const visible = new Set(retained.map((item) => item.internalId))
@@ -467,7 +588,7 @@ export function useModelMode() {
           ([id, item]) =>
             item &&
             previous.get(id)?.gameId === item.gameId &&
-            (Boolean(layer.getInstance(id)) ||
+            (hasLayerInstance(layer, id) ||
               internalIdToMeshInfo.value.get(id)?.meshKey === MODEL_FALLBACK_MESH_KEY)
         )
       ) {
@@ -475,6 +596,7 @@ export function useModelMode() {
         const matrices = []
         const dyes = []
         const lampStates: Array<{ id: string; item: AppItem; state: number | undefined }> = []
+        const splineUpdates: Array<{ id: string; item: AppItem }> = []
         let fallbackMatricesDirty = false
         let anyTransformChanged = false
         changedItems = []
@@ -482,9 +604,13 @@ export function useModelMode() {
           if (!item) continue
           const prev = previous.get(id)
           changedItems.push(item)
-          const hasLayerInstance = Boolean(layer.getInstance(id))
-          if (hasLayerInstance) {
-            if (!sameItemTransform(prev, item)) {
+          const hasInstance = hasLayerInstance(layer, id)
+          if (hasInstance) {
+            const splinePointsChanged = isSlidePathItem(item) && !sameSlidePathPoints(prev, item)
+            if (splinePointsChanged) {
+              anyTransformChanged = true
+              splineUpdates.push({ id, item })
+            } else if (!sameItemTransform(prev, item)) {
               anyTransformChanged = true
               const nextMatrix = matrixFor(item, true)
               const appliedPreview = lastPreviewMatrices.get(id)
@@ -527,6 +653,22 @@ export function useModelMode() {
         lastPreviewMatrices.clear()
         if (matrices.length > 0) layer.updateMatrices(matrices)
         if (dyes.length > 0) layer.updateDyes(dyes)
+        if (splineUpdates.length > 0) {
+          if (typeof layer.updateSplinePoints === 'function') {
+            for (const { id, item } of splineUpdates) {
+              applySplinePoints(layer, id, item)
+            }
+          } else {
+            await layer.upsert(
+              splineUpdates.map(({ item }) => buildRenderInstance(layer, item)),
+              { signal }
+            )
+            if (stale()) return false
+            for (const { id } of splineUpdates) {
+              syncSplineMeshMapping(layer, id)
+            }
+          }
+        }
         if (lampStates.length > 0) {
           const lampLayer = layer as LampCapableFurnitureLayer
           if (typeof lampLayer.setInstanceState === 'function') {
@@ -550,7 +692,8 @@ export function useModelMode() {
         renderWasCapped = isCapped
         structureChanged = projectionDirty
         matricesChanged = anyTransformChanged
-        matricesApplied = matrices.length > 0 || fallbackMatricesDirty
+        matricesApplied = matrices.length > 0 || fallbackMatricesDirty || splineUpdates.length > 0
+        splineChanged = splineUpdates.length > 0
         projectionDirty = false
         endPhase('model.rebuild.incremental', incStart)
         endPhase('model.rebuild.total', rebuildStart)
@@ -563,7 +706,7 @@ export function useModelMode() {
         changes &&
         [...changes].every(
           ([id, item]) =>
-            (!previous.has(id) || !!layer.getInstance(id)) &&
+            (!previous.has(id) || hasLayerInstance(layer, id)) &&
             (!item || (!!layer.getConfig(item.gameId) && !failedAssets.has(item.gameId)))
         )
       ) {
@@ -608,6 +751,7 @@ export function useModelMode() {
           structureChanged = true
           matricesChanged = true
           matricesApplied = true
+          splineChanged = false
           projectionDirty = false
           if (session !== undefined) loadingStore.finishLoading(session)
           endPhase('model.rebuild.total', rebuildStart)
@@ -621,11 +765,13 @@ export function useModelMode() {
       structureChanged = true
       matricesChanged = true
       matricesApplied = true
+      splineChanged = false
       let models = items.filter((item) => layer.getConfig(item.gameId))
       const fallback = items.filter((item) => !layer.getConfig(item.gameId))
       // A cancelled build may have changed layer slots without publishing its snapshot.
       const changed = models.filter(
-        (item) => previous.get(item.internalId) !== item || !layer.getInstance(item.internalId)
+        (item) =>
+          previous.get(item.internalId) !== item || !hasLayerInstance(layer, item.internalId)
       )
       const tierChange = current === scheme && key !== profile
       const replace = current !== scheme
@@ -681,20 +827,10 @@ export function useModelMode() {
           reportProgress()
         },
       }
-      const collectLayerInstanceIds = () => {
-        const ids: string[] = []
-        for (const assetId of layer.batches.keys()) {
-          const batch = layer.getBatchInstances(assetId)
-          // Remove from the tail to avoid copying slots in a discarded batch.
-          for (let i = batch.length - 1; i >= 0; i--) ids.push(batch[i]!)
-        }
-        return ids
-      }
-
       // The old scheme is hidden. Remove its instances without discarding
       // same-tier assets/programs, so preloading and replacement share one store.
       if (replace) {
-        const ids = collectLayerInstanceIds()
+        const ids = collectLayerInstanceIds(layer)
         if (ids.length) layer.remove(ids)
       }
       if (stale()) return false
@@ -707,7 +843,7 @@ export function useModelMode() {
           // A single missing asset in the target tier fails setTiers() atomically.
           // Clear live instances, switch the empty layer tier, and retry per-asset with fallback.
           console.warn('[ModelMode] Tier switch failed; retrying per-asset with fallback', error)
-          const ids = collectLayerInstanceIds()
+          const ids = collectLayerInstanceIds(layer)
           if (ids.length) layer.remove(ids)
           await layer.setTiers(selection, { signal })
           if (stale()) return false
@@ -716,7 +852,7 @@ export function useModelMode() {
       }
       const fullReplace = replace || tierFallback
       if (fullReplace) {
-        failedAssets.clear()
+        clearAllFailedAssets()
         lastPreviewMatrices.clear()
       }
       const rawLoadAssetIds = tierFallback
@@ -761,11 +897,11 @@ export function useModelMode() {
                     reportProgress()
                   },
                 })
-                failedAssets.delete(id)
+                clearAssetFailed(id)
                 loadedIds.add(id)
               } catch (error) {
                 if (stale()) return
-                failedAssets.add(id)
+                markAssetFailed(id)
                 console.warn(`[ModelMode] Asset ${id} failed; using fallback`, error)
               } finally {
                 if (!loaded) loadedAssets++
@@ -778,12 +914,12 @@ export function useModelMode() {
         return loadedIds
       }
 
-      const toRenderInstance = (item: AppItem): LampFurnitureInstance =>
+      const toRenderInstance = (item: AppItem): FurnitureInstance =>
         buildRenderInstance(layer, item)
 
       let uncachedCount = 0
       for (let i = 0; i < loadAssetIds.length; i++) {
-        if (layer.getModelBounds(loadAssetIds[i]!) === undefined) uncachedCount++
+        if (layer.getModelBounds(loadAssetIds[i]!) == null) uncachedCount++
       }
       const useProgressiveStream = fullReplace && uncachedCount > PROGRESSIVE_STREAM_ASSET_THRESHOLD
 
@@ -803,7 +939,9 @@ export function useModelMode() {
 
         const initialPlaceholders = [
           ...baseFallback,
-          ...models.filter((item) => unloadedAssetIds.has(item.gameId)),
+          ...models.filter(
+            (item) => unloadedAssetIds.has(item.gameId) && !shouldRenderAsSlidePath(item)
+          ),
         ]
         rebuildFallback(initialPlaceholders)
         syncMappings(items, initialPlaceholders)
@@ -858,7 +996,9 @@ export function useModelMode() {
               const remainingPlaceholders = [
                 ...baseFallback,
                 ...models.filter(
-                  (item) => unloadedAssetIds.has(item.gameId) || failedAssets.has(item.gameId)
+                  (item) =>
+                    (unloadedAssetIds.has(item.gameId) && !shouldRenderAsSlidePath(item)) ||
+                    failedAssets.has(item.gameId)
                 ),
               ]
               rebuildFallback(remainingPlaceholders)
@@ -920,12 +1060,12 @@ export function useModelMode() {
                     reportProgress()
                   },
                 })
-                failedAssets.delete(id)
+                clearAssetFailed(id)
                 pendingCommitAssetIds.push(id)
                 maybeScheduleFlush()
               } catch (error) {
                 if (stale()) return
-                failedAssets.add(id)
+                markAssetFailed(id)
                 unloadedAssetIds.delete(id)
                 console.warn(`[ModelMode] Asset ${id} failed; using fallback`, error)
               } finally {
@@ -992,14 +1132,7 @@ export function useModelMode() {
         endPhase('model.layer.replaceAll', replaceStart)
       } else {
         const ids = new Set(models.map((item) => item.internalId))
-        const removed: string[] = []
-        for (const assetId of layer.batches.keys()) {
-          for (const id of layer.getBatchInstances(assetId)) {
-            if (!ids.has(id)) {
-              removed.push(id)
-            }
-          }
-        }
+        const removed = collectLayerInstanceIds(layer).filter((id) => !ids.has(id))
         layer.remove(removed)
         if (renderItems.length) {
           const upsertStart = beginPhase('model.layer.upsert')
@@ -1058,19 +1191,22 @@ export function useModelMode() {
   }
 
   function clearScene() {
+    hideInstances()
     previous.clear()
-    lastPreviewMatrices.clear()
     projectionDirty = false
     renderScope = undefined
     renderWasCapped = false
     scheme = null
-    hideInstances()
   }
 
   // Hide a render projection without discarding its asset cache or committed snapshot.
   function hideInstances() {
+    if (activeSlidePathPreviewId !== null) {
+      clearSlidePathPreview()
+    }
     cancelPending()
     lastPreviewMatrices.clear()
+    activeSlidePathPreviewId = null
     setVisible(false)
     if (fallbackMesh.value) {
       fallbackMesh.value.count = 0
@@ -1081,6 +1217,40 @@ export function useModelMode() {
     idToIndexMap.value = new Map()
     meshToLocalIndexMap.value = new Map()
     internalIdToMeshInfo.value = new Map()
+  }
+
+  function previewSlidePathPoint(itemId: string, pointIndex: number, worldPoint: Vector3): boolean {
+    const layer = furnitureRender.value
+    if (!layer || !layer.getConfig(SLIDE_PATH_GAME_ID) || failedAssets.has(SLIDE_PATH_GAME_ID)) {
+      return false
+    }
+
+    const baseItem = editorStore.itemsMap.get(itemId) ?? previous.get(itemId)
+    if (!baseItem || !isSlidePathItem(baseItem)) return false
+
+    const nextItem = withSlidePathWorldPoint(baseItem, pointIndex, worldPoint)
+    if (!nextItem || !applySplinePoints(layer, itemId, nextItem)) return false
+
+    activeSlidePathPreviewId = itemId
+    invalidateScene({ shadows: true })
+    return true
+  }
+
+  function clearSlidePathPreview(): string | null {
+    const itemId = activeSlidePathPreviewId
+    if (!itemId) return null
+    activeSlidePathPreviewId = null
+
+    const layer = furnitureRender.value
+    if (!layer) return null
+
+    const committedItem = editorStore.itemsMap.get(itemId) ?? previous.get(itemId)
+    if (!committedItem || !isSlidePathItem(committedItem)) return null
+
+    if (!applySplinePoints(layer, itemId, committedItem)) return null
+
+    invalidateScene({ shadows: true })
+    return itemId
   }
 
   function setVisible(visible: boolean) {
@@ -1107,6 +1277,8 @@ export function useModelMode() {
     meshToLocalIndexMap,
     internalIdToMeshInfo,
     fallbackMesh,
+    getLayer: () => furnitureRender.value,
+    isSlidePathAssetFailed: slidePathAssetFailed,
     get structureChanged() {
       return structureChanged
     },
@@ -1115,6 +1287,9 @@ export function useModelMode() {
     },
     get matricesApplied() {
       return matricesApplied
+    },
+    get splineChanged() {
+      return splineChanged
     },
     get changedItems() {
       return changedItems
@@ -1125,6 +1300,8 @@ export function useModelMode() {
     hideInstances,
     cancelPending,
     setVisible,
+    previewSlidePathPoint,
+    clearSlidePathPreview,
     updateMatrices(values: Map<string, Matrix4>) {
       const root = furnitureRender.value?.root
       if (!root) return

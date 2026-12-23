@@ -19,6 +19,7 @@ import { useEditorSelectionAction } from './useEditorSelectionAction'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { reconcileSlidePathTempInfo } from '@/lib/geometry/slidePath'
 import type { AppItem } from '@/types/editor'
 import type { InteractionAdapter } from '@/composables/renderer/types'
 
@@ -388,6 +389,7 @@ export function useThreeSelection(
         if (!furniture.rotationAllowed.z) newRotation.z = 0
       }
     }
+    const nextTempInfo = reconcileSlidePathTempInfo(item.gameId, newGameId, item.extra.TempInfo)
     return {
       ...item,
       gameId: newGameId,
@@ -397,6 +399,7 @@ export function useThreeSelection(
         ...item.extra,
         Scale: newScale,
         ColorMap: { '0': 0 },
+        ...(nextTempInfo !== item.extra.TempInfo ? { TempInfo: nextTempInfo } : {}),
       },
     }
   }

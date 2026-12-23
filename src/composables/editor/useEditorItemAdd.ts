@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useEditorStore } from '@/stores/editorStore'
 import { useEditorHistory } from './useEditorHistory'
+import { createDefaultSlidePathPoints, SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import type { AppItem } from '@/types/editor'
 import type { FurnitureCombinationColorPreset, FurnitureCombinationMember } from '@/types/furniture'
 
@@ -43,7 +44,7 @@ export function createPlacedItem(
     extra: {
       Scale: fields.scale ?? { X: 1, Y: 1, Z: 1 },
       AttachID: 0,
-      TempInfo: {},
+      TempInfo: gameId === SLIDE_PATH_GAME_ID ? { points: createDefaultSlidePathPoints() } : {},
       ColorMap: fields.colorMap ?? { '0': 0 },
     },
   }

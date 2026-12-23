@@ -1,4 +1,4 @@
-import { computed, ref, watchEffect, markRaw, watch, onUnmounted, type Ref } from 'vue'
+import { computed, ref, shallowRef, watchEffect, markRaw, watch, onUnmounted, type Ref } from 'vue'
 import { useInputStore } from '@/stores/inputStore'
 import {
   Object3D,
@@ -23,9 +23,12 @@ import {
   resolveDisplayGeometryInfo,
 } from '@/lib/transform/scaleRenderCompensation'
 import {
+  areSlidePathPointsEqual,
+  getSlidePathPoints,
   getSlidePathWorldPoint,
   isSlidePathItem,
   withSlidePathWorldPoint,
+  type SlidePathPoint,
 } from '@/lib/geometry/slidePath'
 import { useEditorManipulation } from '@/composables/editor/useEditorManipulation'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
@@ -94,13 +97,15 @@ export function useThreeTransformGizmo(
   let activeDragSchemeId: string | null = null
   // 拖拽开始时记录的节点世界坐标，用于判断是否有实际移动
   const slidePathPointStartPosition = markRaw(new Vector3())
-  // mouseDown 时缓存当前编辑的节点信息，整个拖拽周期内复用，避免 mouseMove 高频查询
-  let cachedSlidePathPoint: {
+  interface CachedSlidePathDrag {
     item: AppItem
     itemId: string
     pointIndex: number
     worldPoint: Vector3
-  } | null = null
+    committedPoints: SlidePathPoint[]
+  }
+  // mouseDown 时缓存当前编辑的节点信息，整个拖拽周期内复用，避免 mouseMove 高频查询
+  const cachedSlidePathPoint = shallowRef<CachedSlidePathDrag | null>(null)
 
   const scratchDeltaMatrix = markRaw(new Matrix4())
   const scratchInverseStartMatrix = markRaw(new Matrix4())
@@ -150,8 +155,15 @@ export function useThreeTransformGizmo(
   const isSnapTemporarilyDisabled = () => input.active('transform.disableSnap')
 
   function getEffectiveGizmoRotation(): { x: number; y: number; z: number } {
-    // 飞花道节点编辑强制使用 local 空间，不应用工作坐标系旋转
-    if (isSlidePathPointTransformActive()) return { x: 0, y: 0, z: 0 }
+    // 飞花道节点编辑强制使用飞花道自身 local 空间，不应用工作坐标系旋转
+    const activePointTarget = cachedSlidePathPoint.value ?? getActiveSlidePathPointTarget()
+    if (activePointTarget) {
+      return matrixTransform.dataRotationToVisual({
+        x: activePointTarget.item.rotation.x,
+        y: activePointTarget.item.rotation.y,
+        z: activePointTarget.item.rotation.z,
+      })
+    }
 
     const scheme = editorStore.activeScheme
     if (!scheme) return { x: 0, y: 0, z: 0 }
@@ -221,7 +233,40 @@ export function useThreeTransformGizmo(
   }
 
   function isSlidePathPointTransformActive(): boolean {
-    return cachedSlidePathPoint !== null || getActiveSlidePathPointTarget() !== null
+    return cachedSlidePathPoint.value !== null || getActiveSlidePathPointTarget() !== null
+  }
+
+  function isActiveSplineDragValid(drag: CachedSlidePathDrag): boolean {
+    if (editorStore.activeSchemeId !== activeDragSchemeId) return false
+    const activePoint = uiStore.activeSlidePathPoint
+    if (
+      !activePoint ||
+      activePoint.itemId !== drag.itemId ||
+      activePoint.pointIndex !== drag.pointIndex
+    ) {
+      return false
+    }
+    const selectedIds = editorStore.activeScheme?.selectedItemIds.value
+    if (!selectedIds?.has(drag.itemId)) return false
+    if (!editorStore.isItemEditable(drag.itemId)) return false
+
+    const currentItem = editorStore.itemsMap.get(drag.itemId)
+    if (!currentItem || !isSlidePathItem(currentItem)) return false
+    if (!getSlidePathWorldPoint(currentItem, drag.pointIndex)) return false
+    if (
+      currentItem.x !== drag.item.x ||
+      currentItem.y !== drag.item.y ||
+      currentItem.z !== drag.item.z ||
+      currentItem.rotation.x !== drag.item.rotation.x ||
+      currentItem.rotation.y !== drag.item.rotation.y ||
+      currentItem.rotation.z !== drag.item.rotation.z ||
+      currentItem.extra.Scale?.X !== drag.item.extra.Scale?.X ||
+      currentItem.extra.Scale?.Y !== drag.item.extra.Scale?.Y ||
+      currentItem.extra.Scale?.Z !== drag.item.extra.Scale?.Z
+    ) {
+      return false
+    }
+    return areSlidePathPointsEqual(drag.committedPoints, getSlidePathPoints(currentItem))
   }
 
   /**
@@ -304,8 +349,8 @@ export function useThreeTransformGizmo(
 
   const transformSpace = computed<'local' | 'world'>(() => 'local')
 
-  // 选区变化或方案切换时，如果当前编辑的节点不再有效则自动清除
-  // 飞花道节点只支持 translate，切换到其他模式时强制回退
+  // 选区变化或方案切换时，如果当前编辑的节点不再有效则自动清除；
+  // 激活新节点时若不在 translate 模式则自动切回 translate。
   watch(
     [
       () => uiStore.activeSlidePathPoint,
@@ -313,8 +358,7 @@ export function useThreeTransformGizmo(
       () => editorStore.activeSchemeId,
       () => editorStore.sceneVersion,
     ],
-    () => {
-      const activePoint = uiStore.activeSlidePathPoint
+    ([activePoint], prev) => {
       if (!activePoint) return
 
       const selectedIds = editorStore.activeScheme?.selectedItemIds.value
@@ -322,40 +366,51 @@ export function useThreeTransformGizmo(
 
       if (!isActiveItemSelected || !getActiveSlidePathPointTarget()) {
         uiStore.setActiveSlidePathPoint(null)
-      } else if (editorStore.gizmoMode !== 'translate') {
+      } else if (activePoint !== prev?.[0] && editorStore.gizmoMode !== 'translate') {
         editorStore.gizmoMode = 'translate'
       }
     },
     { immediate: true }
   )
 
-  // 非拖拽状态下，将 Gizmo pivot 定位到当前编辑的节点世界坐标
+  // 节点编辑期间切换到 rotate/scale/null 时退出单节点编辑，改为操作整条飞花道
+  watch(
+    [() => editorStore.gizmoMode, isTransformDragging],
+    ([mode, dragging]) => {
+      if (mode === 'translate') return
+      if (cachedSlidePathPoint.value !== null) {
+        cancelTransform()
+        uiStore.setActiveSlidePathPoint(null)
+      } else if (!dragging && uiStore.activeSlidePathPoint) {
+        uiStore.setActiveSlidePathPoint(null)
+      }
+    },
+    { flush: 'sync' }
+  )
+
+  // 非拖拽状态下，将 Gizmo pivot 定位到当前编辑的节点或选中物品旋转中心
   watchEffect(() => {
     if (isTransformDragging.value) {
       return
     }
 
-    const activeSlidePathPoint = getActiveSlidePathPointTarget()
     const pivot = pivotRef.value
-    if (activeSlidePathPoint && pivot) {
-      // 节点编辑只支持 translate，阻止切换到其他模式
-      if (editorStore.gizmoMode !== 'translate') {
-        editorStore.gizmoMode = 'translate'
-      }
-      pivot.position.copy(activeSlidePathPoint.worldPoint)
-      pivot.quaternion.identity()
+    if (!pivot) {
       return
     }
 
-    const center = getRotationCenter()
-
-    if (!center || !pivot) {
-      return
+    const activeSlidePathPoint = getActiveSlidePathPointTarget()
+    if (activeSlidePathPoint) {
+      pivot.position.copy(activeSlidePathPoint.worldPoint)
+    } else {
+      const center = getRotationCenter()
+      if (!center) {
+        return
+      }
+      pivot.position.set(center.x, -center.y, center.z)
     }
 
     pivot.scale.set(1, 1, 1)
-    pivot.position.set(center.x, -center.y, center.z)
-
     const effectiveRotation = getEffectiveGizmoRotation()
     scratchRotationEuler.set(
       (effectiveRotation.x * Math.PI) / 180,
@@ -405,9 +460,15 @@ export function useThreeTransformGizmo(
     hasStartedTransform.value = false
     activeDragSchemeId = editorStore.activeSchemeId
 
-    // 飞花道节点拖拽：只记录起始位置，不走常规物品的矩阵快照流程
-    cachedSlidePathPoint = getActiveSlidePathPointTarget()
-    if (cachedSlidePathPoint) {
+    // 飞花道节点拖拽：只记录起始位置和已提交点位快照，不走常规物品的矩阵快照流程
+    const targetSlidePathPoint = getActiveSlidePathPointTarget()
+    cachedSlidePathPoint.value = targetSlidePathPoint
+      ? {
+          ...targetSlidePathPoint,
+          committedPoints: getSlidePathPoints(targetSlidePathPoint.item),
+        }
+      : null
+    if (cachedSlidePathPoint.value) {
       activeGizmoMode = 'translate'
       dragCopyPending.value = false
       dragCopyExecuted.value = false
@@ -417,7 +478,7 @@ export function useThreeTransformGizmo(
       pivot.updateMatrixWorld(true)
       gizmoStartMatrix.copy(pivot.matrixWorld)
       gizmoStartPosition.setFromMatrixPosition(pivot.matrixWorld)
-      slidePathPointStartPosition.copy(cachedSlidePathPoint.worldPoint)
+      slidePathPointStartPosition.copy(cachedSlidePathPoint.value.worldPoint)
       setOrbitControlsEnabled(false)
       return
     }
@@ -510,7 +571,7 @@ export function useThreeTransformGizmo(
     // 清除缩放快照和预览，防止下一次拖拽复用旧选区。
     scaleStartItems.value = []
     lastScalePreviewItems.value = null
-    cachedSlidePathPoint = null
+    cachedSlidePathPoint.value = null
     // TransformControls 会直接改写 Pivot.scale，结束时必须恢复单位缩放。
     pivotRef.value?.scale.set(1, 1, 1)
 
@@ -531,7 +592,7 @@ export function useThreeTransformGizmo(
     const controls =
       transformRef?.value?.instance || transformRef?.value?.value || transformRef?.value
     if (controls?.dragging && typeof controls.pointerUp === 'function') {
-      controls.pointerUp(null)
+      controls.pointerUp({ x: 0, y: 0, button: 0 } as never)
     }
   }
 
@@ -570,6 +631,25 @@ export function useThreeTransformGizmo(
         )
       }
       endTransform()
+    },
+    { flush: 'sync' }
+  )
+
+  // 节点拖拽中若撤销、取消选中或编辑目标变化，立即中止拖拽并恢复预览，避免松手提交过期坐标。
+  watch(
+    [
+      () => uiStore.activeSlidePathPoint,
+      () => editorStore.selectionVersion,
+      () => editorStore.activeScheme?.selectedItemIds.value,
+      () => editorStore.sceneVersion,
+      () => editorStore.activeSchemeId,
+    ],
+    () => {
+      const drag = cachedSlidePathPoint.value
+      if (!isTransformDragging.value || !drag) return
+      if (!isActiveSplineDragValid(drag)) {
+        cancelTransform()
+      }
     },
     { flush: 'sync' }
   )
@@ -681,7 +761,12 @@ export function useThreeTransformGizmo(
     const pivot = pivotRef.value
     if (!pivot) return
 
-    if (cachedSlidePathPoint) {
+    const activeSlidePathDrag = cachedSlidePathPoint.value
+    if (activeSlidePathDrag) {
+      if (!isActiveSplineDragValid(activeSlidePathDrag)) {
+        cancelTransform()
+        return
+      }
       // 飞花道节点拖拽：直接从 pivot 位置取世界坐标，通知 renderer 实时预览
       pivot.updateMatrixWorld(true)
       const worldPoint = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
@@ -689,8 +774,8 @@ export function useThreeTransformGizmo(
         hasStartedTransform.value = true
       }
       slidePathBridge?.previewPoint(
-        cachedSlidePathPoint.itemId,
-        cachedSlidePathPoint.pointIndex,
+        activeSlidePathDrag.itemId,
+        activeSlidePathDrag.pointIndex,
         worldPoint
       )
       return
@@ -954,6 +1039,11 @@ export function useThreeTransformGizmo(
       endTransform()
       return
     }
+    const pendingSlidePathDrag = cachedSlidePathPoint.value
+    if (pendingSlidePathDrag && !isActiveSplineDragValid(pendingSlidePathDrag)) {
+      cancelTransform()
+      return
+    }
     if (hasQueuedChange) {
       const nextEvent = queuedChangeEvent
       cancelQueuedChange()
@@ -961,31 +1051,39 @@ export function useThreeTransformGizmo(
     } else {
       cancelQueuedChange()
     }
-    if (cachedSlidePathPoint) {
+    const activeSlidePathDrag = cachedSlidePathPoint.value
+    if (activeSlidePathDrag) {
+      if (!isActiveSplineDragValid(activeSlidePathDrag)) {
+        cancelTransform()
+        return
+      }
       // 无实际移动则直接结束，不记录 transaction
       if (!hasStartedTransform.value) {
         endTransform()
         return
       }
 
+      // 先清除拖拽缓存，避免本次提交触发 sync watcher 误判为外部撤销而调用 cancelTransform
+      cachedSlidePathPoint.value = null
+
       const pivot = pivotRef.value
       if (pivot) {
         pivot.updateMatrixWorld(true)
         const worldPoint = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
         slidePathBridge?.previewPoint(
-          cachedSlidePathPoint.itemId,
-          cachedSlidePathPoint.pointIndex,
+          activeSlidePathDrag.itemId,
+          activeSlidePathDrag.pointIndex,
           worldPoint
         )
 
         const scheme = editorStore.activeScheme
-        if (scheme && editorStore.isItemEditable(cachedSlidePathPoint.itemId)) {
+        if (scheme && editorStore.isItemEditable(activeSlidePathDrag.itemId)) {
           const targetIndex = scheme.items.value.findIndex(
-            (item) => item.internalId === cachedSlidePathPoint!.itemId
+            (item) => item.internalId === activeSlidePathDrag.itemId
           )
           const currentItem = targetIndex === -1 ? null : scheme.items.value[targetIndex]!
           const nextItem = currentItem
-            ? withSlidePathWorldPoint(currentItem, cachedSlidePathPoint.pointIndex, worldPoint)
+            ? withSlidePathWorldPoint(currentItem, activeSlidePathDrag.pointIndex, worldPoint)
             : null
 
           // 取整后节点坐标未变化时跳过提交，避免产生空撤销事务

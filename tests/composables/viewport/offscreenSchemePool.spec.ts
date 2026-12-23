@@ -20,6 +20,7 @@ import type {
 import type { AnalysisRenderSnapshot } from '@/lib/sceneAnalysis/images'
 import { createOffscreenSchemePool } from '@/composables/viewport/offscreenSchemePool'
 import { frameAnalysisCamera } from '@/composables/viewport/sceneCapture'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import { makeAppItem } from '../../fixtures/item'
 
 import { captureTime, sceneEnvironment } from '../../fixtures/sceneEnvironment'
@@ -549,5 +550,382 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
       signal: task.signal,
     })
     pool.dispose()
+  })
+
+  it('forwards splinePoints on slide-path items, diffs TempInfo.points via updateSplinePoints/upsert fallback, and skips schematic fallback when native spline is present', async () => {
+    const fakeLayer = createFakeOffscreenLayer('bg-spline')
+    const splineMesh = new InstancedMesh(new BoxGeometry(10, 10, 10), new MeshBasicMaterial(), 1)
+    splineMesh.count = 1
+    const splineMeshes = new Map<string, InstancedMesh>([['slide-1', splineMesh]])
+    const updateSplinePoints = vi.fn(() => true)
+    Object.assign(fakeLayer.layer, {
+      updateSplinePoints,
+      getSplineMeshes: () => splineMeshes,
+    })
+
+    const capturedRequests: WebGpuOffscreenRenderRequest[] = []
+    const renderOffscreenFrame = vi.fn(async (req: WebGpuOffscreenRenderRequest) => {
+      capturedRequests.push(req)
+      return {
+        width: req.width,
+        height: req.height,
+        data: new Uint8ClampedArray(req.width * req.height * 4).fill(200),
+      }
+    })
+
+    const pool = createOffscreenSchemePool({
+      getForegroundLayer: () => ({ getModelBounds: () => null }) as unknown as FurnitureLayer,
+      getRenderContext: () => ({}) as RenderContext,
+      getWebGpuBridge: () => ({
+        isActive: () => true,
+        renderOffscreenFrame,
+      }),
+      createLayer: () => fakeLayer.layer,
+      frameCamera: (corners, settings, aspect, bounds) =>
+        frameAnalysisCamera(corners, settings, aspect, bounds),
+    })
+
+    const signal = new AbortController().signal
+    const slideV1 = makeAppItem({
+      internalId: 'slide-1',
+      gameId: SLIDE_PATH_GAME_ID,
+      extra: {
+        Scale: { X: 1, Y: 1, Z: 1 },
+        AttachID: 0,
+        TempInfo: {
+          points: [
+            [0, 0, 0],
+            [0, 400, 0],
+          ],
+        },
+      },
+    })
+
+    // 1. Initial replaceAll forwards splinePoints for SLIDE_PATH_GAME_ID.
+    const lease1 = await pool.acquireSyncedLayer('bg-spline', [slideV1], signal)
+    lease1.release()
+    expect(fakeLayer.replaceAll).toHaveBeenCalledTimes(1)
+    expect(fakeLayer.replaceAll).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          id: 'slide-1',
+          assetId: SLIDE_PATH_GAME_ID,
+          splinePoints: [
+            [0, 0, 0],
+            [0, 400, 0],
+          ],
+        }),
+      ],
+      { signal }
+    )
+
+    // 2. Re-syncing identical points is a no-op.
+    const leaseSame = await pool.acquireSyncedLayer('bg-spline', [slideV1], signal)
+    leaseSame.release()
+    expect(updateSplinePoints).not.toHaveBeenCalled()
+    expect(fakeLayer.upsert).not.toHaveBeenCalled()
+
+    // 3. Editing TempInfo.points re-syncs incrementally via updateSplinePoints.
+    const slideV2 = {
+      ...slideV1,
+      extra: {
+        ...slideV1.extra,
+        TempInfo: {
+          points: [
+            [0, 0, 0],
+            [0, 600, 100],
+          ],
+        },
+      },
+    }
+    const lease2 = await pool.acquireSyncedLayer('bg-spline', [slideV2], signal)
+    lease2.release()
+    expect(updateSplinePoints).toHaveBeenCalledTimes(1)
+    expect(updateSplinePoints).toHaveBeenCalledWith(
+      'slide-1',
+      [
+        [0, 0, 0],
+        [0, 600, 100],
+      ],
+      expect.any(Matrix4)
+    )
+
+    // 4. WebGPU offscreen render renders native spline via layer.root without duplicate schematic segments.
+    const snapshot: AnalysisRenderSnapshot = {
+      snapshotId: 'snap-spline',
+      items: [
+        {
+          itemId: 'slide-1',
+          gameId: SLIDE_PATH_GAME_ID,
+          worldMatrix: new Matrix4().toArray(),
+          points: [
+            { x: 0, y: 0, z: 0 },
+            { x: 600, y: 0, z: 100 },
+          ],
+          bounds: {
+            source: 'slide-path',
+            min: { x: -100, y: -100, z: -100 },
+            max: { x: 700, y: 100, z: 200 },
+          },
+        },
+      ],
+    }
+    const environment = { ...sceneEnvironment(), grassEnabled: false }
+    const out = await pool.renderWebGpuOffscreen(
+      snapshot,
+      {
+        schemeId: 'bg-spline',
+        schemeItems: [slideV2],
+        itemIds: ['slide-1'],
+        width: 128,
+        height: 128,
+      },
+      { signal, assertCurrent: () => {} },
+      environment
+    )
+    expect(out?.details).toMatchObject({
+      renderedItemIds: ['slide-1'],
+      missingItemIds: [],
+      slidePaths: 'native',
+    })
+    expect(capturedRequests[0]!.roots).toEqual([fakeLayer.layer.root])
+
+    // 5. Fallback when updateSplinePoints is absent: editing TempInfo.points re-syncs via upsert.
+    delete (fakeLayer.layer as { updateSplinePoints?: unknown }).updateSplinePoints
+    const slideV3 = {
+      ...slideV2,
+      extra: {
+        ...slideV2.extra,
+        TempInfo: {
+          points: [
+            [0, 0, 0],
+            [0, 900, 150],
+          ],
+        },
+      },
+    }
+    const lease3 = await pool.acquireSyncedLayer('bg-spline', [slideV3], signal)
+    lease3.release()
+    expect(fakeLayer.upsert).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          id: 'slide-1',
+          splinePoints: [
+            [0, 0, 0],
+            [0, 900, 150],
+          ],
+        }),
+      ],
+      { signal }
+    )
+
+    splineMesh.geometry.dispose()
+    ;(splineMesh.material as MeshBasicMaterial).dispose()
+    splineMesh.dispose()
+    pool.dispose()
+  })
+
+  it('rejects zero-count degenerate spline meshes and isolates slide-path preload failures to schematic fallback', async () => {
+    const fakeLayer = createFakeOffscreenLayer('bg-spline-fallback')
+    const emptyRoadMesh = new InstancedMesh(new BoxGeometry(10, 10, 10), new MeshBasicMaterial(), 1)
+    emptyRoadMesh.count = 0
+    const splineMeshes = new Map<string, InstancedMesh>([['slide-degenerate', emptyRoadMesh]])
+    const origGetInstance = fakeLayer.layer.getInstance.bind(fakeLayer.layer)
+    Object.assign(fakeLayer.layer, {
+      getSplineMeshes: () => splineMeshes,
+      // Mirror real FurnitureLayer.getInstance returning zero-count roadMesh for degenerate splines.
+      getInstance: (id: string) =>
+        id === 'slide-degenerate' ? { mesh: emptyRoadMesh, index: 0 } : origGetInstance(id),
+    })
+
+    const capturedRequests: WebGpuOffscreenRenderRequest[] = []
+    const renderOffscreenFrame = vi.fn(async (req: WebGpuOffscreenRenderRequest) => {
+      capturedRequests.push(req)
+      return {
+        width: req.width,
+        height: req.height,
+        data: new Uint8ClampedArray(req.width * req.height * 4).fill(200),
+      }
+    })
+
+    const pool = createOffscreenSchemePool({
+      getForegroundLayer: () => ({ getModelBounds: () => null }) as unknown as FurnitureLayer,
+      getRenderContext: () => ({}) as RenderContext,
+      getWebGpuBridge: () => ({
+        isActive: () => true,
+        renderOffscreenFrame,
+      }),
+      createLayer: () => fakeLayer.layer,
+      frameCamera: (corners, settings, aspect, bounds) =>
+        frameAnalysisCamera(corners, settings, aspect, bounds),
+    })
+
+    const signal = new AbortController().signal
+    const environment = { ...sceneEnvironment(), grassEnabled: false }
+    const chair = makeAppItem({ internalId: 'chair-1', gameId: 101 })
+    const degenerateSlide = makeAppItem({
+      internalId: 'slide-degenerate',
+      gameId: SLIDE_PATH_GAME_ID,
+      extra: {
+        Scale: { X: 1, Y: 1, Z: 1 },
+        AttachID: 0,
+        TempInfo: {
+          points: [
+            [0, 0, 0],
+            [0, 0, 0],
+          ],
+        },
+      },
+    })
+
+    // 1. Degenerate slide path (zero-count splineMesh + coincident points) is reported in missingItemIds.
+    const degenerateSnapshot: AnalysisRenderSnapshot = {
+      snapshotId: 'snap-degenerate',
+      items: [
+        {
+          itemId: 'chair-1',
+          gameId: 101,
+          worldMatrix: new Matrix4().toArray(),
+          bounds: {
+            source: 'model',
+            min: { x: -10, y: -10, z: 0 },
+            max: { x: 10, y: 10, z: 20 },
+          },
+        },
+        {
+          itemId: 'slide-degenerate',
+          gameId: SLIDE_PATH_GAME_ID,
+          worldMatrix: new Matrix4().toArray(),
+          points: [
+            { x: 0, y: 0, z: 0 },
+            { x: 0, y: 0, z: 0 },
+          ],
+          bounds: {
+            source: 'slide-path',
+            min: { x: -100, y: -100, z: -100 },
+            max: { x: 100, y: 100, z: 100 },
+          },
+        },
+      ],
+    }
+
+    const out1 = await pool.renderWebGpuOffscreen(
+      degenerateSnapshot,
+      {
+        schemeId: 'bg-spline-fallback',
+        schemeItems: [chair, degenerateSlide],
+        itemIds: ['chair-1', 'slide-degenerate'],
+        width: 128,
+        height: 128,
+      },
+      { signal, assertCurrent: () => {} },
+      environment
+    )
+    expect(out1?.details).toMatchObject({
+      renderedItemIds: ['chair-1'],
+      missingItemIds: ['slide-degenerate'],
+      slidePaths: 'schematic',
+    })
+
+    // 2. When layer.load fails on a batch containing SLIDE_PATH_GAME_ID, remaining furniture retries
+    //    natively and the valid slide path falls back to schematic segments.
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const failLayer = createFakeOffscreenLayer('bg-spline-load-fail')
+    failLayer.load.mockImplementation(async (assetIds: readonly number[]) => {
+      if (assetIds.includes(SLIDE_PATH_GAME_ID)) {
+        throw new Error('road asset missing')
+      }
+      for (const id of assetIds) {
+        await fakeLayer.load([id])
+      }
+    })
+    const pool2 = createOffscreenSchemePool({
+      getForegroundLayer: () => ({ getModelBounds: () => null }) as unknown as FurnitureLayer,
+      getRenderContext: () => ({}) as RenderContext,
+      getWebGpuBridge: () => ({
+        isActive: () => true,
+        renderOffscreenFrame,
+      }),
+      createLayer: () => failLayer.layer,
+      frameCamera: (corners, settings, aspect, bounds) =>
+        frameAnalysisCamera(corners, settings, aspect, bounds),
+    })
+
+    const validSlide = makeAppItem({
+      internalId: 'slide-ok',
+      gameId: SLIDE_PATH_GAME_ID,
+      extra: {
+        Scale: { X: 1, Y: 1, Z: 1 },
+        AttachID: 0,
+        TempInfo: {
+          points: [
+            [0, 0, 0],
+            [0, 400, 0],
+          ],
+        },
+      },
+    })
+    const fallbackSnapshot: AnalysisRenderSnapshot = {
+      snapshotId: 'snap-load-fail',
+      items: [
+        {
+          itemId: 'chair-1',
+          gameId: 101,
+          worldMatrix: new Matrix4().toArray(),
+          bounds: {
+            source: 'model',
+            min: { x: -10, y: -10, z: 0 },
+            max: { x: 10, y: 10, z: 20 },
+          },
+        },
+        {
+          itemId: 'slide-ok',
+          gameId: SLIDE_PATH_GAME_ID,
+          worldMatrix: new Matrix4().toArray(),
+          points: [
+            { x: 0, y: 0, z: 0 },
+            { x: 400, y: 0, z: 0 },
+          ],
+          bounds: {
+            source: 'slide-path',
+            min: { x: -100, y: -100, z: -100 },
+            max: { x: 500, y: 100, z: 100 },
+          },
+        },
+      ],
+    }
+
+    const out2 = await pool2.renderWebGpuOffscreen(
+      fallbackSnapshot,
+      {
+        schemeId: 'bg-spline-load-fail',
+        schemeItems: [chair, validSlide],
+        itemIds: ['chair-1', 'slide-ok'],
+        width: 128,
+        height: 128,
+      },
+      { signal, assertCurrent: () => {} },
+      environment
+    )
+    expect(failLayer.load).toHaveBeenNthCalledWith(1, [101, SLIDE_PATH_GAME_ID], { signal })
+    expect(failLayer.load).toHaveBeenNthCalledWith(2, [101], { signal })
+    expect(failLayer.replaceAll).toHaveBeenCalledWith(
+      [expect.objectContaining({ id: 'chair-1', assetId: 101 })],
+      { signal }
+    )
+    expect(out2?.details).toMatchObject({
+      renderedItemIds: ['slide-ok', 'chair-1'],
+      missingItemIds: [],
+      slidePaths: 'schematic',
+    })
+    // Both native furniture root and schematic slide-path group are passed to offscreen render.
+    expect(capturedRequests.at(-1)!.roots).toHaveLength(2)
+
+    warnSpy.mockRestore()
+    emptyRoadMesh.geometry.dispose()
+    ;(emptyRoadMesh.material as MeshBasicMaterial).dispose()
+    emptyRoadMesh.dispose()
+    pool.dispose()
+    pool2.dispose()
   })
 })

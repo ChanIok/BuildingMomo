@@ -7,6 +7,7 @@ import {
   useEditorSceneEdit,
   verifySceneEdit,
 } from '@/composables/editor/useEditorSceneEdit'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import { makeAppItem } from '../../fixtures/item'
 
 vi.mock('@/composables/app/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
@@ -399,4 +400,37 @@ it('places, edits, validates and undoes furniture colors and combination color p
   )
   expect(placed.count).toBe(6)
   expect(scheme.items.value.find((i) => i.internalId === win!.internalId)!.extra.Scale.Y).toBe(3)
+})
+
+it('initializes and strips TempInfo.points when editing gameId into or out of SLIDE_PATH_GAME_ID', () => {
+  const { scheme, history, apply } = setup()
+  scheme.items.value[0] = {
+    ...scheme.items.value[0]!,
+    extra: {
+      ...scheme.items.value[0]!.extra,
+      TempInfo: { customFlag: 7 },
+    },
+  }
+
+  apply({ kind: 'edit', items: [{ itemId: 'a', gameId: SLIDE_PATH_GAME_ID }] })
+  expect(scheme.items.value[0]!.gameId).toBe(SLIDE_PATH_GAME_ID)
+  expect(scheme.items.value[0]!.extra.TempInfo).toEqual({
+    customFlag: 7,
+    points: [
+      [0, 0, 0],
+      [0, 400, 0],
+    ],
+  })
+
+  apply({ kind: 'edit', items: [{ itemId: 'a', gameId: 42 }] })
+  expect(scheme.items.value[0]!.gameId).toBe(42)
+  expect(scheme.items.value[0]!.extra.TempInfo).toEqual({ customFlag: 7 })
+  expect('points' in (scheme.items.value[0]!.extra.TempInfo ?? {})).toBe(false)
+
+  history.undo()
+  expect(scheme.items.value[0]!.gameId).toBe(SLIDE_PATH_GAME_ID)
+  expect(scheme.items.value[0]!.extra.TempInfo?.points).toEqual([
+    [0, 0, 0],
+    [0, 400, 0],
+  ])
 })

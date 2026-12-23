@@ -724,7 +724,10 @@ const {
   simpleBoxInstancedMesh,
   modelMeshMap,
   modelFallbackMesh,
+  isNativeSlidePathActive,
   updateSelectedInstancesMatrix,
+  previewSlidePathPoint: previewModelSlidePathPoint,
+  clearSlidePathPreview: clearModelSlidePathPreview,
   interactionAdapter: standardInteractionAdapter,
   isInteractionReady,
   isViewportCaptureReady,
@@ -790,10 +793,17 @@ const {
   updateItemWorldMatrices: updateSlidePathItemWorldMatrices,
   previewPoint: previewSlidePathPoint,
   clearPreview: clearSlidePathPreview,
-} = useSlidePathRenderer()
+} = useSlidePathRenderer({ nativeSplineActive: isNativeSlidePathActive })
 
 function hasActiveSlidePaths(): boolean {
   return (slidePathPointMesh.value?.count ?? 0) > 0 || (slidePathSegmentMesh.value?.count ?? 0) > 0
+}
+
+function resolvePreferredHit(nHit: RaycastHit | null, sHit: RaycastHit | null): RaycastHit | null {
+  if (!sHit) return nHit
+  if (!nHit) return sHit
+  if (sHit.kind === 'slide-path-point' && sHit.internalId === nHit.internalId) return sHit
+  return sHit.distance <= nHit.distance ? sHit : nHit
 }
 
 // 合并标准 renderer 和飞花道 renderer 的交互适配器：raycast 取最近命中，框选合并两者候选集
@@ -803,9 +813,7 @@ const interactionAdapter = ref<InteractionAdapter>({
     const nHit = standardInteractionAdapter.value.pick(raycaster)
     if (!hasActiveSlidePaths()) return nHit
     const sHit = slidePathInteractionAdapter.value.pick(raycaster)
-    if (!sHit) return nHit
-    if (!nHit) return sHit
-    return sHit.distance <= nHit.distance ? sHit : nHit
+    return resolvePreferredHit(nHit, sHit)
   },
   pickAsync: async (raycaster) => {
     if (!isInteractionReady.value) return null
@@ -831,9 +839,7 @@ const interactionAdapter = ref<InteractionAdapter>({
       editorStore.renderItemIds !== scope
     )
       return null
-    if (!sHit) return nHit
-    if (!nHit) return sHit
-    return sHit.distance <= nHit.distance ? sHit : nHit
+    return resolvePreferredHit(nHit, sHit)
   },
   cancelPick: () => {
     slidePathInteractionAdapter.value.cancelPick()
@@ -886,8 +892,14 @@ const {
   transformRef,
   {
     updateItemWorldMatrices: updateSlidePathItemWorldMatrices,
-    previewPoint: previewSlidePathPoint,
-    clearPreview: clearSlidePathPreview,
+    previewPoint: (itemId, pointIndex, worldPoint) => {
+      previewSlidePathPoint(itemId, pointIndex, worldPoint)
+      previewModelSlidePathPoint(itemId, pointIndex, worldPoint)
+    },
+    clearPreview: () => {
+      clearSlidePathPreview()
+      clearModelSlidePathPreview()
+    },
   }
 )
 
@@ -1461,10 +1473,14 @@ function handleTresReady(context: any) {
       },
       withCamera(camera, draw) {
         const previous = captureCamera
+        const ptMesh = slidePathPointMesh.value
+        const prevPointVisible = ptMesh?.visible ?? false
+        if (ptMesh) ptMesh.visible = false
         captureCamera = camera
         try {
           return draw()
         } finally {
+          if (ptMesh) ptMesh.visible = prevPointVisible
           captureCamera = previous
         }
       },

@@ -1,17 +1,27 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { BoxGeometry, Color, Group, InstancedMesh, Matrix4, MeshBasicMaterial } from 'three'
+import {
+  BoxGeometry,
+  Color,
+  Group,
+  InstancedMesh,
+  Matrix4,
+  MeshBasicMaterial,
+  Vector3,
+} from 'three'
 import { useLoadingStore } from '@/stores/loadingStore'
 import {
   PROGRESSIVE_STREAM_ASSET_THRESHOLD,
   prioritizeAssetIdsForCamera,
   useModelMode,
 } from '@/composables/renderer/modes/useModelMode'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import { invalidateScene } from '@/composables/viewport/useSceneInvalidate'
 
 const state = vi.hoisted(() => ({
   editor: {
     activeScheme: null as any,
+    itemsMap: new Map<string, any>(),
     sceneVersion: 0,
     renderItemIds: null as ReadonlySet<string> | null,
     getRenderChanges: vi.fn(() => null as any),
@@ -67,6 +77,7 @@ beforeEach(() => {
   state.settings.modelAssetProfile = 'full'
   state.settings.materialAssetProfile = 'full'
   state.editor.activeScheme = { id: 'scheme-a', items: { value: [item('a')] } }
+  state.editor.itemsMap = new Map()
   state.editor.sceneVersion = 0
   state.editor.renderItemIds = null
   state.editor.getRenderChanges.mockReset().mockReturnValue(null)
@@ -93,7 +104,7 @@ beforeEach(() => {
     root: new Group(),
     batches,
     getConfig: () => ({ componentCount: 1, customData: [0], colorings: {} }),
-    getModelBounds: () => undefined,
+    getModelBounds: () => null,
     getInstance: (id: string) => instances.get(id),
     getBatchInstances: (id: number) =>
       [...instances]
@@ -1124,5 +1135,148 @@ it('calls layer.clearUnused on scheme replacement, filters getRenderChanges unde
   expect(await mode.rebuild()).toBe(true)
   expect(clearUnused).toHaveBeenCalledTimes(1)
 
+  mode.dispose()
+})
+
+it('integrates native spline meshes, diffs TempInfo.points, previews single-node edits, and skips progressive placeholders for slide paths', async () => {
+  const splineMesh = new InstancedMesh(new BoxGeometry(10, 10, 10), new MeshBasicMaterial(), 1)
+  splineMesh.count = 1
+  const splineMeshes = new Map<string, InstancedMesh>([['slide-1', splineMesh]])
+  const updateSplinePoints = vi.fn(() => true)
+  state.layer.getSplineMeshes = () => splineMeshes
+  state.layer.updateSplinePoints = updateSplinePoints
+
+  const slideV1 = {
+    ...item('slide-1', SLIDE_PATH_GAME_ID),
+    extra: {
+      Scale: { X: 1, Y: 1, Z: 1 },
+      ColorMap: {},
+      TempInfo: {
+        points: [
+          [0, 0, 0],
+          [0, 400, 0],
+        ],
+      },
+    },
+  }
+  state.editor.activeScheme.items.value = [slideV1]
+  state.editor.itemsMap = new Map([['slide-1', slideV1]])
+
+  const mode = useModelMode()
+  expect(await mode.rebuild()).toBe(true)
+  expect(state.layer.replaceAll).toHaveBeenCalledWith(
+    [
+      expect.objectContaining({
+        id: 'slide-1',
+        assetId: SLIDE_PATH_GAME_ID,
+        splinePoints: [
+          [0, 0, 0],
+          [0, 400, 0],
+        ],
+      }),
+    ],
+    expect.any(Object)
+  )
+  expect(mode.meshMap.value.get('spline:slide-1')).toBe(splineMesh)
+  expect(mode.internalIdToMeshInfo.value.get('slide-1')).toEqual({
+    meshKey: 'spline:slide-1',
+    localIndex: 0,
+  })
+
+  // Incremental TempInfo.points edit updates spline points without full rebuild.
+  const slideV2 = {
+    ...slideV1,
+    extra: {
+      ...slideV1.extra,
+      TempInfo: {
+        points: [
+          [0, 0, 0],
+          [0, 700, 50],
+        ],
+      },
+    },
+  }
+  state.editor.activeScheme.items.value = [slideV2]
+  state.editor.itemsMap = new Map([['slide-1', slideV2]])
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(new Map([['slide-1', slideV2]]))
+  expect(await mode.rebuild()).toBe(true)
+  expect(mode.structureChanged).toBe(false)
+  expect(mode.splineChanged).toBe(true)
+  expect(updateSplinePoints).toHaveBeenCalledWith(
+    'slide-1',
+    [
+      [0, 0, 0],
+      [0, 700, 50],
+    ],
+    expect.any(Matrix4)
+  )
+
+  // Live single-node preview updates spline points and clearSlidePathPreview restores committed points.
+  updateSplinePoints.mockClear()
+  vi.mocked(invalidateScene).mockClear()
+  expect(mode.previewSlidePathPoint('slide-1', 1, new Vector3(900, 0, 120))).toBe(true)
+  expect(updateSplinePoints).toHaveBeenCalledWith(
+    'slide-1',
+    [
+      [0, 0, 0],
+      [0, 900, 120],
+    ],
+    expect.any(Matrix4)
+  )
+  expect(invalidateScene).toHaveBeenCalledWith({ shadows: true })
+
+  updateSplinePoints.mockClear()
+  expect(mode.clearSlidePathPreview()).toBe('slide-1')
+  expect(updateSplinePoints).toHaveBeenCalledWith(
+    'slide-1',
+    [
+      [0, 0, 0],
+      [0, 700, 50],
+    ],
+    expect.any(Matrix4)
+  )
+
+  // hideInstances() restores an active spline preview back to committed points before hiding.
+  expect(mode.previewSlidePathPoint('slide-1', 1, new Vector3(1100, 0, 200))).toBe(true)
+  updateSplinePoints.mockClear()
+  mode.hideInstances()
+  expect(updateSplinePoints).toHaveBeenCalledWith(
+    'slide-1',
+    [
+      [0, 0, 0],
+      [0, 700, 50],
+    ],
+    expect.any(Matrix4)
+  )
+  expect(mode.clearSlidePathPreview()).toBeNull()
+
+  // Progressive streaming skips tiny [10,10,10] placeholder boxes for slide paths with a model config.
+  const manyItems = Array.from({ length: PROGRESSIVE_STREAM_ASSET_THRESHOLD + 2 }, (_, idx) =>
+    item(`f-${idx}`, 2000 + idx)
+  )
+  manyItems.push(slideV2)
+  const pendingLoadResolvers: Array<() => void> = []
+  state.layer.load.mockImplementation(
+    () =>
+      new Promise<void>((resolve) => {
+        pendingLoadResolvers.push(resolve)
+      })
+  )
+  state.editor.activeScheme = { id: 'scheme-prog', items: { value: manyItems } }
+  state.editor.sceneVersion++
+  const progressivePromise = mode.rebuild()
+  await vi.waitFor(() => expect(pendingLoadResolvers.length).toBeGreaterThan(0))
+  expect(mode.fallbackMesh.value).not.toBeNull()
+  expect(mode.fallbackMesh.value!.count).toBe(PROGRESSIVE_STREAM_ASSET_THRESHOLD + 2)
+  expect(mode.internalIdToMeshInfo.value.get('slide-1')?.meshKey).not.toBe('-1')
+
+  mode.cancelPending()
+  for (const resolve of pendingLoadResolvers) resolve()
+  await progressivePromise
+
+  splineMesh.geometry.dispose()
+  ;(splineMesh.material as MeshBasicMaterial).dispose()
+  splineMesh.dispose()
   mode.dispose()
 })

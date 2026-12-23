@@ -67,11 +67,6 @@ function getItemDisplayName(item: AppItem, furniture: any) {
   return getFurnitureName(furniture, item.gameId)
 }
 
-function getItemIconUrl(itemId: number, hasFurniture: boolean) {
-  if (itemId === SLIDE_PATH_GAME_ID || !hasFurniture) return null
-  return gameDataStore.getIconUrl(itemId)
-}
-
 // 计算属性:选中物品列表
 const selectedItems = computed(() => editorStore.selectedItems)
 
@@ -139,8 +134,8 @@ const selectedItemDetails = computed(() => {
       type: 'single' as const,
       internalId: item.internalId,
       name: getItemDisplayName(item, furniture),
-      icon: getItemIconUrl(item.gameId, !!furniture),
-      hideIcon: item.gameId === SLIDE_PATH_GAME_ID,
+      icon: furniture ? gameDataStore.getIconUrl(item.gameId) : null,
+      hideIcon: !furniture && item.gameId === SLIDE_PATH_GAME_ID,
       itemId: item.gameId,
       instanceId: item.instanceId,
       dimensions,
@@ -171,8 +166,8 @@ const selectedItemDetails = computed(() => {
       itemStats.set(item.gameId, {
         itemId: item.gameId,
         name: getItemDisplayName(item, furniture),
-        icon: getItemIconUrl(item.gameId, !!furniture),
-        hideIcon: item.gameId === SLIDE_PATH_GAME_ID,
+        icon: furniture ? gameDataStore.getIconUrl(item.gameId) : null,
+        hideIcon: !furniture && item.gameId === SLIDE_PATH_GAME_ID,
         count: 1,
       })
     }

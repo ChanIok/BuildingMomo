@@ -4,7 +4,9 @@ import {
   getSlidePathPoints,
   getSlidePathWorldPoint,
   normalizeSlidePathTempInfo,
+  reconcileSlidePathTempInfo,
   roundSlidePathCoordinate,
+  sameSlidePathPoints,
   SLIDE_PATH_GAME_ID,
   withSlidePathLocalPointValue,
   withSlidePathPoints,
@@ -150,5 +152,91 @@ describe('slidePath integer node constraints', () => {
     })
     // 不原地修改入参
     expect(dirty.points[1]).toEqual([100.6, -200.4, 30.5])
+  })
+
+  it('reconcileSlidePathTempInfo 切换进出飞花道时初始化或清理 points，sameSlidePathPoints 区分类型变化', () => {
+    const intoSlide = reconcileSlidePathTempInfo(1001, SLIDE_PATH_GAME_ID, { flag: 1 })
+    expect(intoSlide).toEqual({
+      flag: 1,
+      points: [
+        [0, 0, 0],
+        [0, 400, 0],
+      ],
+    })
+    const existingValid = {
+      flag: 1,
+      points: [
+        [0, 0, 0],
+        [0, 800, 0],
+      ],
+    }
+    expect(reconcileSlidePathTempInfo(1001, SLIDE_PATH_GAME_ID, existingValid)).toBe(existingValid)
+
+    const outOfSlide = reconcileSlidePathTempInfo(SLIDE_PATH_GAME_ID, 1001, intoSlide)
+    expect(outOfSlide).toEqual({ flag: 1 })
+    expect('points' in (outOfSlide ?? {})).toBe(false)
+
+    const normal = makeAppItem({ gameId: 1001 })
+    const road = makeSlidePathItem([
+      [0, 0, 0],
+      [0, 400, 0],
+    ])
+    expect(sameSlidePathPoints(normal, road)).toBe(false)
+    expect(sameSlidePathPoints(road, normal)).toBe(false)
+    expect(sameSlidePathPoints(normal, makeAppItem({ gameId: 1002 }))).toBe(true)
+  })
+
+  it('非单位 Scale 与旋转组合下，getSlidePathWorldPoint 与 withSlidePathWorldPoint 保持精确往返', () => {
+    const scaled = makeSlidePathItem(
+      [
+        [0, 0, 0],
+        [-100, 200, 80],
+      ],
+      {
+        extra: {
+          Scale: { X: 1.5, Y: 2, Z: 1.25 },
+        },
+      }
+    )
+
+    // data [-100, 200, 80] -> local [200, 100, 80] -> scaled (Y=2, X=1.5, Z=1.25) = [400, 150, 100] -> world [400, -150, 100]
+    const unrotatedWorld = getSlidePathWorldPoint(scaled, 1)!
+    expect(unrotatedWorld.x).toBeCloseTo(400, 6)
+    expect(unrotatedWorld.y).toBeCloseTo(-150, 6)
+    expect(unrotatedWorld.z).toBeCloseTo(100, 6)
+    expect(withSlidePathWorldPoint(scaled, 1, unrotatedWorld)).toBe(scaled)
+
+    const rotatedAndScaled = makeSlidePathItem(
+      [
+        [0, 0, 0],
+        [-100, 200, 80],
+      ],
+      {
+        x: 50,
+        y: -30,
+        z: 20,
+        rotation: { x: 10, y: -15, z: 37.5 },
+        extra: {
+          Scale: { X: 1.5, Y: 2, Z: 1.25 },
+        },
+      }
+    )
+
+    const startWorld = getSlidePathWorldPoint(rotatedAndScaled, 1)!
+    expect(withSlidePathWorldPoint(rotatedAndScaled, 1, startWorld)).toBe(rotatedAndScaled)
+
+    const targetWorld = {
+      x: startWorld.x + 120,
+      y: startWorld.y - 60,
+      z: startWorld.z + 50,
+    }
+    const moved = withSlidePathWorldPoint(rotatedAndScaled, 1, targetWorld)!
+    expect(moved).not.toBe(rotatedAndScaled)
+    expect(moved.extra.Scale).toEqual({ X: 1.5, Y: 2, Z: 1.25 })
+
+    const roundTripWorld = getSlidePathWorldPoint(moved, 1)!
+    expect(roundTripWorld.x).toBeCloseTo(targetWorld.x, -1)
+    expect(roundTripWorld.y).toBeCloseTo(targetWorld.y, -1)
+    expect(roundTripWorld.z).toBeCloseTo(targetWorld.z, -1)
   })
 })

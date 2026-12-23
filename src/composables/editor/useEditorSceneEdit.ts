@@ -12,6 +12,7 @@ import {
 import { createSelectionTransformFrame, translateItems } from '@/lib/transform/selectionTransform'
 import { rotateItemsInWorkingCoordinate } from '@/lib/transform/rotationTransform'
 import { decodeColorMapToRecord, encodeColorRecordToColorMap } from '@/lib/scheme/colorMap'
+import { reconcileSlidePathTempInfo } from '@/lib/geometry/slidePath'
 import { SceneAnalysisError, type AnalysisVector3 } from '@/lib/sceneAnalysis/types'
 import {
   invalidInput,
@@ -321,22 +322,26 @@ function applyPatch(item: AppItem, patch: SceneItemPatch, furniture: FurnitureIt
     scale.X !== currentScale.X || scale.Y !== currentScale.Y || scale.Z !== currentScale.Z
   const colorChanged =
     nextColorMap !== undefined && !sameColorMap(item.extra.ColorMap, nextColorMap)
+  const nextTempInfo = reconcileSlidePathTempInfo(item.gameId, gameId, item.extra.TempInfo)
+  const tempInfoChanged = nextTempInfo !== item.extra.TempInfo
   if (
     !positionChanged &&
     !rotationChanged &&
     !scaleChanged &&
     !colorChanged &&
+    !tempInfoChanged &&
     gameId === item.gameId &&
     groupId === item.groupId
   )
     return item
 
   const nextExtra =
-    scaleChanged || colorChanged
+    scaleChanged || colorChanged || tempInfoChanged
       ? {
           ...item.extra,
           ...(scaleChanged ? { Scale: { ...scale } } : {}),
           ...(colorChanged ? { ColorMap: { ...nextColorMap } } : {}),
+          ...(tempInfoChanged ? { TempInfo: nextTempInfo } : {}),
         }
       : item.extra
 

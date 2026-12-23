@@ -43,16 +43,19 @@ import type {
   RegionCenterCandidate,
 } from './types'
 import { initBVH } from './bvh'
-import { initEulerMatrixCache } from '@nuan5-pro/render'
+import { initEulerMatrixCache, type FurnitureLayer } from '@nuan5-pro/render'
 import { requiredInstanceCount } from '@/lib/viewport/renderInstanceBudget'
 import { invalidateOverlay, invalidateScene } from '@/composables/viewport/useSceneInvalidate'
 import { beginPhase, endPhase } from '@/lib/perf/renderProfiler'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import type { ScreenPoint } from '@/lib/geometry/screenGeometry'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
 import { waitForCaptureReady, type CaptureWaitBudget } from '@/lib/sceneAnalysis/images'
 
 // 全局 BVH 初始化标志（确保只初始化一次）
 let bvhInitialized = false
+
+type VfxSuspendableLayer = FurnitureLayer & { setVfxSuspended?: (suspended: boolean) => void }
 
 export function useThreeInstancedRenderer(
   isTransformDragging?: Ref<boolean>,
@@ -196,6 +199,25 @@ export function useThreeInstancedRenderer(
     return null
   }
 
+  function syncLayerVfxSuspended(suspended: boolean) {
+    ;(modelMode.getLayer?.() as VfxSuspendableLayer | null)?.setVfxSuspended?.(suspended)
+  }
+
+  function syncModelSelectionOutline(
+    selectedIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set<string>(),
+    hoveredIds = getEffectiveHoveredIds()
+  ) {
+    const fallbackMesh = modelMode.fallbackMesh.value
+    selectionOutline.reconcileMaskMeshes(modelMode.meshMap.value, fallbackMesh)
+    selectionOutline.updateMasks(
+      selectedIds,
+      hoveredIds,
+      modelMode.meshMap.value,
+      modelMode.internalIdToMeshInfo.value,
+      fallbackMesh
+    )
+  }
+
   function updateHoverOutlineOnly() {
     const hoveredIds = getEffectiveHoveredIds()
     const outlineWithHover = selectionOutline as typeof selectionOutline & {
@@ -335,18 +357,10 @@ export function useThreeInstancedRenderer(
           onProgressiveCommit: () => {
             if (isDisposed || isStale()) return
             invalidateModelPickIndex(false)
-            const fallbackMesh = modelMode.fallbackMesh.value
-            const selectedIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
+            const selectedIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set<string>()
             const hoveredIds = getEffectiveHoveredIds()
             if (selectedIds.size > 0 || (hoveredIds && hoveredIds.size > 0)) {
-              selectionOutline.reconcileMaskMeshes(modelMode.meshMap.value, fallbackMesh)
-              selectionOutline.updateMasks(
-                selectedIds,
-                hoveredIds,
-                modelMode.meshMap.value,
-                modelMode.internalIdToMeshInfo.value,
-                fallbackMesh
-              )
+              syncModelSelectionOutline(selectedIds, hoveredIds)
             }
           },
         })
@@ -354,6 +368,7 @@ export function useThreeInstancedRenderer(
           return
         }
 
+        syncLayerVfxSuspended(Boolean(isTransformDragging?.value))
         committedScheme = currentScheme
         committedSceneVersion = version
         interactionReady.value = true
@@ -364,6 +379,12 @@ export function useThreeInstancedRenderer(
             modelMode.internalIdToMeshInfo.value,
             modelMode.fallbackMesh.value
           )
+          if (modelMode.splineChanged) {
+            invalidateModelPickIndex(true)
+            syncModelSelectionOutline()
+            invalidateScene({ shadows: true })
+            return
+          }
           if (modelMode.matricesChanged) {
             modelPickBoundsDirty = true
             if (modelMode.matricesApplied) {
@@ -376,21 +397,7 @@ export function useThreeInstancedRenderer(
 
         // Defer ObjectBVH construction until first hover/click or idle slice to keep load/commit unblocked.
         invalidateModelPickIndex(true)
-
-        const fallbackMesh = modelMode.fallbackMesh.value
-
-        // 先对齐 mask mesh 集合，确保不会累积 stale mask
-        selectionOutline.reconcileMaskMeshes(modelMode.meshMap.value, fallbackMesh)
-
-        // 更新 mask 状态
-        const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
-        selectionOutline.updateMasks(
-          selectedItemIds,
-          getEffectiveHoveredIds(),
-          modelMode.meshMap.value,
-          modelMode.internalIdToMeshInfo.value,
-          fallbackMesh
-        )
+        syncModelSelectionOutline()
 
         // Model 模式使用独立的索引映射，直接返回不更新全局映射
         colorManager.updateInstancesColor(
@@ -522,6 +529,37 @@ export function useThreeInstancedRenderer(
 
     invalidateScene()
   }
+
+  function refreshOutlineForSplinePreview(itemId: string) {
+    modelPickBoundsDirty = true
+    const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set<string>()
+    const hoveredIds = getEffectiveHoveredIds()
+    if (!selectedItemIds.has(itemId) && !hoveredIds?.has(itemId)) return
+
+    syncModelSelectionOutline(selectedItemIds, hoveredIds)
+  }
+
+  function previewSlidePathPoint(itemId: string, pointIndex: number, worldPoint: Vector3) {
+    if (!interactionReady.value || settingsStore.settings.threeDisplayMode !== 'model') return
+    if (!modelMode.previewSlidePathPoint?.(itemId, pointIndex, worldPoint)) return
+    refreshOutlineForSplinePreview(itemId)
+  }
+
+  function clearSlidePathPreview() {
+    const clearedId = modelMode.clearSlidePathPreview?.()
+    if (!clearedId) return
+    if (settingsStore.settings.threeDisplayMode === 'model') {
+      refreshOutlineForSplinePreview(clearedId)
+    }
+  }
+
+  const isNativeSlidePathActive = computed(
+    () =>
+      settingsStore.settings.threeDisplayMode === 'model' &&
+      (Boolean(modelMode.getLayer?.()?.getConfig(SLIDE_PATH_GAME_ID)) ||
+        Boolean(gameDataStore.getFurnitureModelConfig?.(SLIDE_PATH_GAME_ID))) &&
+      !(modelMode.isSlidePathAssetFailed?.value ?? false)
+  )
 
   /**
    * 设置 hover 物品 ID（用于高亮显示）
@@ -815,15 +853,16 @@ export function useThreeInstancedRenderer(
 
   /**
    * 返回 model 模式下所有可遍历的 mesh 及其局部索引映射（含 fallbackMesh）。
-   * 拾取索引和区域选择共用这份模型 / fallback 遍历。
+   * 拾取索引和区域选择共用这份模型 / fallback 遍历；区域选择会跳过 spline 键以改由飞花道渲染器做逐节点投影。
    */
-  function getModelMeshesWithIndexMap(): Array<{
+  function getModelMeshesWithIndexMap(includeSplines = true): Array<{
     mesh: InstancedMesh
     indexMap: ReadonlyMap<number, string>
   }> {
     const result: Array<{ mesh: InstancedMesh; indexMap: ReadonlyMap<number, string> }> = []
 
-    for (const mesh of modelMode.meshMap.value.values()) {
+    for (const [meshKey, mesh] of modelMode.meshMap.value.entries()) {
+      if (!includeSplines && meshKey.startsWith('spline:')) continue
       const indexMap = modelMode.meshToLocalIndexMap.value.get(mesh)
       if (mesh && indexMap) result.push({ mesh, indexMap })
     }
@@ -1025,7 +1064,7 @@ export function useThreeInstancedRenderer(
         camera.getWorldDirection(scratchCameraForward)
 
         if (mode === 'model') {
-          for (const { mesh, indexMap } of getModelMeshesWithIndexMap()) {
+          for (const { mesh, indexMap } of getModelMeshesWithIndexMap(false)) {
             forEachMeshRegionCenterCandidate(mesh, indexMap, camera, viewport, visitor)
           }
           return
@@ -1067,6 +1106,7 @@ export function useThreeInstancedRenderer(
     ]) {
       if (mesh) mesh.count = 0
     }
+    syncLayerVfxSuspended(false)
     modelMode.hideInstances()
     indexToIdMap.value = new Map()
     idToIndexMap.value = new Map()
@@ -1138,12 +1178,18 @@ export function useThreeInstancedRenderer(
   )
 
   if (isTransformDragging) {
-    watch(isTransformDragging, (dragging) => {
-      if (!dragging && deferredRebuildAfterDrag) {
-        deferredRebuildAfterDrag = false
-        scheduleRebuild()
-      }
-    })
+    watch(
+      isTransformDragging,
+      (dragging) => {
+        syncLayerVfxSuspended(Boolean(dragging))
+        invalidateScene()
+        if (!dragging && deferredRebuildAfterDrag) {
+          deferredRebuildAfterDrag = false
+          scheduleRebuild()
+        }
+      },
+      { flush: 'sync' }
+    )
   }
 
   // 监听显示模式变化，立即重建实例
@@ -1480,6 +1526,7 @@ export function useThreeInstancedRenderer(
     deferredRebuildAfterDrag = false
     modelPickBVH = null
     modelPickMeshMap = null
+    syncLayerVfxSuspended(false)
     boxMode.dispose()
     iconMode.dispose()
     simpleBoxMode.dispose()
@@ -1497,7 +1544,10 @@ export function useThreeInstancedRenderer(
     simpleBoxInstancedMesh: simpleBoxMode.mesh,
     modelMeshMap: modelMode.meshMap,
     modelFallbackMesh: modelMode.fallbackMesh,
+    isNativeSlidePathActive,
     updateSelectedInstancesMatrix,
+    previewSlidePathPoint,
+    clearSlidePathPreview,
     setHoveredItemId,
     updateIconFacing,
     setupIconFacing,
