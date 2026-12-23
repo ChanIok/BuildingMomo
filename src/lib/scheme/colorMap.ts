@@ -7,6 +7,35 @@ export function cloneColorMap(colorMap: GameColorMap | undefined): GameColorMap 
   return undefined
 }
 
+/**
+ * Extract encoded dye schemes (`area * 10 + colorIndex`, or `colorIndex` for area 0)
+ * from array-form or object-form ColorMap.
+ * Object entries with value < 10 (e.g. `{ "1": 3 }`) combine key area with colorIndex -> `13`,
+ * matching `decodeColorMapToGroupMap`; entries with value >= 10 preserve their encoded scheme.
+ */
+export function extractColorMapSchemes(colorMap: GameColorMap | undefined): number[] {
+  if (!colorMap) return []
+  if (Array.isArray(colorMap)) {
+    return colorMap.filter(
+      (raw): raw is number =>
+        typeof raw === 'number' && Number.isFinite(raw) && raw > 0 && raw % 10 !== 0
+    )
+  }
+
+  const schemes: number[] = []
+  for (const [key, raw] of Object.entries(colorMap)) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0 || raw % 10 === 0) continue
+    if (raw >= 10) {
+      schemes.push(raw)
+      continue
+    }
+    const area = Number(key)
+    if (!Number.isFinite(area) || area < 0) continue
+    schemes.push(area === 0 ? raw : area * 10 + raw)
+  }
+  return schemes
+}
+
 /** Copy a ColorMap while remapping the group IDs encoded in its values. */
 export function remapColorMapGroupIds(
   colorMap: GameColorMap | undefined,

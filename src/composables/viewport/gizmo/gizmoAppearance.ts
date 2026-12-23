@@ -157,7 +157,10 @@ export function createGizmoAppearanceManager(
         transformRef,
         () => editorStore.gizmoMode,
         () => settingsStore.settings.enableLimitDetection,
-        () => editorStore.selectionVersion,
+        () =>
+          editorStore.gizmoMode === 'rotate' && settingsStore.settings.enableLimitDetection
+            ? editorStore.selectionVersion
+            : 0,
         () => uiStore.currentViewPreset,
       ],
       () => {

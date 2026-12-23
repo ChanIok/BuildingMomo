@@ -4,7 +4,7 @@ example.com {
 	encode zstd gzip
 
 	@protected {
-		path /assets/colors/* /assets/data/* /assets/furniture-v2/* /assets/terrain/*
+		path /assets/colors/* /assets/data/* /assets/furniture-v3/* /assets/terrain/*
 		not path /assets/data/building-momo-furniture.json /assets/data/home-buildable-area.json
 	}
 	handle /api/* {

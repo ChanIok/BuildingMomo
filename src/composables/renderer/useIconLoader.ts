@@ -29,17 +29,17 @@ export function useIconLoader() {
       return loadingPromises.get(itemId)!
     }
 
-    // 3. 开始加载
-    const promise = new Promise<HTMLImageElement | null>((resolve) => {
-      const iconUrl = gameDataStore.getIconUrl(itemId)
-
-      // 没有图标 URL，返回 null
-      if (!iconUrl) {
+    // 3. 查询图标 URL（游戏数据未初始化时不写入 null 缓存，避免启动竞态永久污染）
+    const iconUrl = gameDataStore.getIconUrl(itemId)
+    if (!iconUrl) {
+      if (gameDataStore.isInitialized) {
         iconCache.set(itemId, null)
-        resolve(null)
-        return
       }
+      return Promise.resolve(null)
+    }
 
+    // 4. 开始加载
+    const promise = new Promise<HTMLImageElement | null>((resolve) => {
       const img = new Image()
 
       img.onload = () => {

@@ -10,6 +10,8 @@ import {
   Download,
   LoaderCircle,
   MoreHorizontal,
+  Paperclip,
+  X,
   Plus,
   Radio,
   Settings2,
@@ -19,7 +21,7 @@ import {
 import { aiChatKey, type ChatEntry } from '@/composables/ai/chatContext'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { resolveAiConfig } from '@/lib/ai/context'
-import { aiExecutionBusy } from '@/lib/ai/executionGate'
+import { aiExecutionExclusive } from '@/lib/ai/executionGate'
 import { useI18n } from '@/composables/app/useI18n'
 import { Button } from '@/components/ui/button'
 import {
@@ -49,6 +51,9 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { useDesktopStore } from '@/stores/desktopStore'
+import { useAiAttachments } from '@/composables/ai/useAiAttachments'
+import { USER_IMAGE_TYPES } from '@/lib/ai/userImages'
+import AiReasoningSelector from './AiReasoningSelector.vue'
 import AiSettingsDialog from './AiSettingsDialog.vue'
 import AiImage from './AiImage.vue'
 import AiMarkdown from './AiMarkdown.vue'
@@ -87,13 +92,21 @@ const isConfigured = computed(() => {
 const { t, getLocaleDict } = useI18n()
 const settingsOpen = ref(false),
   draft = ref('')
+const picker = ref<HTMLInputElement | null>(null)
+const files = useAiAttachments()
+const { attachments, dragging, processing, error: attachmentError } = files
 const exportOpen = ref(false),
   includeImages = ref(false),
   exportError = ref('')
 const preview = ref<ImageReference | null>(null)
 const deleteOpen = ref(false),
   acknowledgeOpen = ref(false)
-watch(sessionId, () => {
+watch(sessionId, (_, previous) => {
+  // A first send also assigns a session ID, before its message is committed.
+  if (previous || !isRunning.value) {
+    files.clear()
+    draft.value = ''
+  }
   preview.value = null
   deleteOpen.value = false
   acknowledgeOpen.value = false
@@ -108,7 +121,11 @@ let lastScrollTop = 0,
 let scrollFrame: number | undefined
 const canSend = computed(
   () =>
-    Boolean(draft.value.trim()) && !isRunning.value && !isLoading.value && !aiExecutionBusy.value
+    Boolean(draft.value.trim() || attachments.value.length) &&
+    !processing.value &&
+    !isRunning.value &&
+    !isLoading.value &&
+    !aiExecutionExclusive.value
 )
 const visibleEntries = computed(() =>
   entries.value.filter(
@@ -222,11 +239,13 @@ function send() {
     return
   }
   if (!canSend.value) return
-  void chat!.send(draft.value)
-  if (isRunning.value) {
-    draft.value = ''
+  const text = draft.value
+  const submitted = attachments.value
+  void chat!.send(text, submitted, () => {
+    if (draft.value === text) draft.value = ''
+    for (const image of submitted) files.remove(image.id)
     void bottom()
-  }
+  })
 }
 function keydown(event: KeyboardEvent) {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
@@ -235,6 +254,7 @@ function keydown(event: KeyboardEvent) {
   }
 }
 function reset() {
+  files.clear()
   void chat!.reset()
   draft.value = ''
   following.value = true
@@ -512,6 +532,20 @@ async function downloadTrace() {
               v-else
               :class="entry.role === 'user' ? 'ml-5 rounded-lg bg-muted px-3 py-2' : 'space-y-1'"
             >
+              <div
+                v-if="entry.images?.length"
+                class="flex flex-wrap gap-2"
+                :class="{ 'mb-2': entry.text }"
+              >
+                <AiImage
+                  v-for="image in entry.images"
+                  :key="image.id"
+                  :image="image"
+                  :label="t('ai.referenceImage')"
+                  class="size-20 max-w-20 bg-background"
+                  @open="preview = image"
+                />
+              </div>
               <div v-if="entry.reasoning" class="mb-1">
                 <button
                   type="button"
@@ -621,10 +655,59 @@ async function downloadTrace() {
         @click="chat.resume"
         >{{ t('ai.resume') }}</Button
       >
+      <p v-if="attachmentError" role="alert" class="text-xs text-destructive">
+        {{ attachmentError }}
+      </p>
       <form
-        class="rounded-lg border border-input bg-background p-2 focus-within:ring-1 focus-within:ring-ring"
+        class="relative rounded-lg border border-input bg-background p-2 focus-within:ring-1 focus-within:ring-ring"
         @submit.prevent="send"
+        @dragover="!isLoading && files.drag($event)"
+        @dragleave.self="dragging = false"
+        @drop="!isLoading && files.drag($event)"
       >
+        <div
+          v-if="dragging"
+          class="absolute inset-0 z-10 flex items-center justify-center rounded-lg border border-dashed border-primary bg-background/95 text-sm"
+          @dragleave="dragging = false"
+        >
+          {{ t('ai.dropImages') }}
+        </div>
+        <div
+          v-if="attachments.length || processing"
+          class="mb-2 flex items-center gap-2 overflow-x-auto"
+        >
+          <div v-for="image in attachments" :key="image.id" class="relative size-16 shrink-0">
+            <AiImage
+              :image="image"
+              :label="t('ai.referenceImage')"
+              :load-image="files.load"
+              eager
+              class="size-full bg-muted"
+              @open="preview = image"
+            />
+            <button
+              type="button"
+              class="absolute top-0.5 right-0.5 rounded-full bg-black/65 p-0.5 text-white hover:bg-black"
+              :aria-label="t('ai.removeImage')"
+              @click="files.remove(image.id)"
+            >
+              <X class="size-3.5" />
+            </button>
+          </div>
+          <LoaderCircle
+            v-if="processing"
+            class="size-4 shrink-0 animate-spin"
+            :aria-label="t('ai.imageLoading')"
+          />
+        </div>
+        <input
+          ref="picker"
+          hidden
+          type="file"
+          multiple
+          :accept="USER_IMAGE_TYPES.join(',')"
+          @change="files.pick"
+        />
         <textarea
           ref="input"
           v-model="draft"
@@ -633,6 +716,7 @@ async function downloadTrace() {
           :aria-label="t('ai.placeholder')"
           :disabled="isLoading"
           class="block max-h-48 min-h-16 w-full resize-none bg-transparent text-sm leading-relaxed outline-none disabled:opacity-50"
+          @paste="files.paste"
           @keydown="keydown"
         />
         <div class="mt-2 flex items-center justify-between gap-2">
@@ -682,8 +766,23 @@ async function downloadTrace() {
                 <span>{{ contextStats.summary }}</span>
               </TooltipContent>
             </Tooltip>
+            <button
+              type="button"
+              class="flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+              :disabled="isLoading"
+              :aria-label="t('ai.addImage')"
+              :title="t('ai.addImage')"
+              @click="picker?.click()"
+            >
+              <Paperclip class="size-4" />
+            </button>
           </div>
           <div class="flex items-center gap-2">
+            <AiReasoningSelector
+              v-if="isConfigured"
+              :disabled="isRunning || isLoading"
+              @settings="settingsOpen = true"
+            />
             <Button
               v-if="isRunning"
               type="button"
@@ -761,6 +860,9 @@ async function downloadTrace() {
     <AiImagePreviewModal
       :open="!!preview"
       :image="preview"
+      :load-image="
+        attachments.some((item) => item.id === preview?.id) ? files.load : chat.loadImage
+      "
       @update:open="
         (open) => {
           if (!open) preview = null

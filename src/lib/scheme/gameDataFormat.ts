@@ -1,5 +1,6 @@
 import type { GameColorMap, GameItem } from '@/types/editor'
 import { normalizeSlidePathTempInfo, SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
+import { extractColorMapSchemes } from './colorMap'
 
 export interface ParsedGameData {
   items: GameItem[]
@@ -35,10 +36,20 @@ function hasOwn(value: JsonObject, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key)
 }
 
+const MIN_IMPORTED_SCALE = 1e-3
+
 /** 将任意 JSON 值转换为有限数字，转换失败时使用 fallback。 */
 function toFiniteNumber(value: unknown, fallback: number): number {
   const number = Number(value)
   return Number.isFinite(number) ? number : fallback
+}
+
+/** 规范化导入的缩放轴值：严格保证 > 0，0 回退为 1，负值取绝对值并设下限。 */
+function toPositiveScale(value: unknown): number {
+  const number = toFiniteNumber(value, 1)
+  if (number > 0) return number
+  if (number === 0) return 1
+  return Math.max(MIN_IMPORTED_SCALE, Math.abs(number))
 }
 
 /** 复制并规范化游戏中的颜色映射，兼容对象和数组两种形式。 */
@@ -65,13 +76,9 @@ function normalizeColorMap(value: unknown): GameColorMap | undefined {
   return undefined
 }
 
-/** 取出内部 ColorMap 中的颜色编码，兼容旧对象和新数组。 */
+/** 取出内部 ColorMap 中的颜色编码，兼容旧对象（含 `{ "1": 3 }` 简写）和新数组。 */
 function colorMapToColors(value: GameColorMap | undefined): number[] {
-  const entries = Array.isArray(value) ? value : value ? Object.values(value) : []
-
-  return entries.filter(
-    (entry): entry is number => typeof entry === 'number' && entry > 0 && entry % 10 !== 0
-  )
+  return extractColorMapSchemes(value)
 }
 
 /** 新版游戏无有效染色时统一写入 [0]，避免写出对象格式或默认编码。 */
@@ -127,9 +134,9 @@ function createGameItem(fields: {
       Roll: toFiniteNumber(fields.rotation.Roll, 0),
     },
     Scale: {
-      X: toFiniteNumber(fields.scale.X, 1),
-      Y: toFiniteNumber(fields.scale.Y, 1),
-      Z: toFiniteNumber(fields.scale.Z, 1),
+      X: toPositiveScale(fields.scale.X),
+      Y: toPositiveScale(fields.scale.Y),
+      Z: toPositiveScale(fields.scale.Z),
     },
     GroupID: toFiniteNumber(fields.groupId, 0),
     AttachID: toFiniteNumber(fields.attachId, 0),

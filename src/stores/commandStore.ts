@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useEditorStore } from './editorStore'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
 import { useClipboard } from '@/composables/editor/useClipboard'
@@ -57,6 +57,7 @@ export const useCommandStore = defineStore('command', () => {
   // 视图函数引用（需要从外部设置）
   const fitToViewFn = ref<(() => void) | null>(null)
   const focusSelectionFn = ref<(() => void) | null>(null)
+  const focusItemFn = ref<((internalId: string) => void) | null>(null)
 
   // 视图切换函数引用（3D视图专用）
   const setViewPresetFn = ref<((preset: ViewPreset) => void) | null>(null)
@@ -130,6 +131,21 @@ export const useCommandStore = defineStore('command', () => {
   const showFurnitureLibrary = ref(false)
   // 染色面板显示状态
   const showDyePanel = ref(false)
+  // 光照面板显示状态
+  const showLightingPanel = ref(false)
+
+  watch(
+    () =>
+      editorStore.activeScheme !== null &&
+      settingsStore.canUseExperimentalFeatures &&
+      settingsStore.settings.lightingMode === 'home',
+    (allowed) => {
+      if (!allowed && showLightingPanel.value) {
+        showLightingPanel.value = false
+      }
+    },
+    { flush: 'sync' }
+  )
 
   // 剪贴板和文件操作
   const fileOps = useFileOperations(editorStore)
@@ -323,6 +339,7 @@ export const useCommandStore = defineStore('command', () => {
         showFurnitureLibrary.value = shouldOpen
         if (shouldOpen) {
           showDyePanel.value = false
+          showLightingPanel.value = false
         }
       },
     },
@@ -337,6 +354,25 @@ export const useCommandStore = defineStore('command', () => {
         showDyePanel.value = shouldOpen
         if (shouldOpen) {
           showFurnitureLibrary.value = false
+          showLightingPanel.value = false
+        }
+      },
+    },
+    {
+      id: 'tool.toggleLightingPanel',
+      label: t('command.tool.toggleLightingPanel'),
+      category: 'tool',
+      enabled: () =>
+        editorStore.activeScheme !== null &&
+        settingsStore.canUseExperimentalFeatures &&
+        settingsStore.settings.lightingMode === 'home',
+      execute: () => {
+        console.log('[Command] 切换光照面板')
+        const shouldOpen = !showLightingPanel.value
+        showLightingPanel.value = shouldOpen
+        if (shouldOpen) {
+          showFurnitureLibrary.value = false
+          showDyePanel.value = false
         }
       },
     },
@@ -600,9 +636,12 @@ export const useCommandStore = defineStore('command', () => {
         const scheme = editorStore.activeScheme
         if (!scheme) return false
         const ids = scheme.selectedItemIds.value
-        return scheme.items.value
-          .filter((item) => ids.has(item.internalId))
-          .some((item) => item.groupId > 0)
+        if (ids.size === 0) return false
+        const itemsMap = editorStore.itemsMap
+        for (const id of ids) {
+          if ((itemsMap.get(id)?.groupId ?? 0) > 0) return true
+        }
+        return false
       },
       execute: () => {
         console.log('[Command] 取消组合')
@@ -846,9 +885,18 @@ export const useCommandStore = defineStore('command', () => {
   }
 
   // 设置视图函数（由编辑器调用）
-  function setZoomFunctions(fitToView: (() => void) | null, focusSelection?: (() => void) | null) {
+  function setZoomFunctions(
+    fitToView: (() => void) | null,
+    focusSelection?: (() => void) | null,
+    focusItem?: ((internalId: string) => void) | null
+  ) {
     fitToViewFn.value = fitToView
     focusSelectionFn.value = focusSelection || null
+    focusItemFn.value = focusItem || null
+  }
+
+  function focusItem(internalId: string) {
+    focusItemFn.value?.(internalId)
   }
 
   // 设置视图切换函数（由 ThreeEditor 调用）
@@ -870,11 +918,13 @@ export const useCommandStore = defineStore('command', () => {
     executeCommand,
     isCommandEnabled,
     setZoomFunctions,
+    focusItem,
     setViewPresetFunction,
     setToggleCameraModeFunction,
     showCoordinateDialog,
     showAdvancedPasteDialog,
     showFurnitureLibrary,
     showDyePanel,
+    showLightingPanel,
   }
 })

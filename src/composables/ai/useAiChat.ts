@@ -1,9 +1,9 @@
 import { computed, onScopeDispose, shallowRef, triggerRef, watch, type Ref } from 'vue'
 import { useLocalStorage, useTimestamp } from '@vueuse/core'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { aiExecutionBusy } from '@/lib/ai/executionGate'
+import { aiExecutionExclusive, isAiContextBusy } from '@/lib/ai/executionGate'
 import { resolveConnection } from '@/lib/ai/connection'
-import { resolveAiConfig } from '@/lib/ai/context'
+import { encodedImageBytes, resolveAiConfig } from '@/lib/ai/context'
 import { useAiEditorHost } from './useAiEditorHost'
 import { useI18n } from '@/composables/app/useI18n'
 import { createConversationRepository, type ConversationRepository } from '@/lib/ai/repository'
@@ -12,8 +12,10 @@ import { systemPrompt } from '@/lib/ai/prompts'
 import { exportConversation } from '@/lib/ai/diagnostics'
 import {
   failure,
+  conversationImages,
   messageText,
   type AssetRecord,
+  type UserImageInput,
   type Conversation,
   type ConversationRecords,
   type MessageRecord,
@@ -78,6 +80,7 @@ export function useAiChat(options: {
         id: message.id,
         role: message.role,
         text: messageText(message),
+        images: message.assets,
         reasoning: messageText(message, 'reasoning'),
         state:
           message.state === 'streaming'
@@ -191,7 +194,7 @@ export function useAiChat(options: {
           .sort((a, b) => a.startedAt - b.startedAt)
           .at(-1)
         if (lastReq) {
-          const imageCount = loaded.tools.reduce((sum, t) => sum + (t.assets?.length ?? 0), 0)
+          const imageCount = lastReq.imageCount ?? conversationImages(loaded).length
           contextInfo.value = {
             estimated: lastReq.estimatedTokens,
             contextWindow: lastReq.policy.contextWindow,
@@ -283,10 +286,19 @@ export function useAiChat(options: {
     pause()
   })
 
-  async function send(text: string, continueOnly = false) {
-    text = text.trim()
-    if (phase.value !== 'idle' || !options.enabled.value || (!text && !continueOnly)) return false
-    if (aiExecutionBusy.value) {
+  function send(text: string, images: readonly UserImageInput[] = [], onCommitted?: () => void) {
+    return run({ text: text.trim(), images, onCommitted })
+  }
+
+  async function run(input?: {
+    text: string
+    images: readonly UserImageInput[]
+    onCommitted?: () => void
+  }) {
+    if (phase.value !== 'idle' || !options.enabled.value) return false
+    if (input && !input.text && !input.images.length) return false
+    const chatContextId = records.value ? `internal:${records.value.conversation.id}` : null
+    if (aiExecutionExclusive.value || (chatContextId && isAiContextBusy(chatContextId))) {
       error.value = t('ai.errors.busy')
       return false
     }
@@ -301,6 +313,12 @@ export function useAiChat(options: {
       error.value = t('ai.errors.settings')
       return false
     }
+    const imageBytes =
+      input?.images.reduce((sum, image) => sum + encodedImageBytes(image.blob.size), 0) ?? 0
+    if (imageBytes > config.policy.imageTriggerBytes) {
+      error.value = t('ai.errors.image_budget')
+      return false
+    }
     const mine = navigation
     const runContext = editorHost.host.context()
     const preparation = new AbortController()
@@ -309,7 +327,9 @@ export function useAiChat(options: {
     error.value = ''
     try {
       if (!records.value) {
-        const conversation = await repository.create(text.slice(0, 60) || t('ai.title'))
+        const conversation = await repository.create(
+          input?.text.slice(0, 60) || t('ai.referenceImage')
+        )
         if (mine !== navigation || disposed) return false
         records.value = {
           conversation,
@@ -340,7 +360,7 @@ export function useAiChat(options: {
         connection,
         policy,
         system: systemPrompt(locale.value),
-        text: continueOnly ? undefined : text,
+        ...input,
         onChange(data) {
           if (disposed || mine !== navigation) return
           if (records.value?.conversation.id === data.conversation.id) {
@@ -440,7 +460,7 @@ export function useAiChat(options: {
       () => Boolean(records.value?.messages.length) && phase.value === 'idle'
     ),
     send,
-    resume: () => send('', true),
+    resume: () => run(),
     stop,
     reset: () => navigate(undefined, true),
     openSession: (id: string) => navigate(id),

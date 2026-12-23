@@ -113,6 +113,15 @@ export const enLocale = {
     modelVision: 'Image input',
     modelTextOnly: 'Text input only',
     modelTools: 'Tool calling',
+    customEffort: 'Custom',
+    referenceImage: 'Reference image',
+    addImage: 'Add reference images',
+    removeImage: 'Remove reference image',
+    dropImages: 'Drop to add images',
+    imageCountLimit: 'Add up to {count} images per message.',
+    imageFormat: 'Only PNG, JPEG and WebP images are supported.',
+    imageSizeLimit: 'Each image must be at most {size} MiB.',
+    imageDecodeFailed: 'Could not read the image. Try another file.',
     reasoningLabel: 'Reasoning effort',
     reasoningCustom: 'Controlled by advanced settings',
     restoreReasoning: 'Use standard settings',
@@ -259,6 +268,10 @@ export const enLocale = {
       models_timeout: 'Model discovery timed out. Retry or enter a model ID.',
       models_format:
         'Invalid model-list format or pagination. The incomplete list was not used. You can still enter a model ID.',
+      image_budget:
+        'These images exceed the image budget. Remove some or adjust the budget in settings.',
+      image_unsupported:
+        'This model does not support image input. Choose a vision model in settings.',
       reasoning_settings:
         'The endpoint rejected reasoning parameters. Check model support and the advanced providerOptions or compatible API extensions.',
       compute: 'Computation failed.',
@@ -548,6 +561,7 @@ export const enLocale = {
       scaleUniformHint: 'Hold {key} while dragging to scale uniformly',
       toggleFurnitureLibrary: 'Furniture Library',
       toggleDyePanel: 'Dye Panel',
+      toggleLightingPanel: 'Lighting',
       toggleGroupPanel: 'Groups',
       quickAlign: 'Quick Align',
       replaceFurniture: 'Replace',
@@ -630,6 +644,7 @@ export const enLocale = {
       noData: 'No data to save',
       noPermission: 'No write permission',
       success: 'Saved successfully!',
+      recordSyncFailed: 'Failed to sync the latest BuildRecord file; check write permission',
       failed: 'Save failed: {reason}',
     },
     watch: {
@@ -844,9 +859,27 @@ export const enLocale = {
       confirm: 'Import Now',
       cancel: 'Later',
     },
+    appUpdate: {
+      message: 'A new version is available. Reload to use the latest update.',
+      reload: 'Reload',
+    },
     fullscreen: {
       toggleFailed:
         'Failed to toggle fullscreen. Please check browser permissions or do it manually.',
+    },
+    multiTab: {
+      conflictTitle: 'Another Tab Holds Auto-Save',
+      conflictDesc:
+        'Another browser tab currently owns workspace auto-save. Auto-save is paused in this tab to prevent overwriting changes (you can still view, edit locally, and export).\n\nTake over auto-save in this tab?',
+      takeOver: 'Take Over Auto-Save',
+      pause: 'Keep Paused (View Only)',
+      overwriteTitle: 'Newer Auto-Save Found',
+      overwriteDesc:
+        'Another tab saved a newer workspace snapshot, and this tab also has local edits made while paused. Taking over will overwrite the saved workspace with this tab’s current state.',
+      confirmOverwrite: 'Overwrite & Take Over',
+      yielded: 'Another tab took over auto-save; auto-save is now paused here',
+      takenOver: 'Auto-save resumed in this tab',
+      takenOverReloaded: 'Auto-save resumed and reloaded the latest workspace',
     },
     success: 'Success',
     error: 'Error',
@@ -970,7 +1003,7 @@ export const enLocale = {
       auto: 'System',
     },
     furnitureTooltip: {
-      label: 'Furniture Tooltips',
+      label: 'Hover Tooltips',
       hint: 'Show name and icon on hover',
     },
     background: {
@@ -979,13 +1012,76 @@ export const enLocale = {
       simple: 'Simple',
       real: 'Real',
     },
+    homeDecor: {
+      label: 'Decor',
+      mixed: 'Mixed',
+      customize: 'Customize Zones',
+      themes: {
+        default: 'Default',
+        journey: 'Treasured Journey',
+        prismatic: 'Treasured Journey: Prismatic',
+      },
+      themesShort: {
+        default: 'Base',
+        journey: 'Jrny',
+        prismatic: 'Prism',
+      },
+      zones: {
+        arch: 'Guest Arch',
+        gift: 'Gift Area',
+        deck: 'Deck',
+        signpost: 'Signpost',
+        like: 'Heart Grove',
+        ground: 'Ground',
+      },
+    },
     modelAssets: {
-      label: 'Material Quality',
+      label: 'Material',
     },
     modelGeometry: {
-      label: 'Model Quality',
+      label: 'Model',
     },
-    quality: { low: 'Lite', medium: 'Standard' },
+    quality: {
+      lowVram: 'Minimal',
+      low: 'Lite',
+      medium: 'Standard',
+      short: { lowVram: 'Min', low: 'Lite', medium: 'Std' },
+    },
+    renderBackend: {
+      label: 'Backend',
+      options: {
+        auto: 'Auto (WebGPU preferred, WebGL2 fallback)',
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      short: {
+        auto: 'Auto',
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      active: {
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      hint: {
+        unsupported: 'WebGPU is unavailable in this browser; using WebGL2.',
+        fallback: 'WebGPU unavailable; fell back to WebGL2.',
+      },
+    },
+    antiAliasing: {
+      label: 'Anti-Alias',
+      options: {
+        off: 'Off',
+        fxaa: 'FXAA (Fast Approximate Anti-Aliasing)',
+        taa: 'TAA (Temporal Anti-Aliasing)',
+      },
+      short: {
+        off: 'Off',
+        fxaa: 'FXAA',
+        taa: 'TAA',
+      },
+      webglHint: 'Anti-aliasing mode applies when using the WebGPU backend.',
+    },
     renderQuality: {
       label: 'Quality',
       original: 'Original',
@@ -994,26 +1090,76 @@ export const enLocale = {
     },
     renderResolution: {
       label: 'Resolution',
-      fine: 'Fine',
-      standard: 'Standard',
-      slightlyBlurry: 'Slightly blurry',
-      blurry: 'Blurry',
-      veryBlurry: 'Very blurry',
     },
     shadows: 'Shadows',
+    shadowDistance: {
+      options: {
+        off: 'Disable shadows',
+        standard: 'Standard shadow distance',
+        far: 'Far shadow distance',
+        ultra: 'Ultra shadow distance',
+      },
+      short: {
+        off: 'Off',
+        standard: 'Std',
+        far: 'Far',
+        ultra: 'Ultra',
+      },
+      webglHint: 'Shadow distance applies when using the WebGPU backend.',
+    },
+    furnitureLighting: {
+      label: 'Lights',
+      options: {
+        off: 'Disable furniture local lighting',
+        standard: 'Standard furniture local lighting',
+        high: 'High furniture local lighting',
+      },
+      short: {
+        off: 'Off',
+        standard: 'Std',
+        high: 'High',
+      },
+      webglHint: 'Furniture lights apply when using the WebGPU backend.',
+      homeLightingHint: 'Requires Home lighting',
+    },
+    homeGrassDistance: {
+      label: 'Grass',
+      options: {
+        off: 'Disable terrain lawn grass',
+        standard: 'Standard grass distance (125m)',
+        far: 'Far grass distance (220m)',
+        ultra: 'Ultra full-island grass (480m)',
+      },
+      short: {
+        off: 'Off',
+        standard: 'Std',
+        far: 'Far',
+        ultra: 'Ultra',
+      },
+      webglHint: 'Terrain lawn grass applies when using the WebGPU backend.',
+    },
     resources: {
-      label: 'Resources',
+      label: 'Model Cache',
       materials: 'Materials',
       models: 'Models',
       shaders: 'Shaders',
-      clear: 'Clear cache',
+      clear: 'Clear',
+    },
+    offscreenCache: {
+      label: 'Offscreen',
+      hint: 'Max background AI offscreen schemes retained (0 releases immediately)',
+      limitOff: 'Off',
+      limitCount: 'Max {count}',
+      release: 'Clear',
+      releaseWithCount: 'Clear ({count})',
+      released: 'Offscreen render cache released',
     },
     modelDye: {
       label: 'Model Dye',
       hint: 'Enable dye texture loading',
     },
     modelGroupColor: {
-      label: 'Group Tint In Model Mode',
+      label: 'Group Tint',
       hint: 'Tint models with their group color',
     },
     editAssist: 'Editor Assistance',
@@ -1219,7 +1365,13 @@ export const enLocale = {
       limited: 'Render Limited',
       limitedTip: 'Render limit exceeded: {total} items, showing first {max}',
     },
+    multiTab: {
+      paused: 'Auto-save paused - Click to take over',
+      takingOver: 'Taking over auto-save...',
+      pausedTip: 'Another tab holds auto-save. Click to transfer auto-save ownership to this tab',
+    },
     stats: {
+      load: 'Load {count}',
       total: 'Total {count}',
       selected: 'Selected {count}',
       groups: 'Groups {count}',
@@ -1247,6 +1399,7 @@ export const enLocale = {
       presetMidnight: 'Midnight',
       terrain: 'Home island terrain',
       terrainError: 'Failed to load home island terrain: {message}',
+      decorError: 'Failed to load home decorations: {message}',
     },
     header: {
       expand: 'Expand Header Tools',
@@ -1275,6 +1428,12 @@ export const enLocale = {
     itemDefaultName: 'Item {id}',
     slidePathName: 'Floral Path',
     instanceId: 'InstanceID',
+    lampState: {
+      label: 'Lamp State',
+      off: 'Off',
+      on: 'On',
+      effect: 'Effect',
+    },
     group: 'Group',
     ungroup: 'Ungroup',
     groupOrigin: 'Group Origin',
@@ -1304,9 +1463,10 @@ export const enLocale = {
     },
     display: {
       label: 'Display Settings',
-      graphics: 'Furniture Rendering',
+      graphics: 'Graphics Quality',
       helpers: 'Display Aids',
-      iconSize: 'Icon/Block Size',
+      advanced: 'Performance & Cache',
+      iconSize: 'Icon Scale',
     },
     desktop: {
       label: 'Desktop Settings',
@@ -1467,5 +1627,23 @@ export const enLocale = {
     combinationPresets: 'Combination colors',
     combinationDefault: 'Default color',
     combinationPreset: 'Combination color {id}',
+  },
+
+  // Lighting Panel
+  lightingPanel: {
+    title: 'Lighting',
+    time: {
+      label: 'Time',
+    },
+    lamps: {
+      selectedScope: 'Selected Lamps',
+      sceneScope: 'Scene Lamps',
+      toggleAll: 'Toggle all lamps',
+      noneInSelection: 'Selected items contain no toggleable lamps',
+      viewAllInScene: 'View all scene lamps ({count})',
+      emptyScene: 'No toggleable lamps in this scene',
+      effect: 'Effect',
+      focus: 'Focus this lamp',
+    },
   },
 }

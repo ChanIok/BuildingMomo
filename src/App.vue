@@ -4,6 +4,7 @@ import { useMediaQuery } from '@vueuse/core'
 import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useLoadingStore } from '@/stores/loadingStore'
 import { useTabStore } from '@/stores/tabStore'
 import Toolbar from '@/components/layout/Toolbar.vue'
 import StatusBar from '@/components/layout/StatusBar.vue'
@@ -19,12 +20,14 @@ import EditorLayout from '@/components/layout/EditorLayout.vue'
 import 'vue-sonner/style.css'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useKeyboardShortcuts } from '@/composables/app/useKeyboardShortcuts'
+import { useAppUpdate } from '@/composables/app/useAppUpdate'
 import { useWorkspaceWorker } from '@/composables/workspace/useWorkspaceWorker'
 import { useCloudSchemeSync } from '@/composables/workspace/useCloudSchemeSync'
 import { useUIStore } from '@/stores/uiStore'
 import { useDesktopStore } from '@/stores/desktopStore'
 import { useCommandStore } from '@/stores/commandStore'
 import { removeLegacyDatabases } from '@/lib/persistence/legacyIdbCleanup'
+import { registerPerfDevBridge } from '@/lib/perf/renderProfiler'
 
 import {
   createAnalysisCaptureBridge,
@@ -41,6 +44,7 @@ const DocsViewer = useAsyncView(() => import('@/components/docs/DocsViewer.vue')
 const editorStore = useEditorStore()
 const gameDataStore = useGameDataStore()
 const settingsStore = useSettingsStore()
+const loadingStore = useLoadingStore()
 const captureBridge = createAnalysisCaptureBridge()
 const externalAiReady = ref(false)
 provide(analysisCaptureBridgeKey, captureBridge)
@@ -74,7 +78,13 @@ watch(
 const tabStore = useTabStore()
 const uiStore = useUIStore()
 const desktopStore = useDesktopStore()
-const { restore: restoreWorkspace, isWorkerActive, startMonitoring } = useWorkspaceWorker()
+const {
+  restore: restoreWorkspace,
+  isWorkerActive,
+  startMonitoring,
+  acquireTabOwnership,
+  promptConflictTakeover,
+} = useWorkspaceWorker()
 // 注册云协同单连接与「激活 tab ↔ 房间」同步（内有单例 watch）
 useCloudSchemeSync()
 
@@ -136,6 +146,9 @@ watch(
 // 全局快捷键系统（单例）
 useKeyboardShortcuts()
 
+// 版本更新检测与离线入口预热（生产环境生效）
+useAppUpdate()
+
 // 首屏就绪：有会话标记时需等 restore 完成；无标记时立即 true，避免 WelcomeScreen 闪烁
 const isAppReady = ref(false)
 const shouldShowRotateMask = computed(
@@ -193,6 +206,31 @@ async function importStartupSchemeCode(schemeCode: string | null) {
 
 // 初始化
 onMounted(async () => {
+  if (import.meta.env.DEV) {
+    registerPerfDevBridge({
+      importJson: (content: string, name = 'profile-scene.json') =>
+        editorStore.importJSONAsScheme(content, name),
+      getState: () => ({
+        isAppReady: isAppReady.value,
+        activeSchemeId: editorStore.activeSchemeId,
+        itemCount: editorStore.activeScheme?.items.value.length ?? 0,
+        activeRenderBackend: settingsStore.activeRenderBackend,
+        renderBackend: settingsStore.settings.renderBackend,
+        threeDisplayMode: settingsStore.settings.threeDisplayMode,
+        renderQuality: settingsStore.settings.renderQuality,
+        homeTerrainEnabled: settingsStore.settings.homeTerrainEnabled,
+        homeGrassDistance: settingsStore.settings.homeGrassDistance,
+        canUseExperimentalFeatures: settingsStore.canUseExperimentalFeatures,
+        isLoading: loadingStore.isLoading,
+      }),
+      setViewportConfig: (patch: Record<string, unknown>) => {
+        if (!settingsStore.isAuthenticated) {
+          void settingsStore.verifyPassword('dev', false)
+        }
+        Object.assign(settingsStore.settings, patch)
+      },
+    })
+  }
   desktopStore.init()
   // 清理废弃的监控导入历史库和 AI 开发期数据库。
   void removeLegacyDatabases()
@@ -206,6 +244,9 @@ onMounted(async () => {
 
   // 初始化游戏数据（异步加载）
   void gameDataStore.initialize()
+
+  // 先协商多标签页写入权，再恢复工作区或导入启动方案码，避免次标签页在启动期改写 localStorage 会话标记
+  const ownership = await acquireTabOwnership({ promptOnConflict: false })
 
   // 工作台恢复快路径：localStorage 标记为同步读取，用于决定是否等待 IndexedDB。
   // - 有标记：上次关闭时内存中仍有 tab，await restore 后再亮屏。
@@ -239,6 +280,10 @@ onMounted(async () => {
     startMonitoring()
   }
 
+  if (ownership === 'conflict') {
+    void promptConflictTakeover()
+  }
+
   // 启动时静默恢复文件监控（仅在已授权时生效，不会触发授权弹窗）
   commandStore.fileOps.restoreWatchModeSilently().catch((error: unknown) => {
     console.warn('[App] Silent watch mode restore failed:', error)
@@ -246,6 +291,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (import.meta.env.DEV) registerPerfDevBridge(undefined)
   document.removeEventListener('fullscreenchange', handleFullscreenChange)
 })
 </script>

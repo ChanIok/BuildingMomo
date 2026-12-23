@@ -62,6 +62,86 @@ export function useTransformSelection() {
   const { getSelectedItemsCenter } = useEditorManipulation()
 
   /**
+   * 包围盒范围（按需计算：仅在范围模式为 bbox 或调用方读取 bboxBounds 时触发）
+   */
+  const bboxBounds = computed<SelectionInfo['bboxBounds']>(() => {
+    const selected = editorStore.selectedItems
+    if (selected.length === 0) return null
+
+    const modelManager = getThreeModelManager()
+    const currentMode = settingsStore.settings.threeDisplayMode
+    const useWorking = uiStore.workingCoordinateSystem.enabled
+    const unitScale = new Vector3(1, 1, 1)
+    const cornerScratch = new Vector3()
+
+    let minX = Infinity
+    let minY = Infinity
+    let minZ = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    let maxZ = -Infinity
+    let hasPoint = false
+
+    const includeWorldPoint = (worldPoint: Vector3) => {
+      const dataPos = matrixTransform.worldPositionToData(worldPoint)
+      const p = useWorking ? uiStore.dataToWorking(dataPos) : dataPos
+      hasPoint = true
+      if (p.x < minX) minX = p.x
+      if (p.y < minY) minY = p.y
+      if (p.z < minZ) minZ = p.z
+      if (p.x > maxX) maxX = p.x
+      if (p.y > maxY) maxY = p.y
+      if (p.z > maxZ) maxZ = p.z
+    }
+
+    for (const item of selected) {
+      if (isSlidePathItem(item)) {
+        const box = getSlidePathWorldBox(item)
+        if (box) {
+          const { min, max } = box
+          for (const x of [min.x, max.x]) {
+            for (const y of [min.y, max.y]) {
+              for (const z of [min.z, max.z]) {
+                cornerScratch.set(x, y, z)
+                includeWorldPoint(cornerScratch)
+              }
+            }
+          }
+        }
+        continue
+      }
+
+      const {
+        worldMatrix: matrix,
+        useModelScale,
+        modelBox,
+      } = buildDisplayWorldMatrixFromItem(item, {
+        currentMode,
+        getFurnitureSize: (gameId) => gameDataStore.getFurnitureSize(gameId),
+        getModelConfig: (gameId) => gameDataStore.getFurnitureModelConfig(gameId),
+        getModelBoundingBox: (gameId) => modelManager.getModelBoundingBox(gameId),
+      })
+
+      let obb: OBB
+      if (useModelScale && modelBox) {
+        obb = getOBBFromMatrixAndModelBox(matrix, modelBox)
+      } else {
+        obb = getOBBFromMatrix(matrix, unitScale)
+      }
+
+      for (const corner of obb.getCorners()) {
+        includeWorldPoint(corner)
+      }
+    }
+
+    if (!hasPoint) return null
+    return {
+      min: { x: minX, y: minY, z: minZ },
+      max: { x: maxX, y: maxY, z: maxZ },
+    }
+  })
+
+  /**
    * 选区信息 computed
    */
   const selectionInfo = computed<SelectionInfo | null>(() => {
@@ -69,9 +149,9 @@ export function useTransformSelection() {
     if (!scheme) return null
     const ids = scheme.selectedItemIds.value
     if (ids.size === 0) return null
-    const selected = scheme.items.value.filter((item) => ids.has(item.internalId))
+    const selected = editorStore.selectedItems
 
-    const reference = resolveSelectionReference(scheme)
+    const reference = resolveSelectionReference(scheme, ids, editorStore.collectionIndices)
     const originItem = reference?.item ?? null
     const originItemId = originItem?.internalId ?? null
 
@@ -93,10 +173,7 @@ export function useTransformSelection() {
     const center = uiStore.dataToWorking(dataCenter)
 
     // 使用 uiStore 的统一方法获取有效的坐标系旋转（视觉空间）
-    const effectiveCoordRotation = uiStore.getEffectiveCoordinateRotation(
-      scheme.selectedItemIds.value,
-      editorStore.itemsMap
-    )
+    const effectiveCoordRotation = uiStore.getEffectiveCoordinateRotation(ids, editorStore.itemsMap)
 
     // 旋转角度（用于绝对模式显示）
     let rotation = { x: 0, y: 0, z: 0 }
@@ -133,29 +210,34 @@ export function useTransformSelection() {
       }
     } else if (selected.length > 1) {
       // 多选时计算平均缩放
-      const scales = selected.map((item) => item.extra.Scale || { X: 1, Y: 1, Z: 1 })
-      const avgX = scales.reduce((sum, s) => sum + s.X, 0) / scales.length
-      const avgY = scales.reduce((sum, s) => sum + s.Y, 0) / scales.length
-      const avgZ = scales.reduce((sum, s) => sum + s.Z, 0) / scales.length
-      scale = { x: avgX, y: avgY, z: avgZ }
+      let sumX = 0
+      let sumY = 0
+      let sumZ = 0
+      for (const item of selected) {
+        const s = item.extra.Scale
+        sumX += s ? s.X : 1
+        sumY += s ? s.Y : 1
+        sumZ += s ? s.Z : 1
+      }
+      scale = {
+        x: sumX / selected.length,
+        y: sumY / selected.length,
+        z: sumZ / selected.length,
+      }
     }
 
     // 边界（最小/最大值）- 轴点范围
     let bounds = null
     if (selected.length > 0) {
-      // 使用 uiStore 统一 API 转换每个点：数据空间 -> 工作坐标系
-      const transformedPoints = selected.map((i) =>
-        uiStore.dataToWorking({ x: i.x, y: i.y, z: i.z })
-      )
-
-      // 使用 reduce 代替 spread 避免大数组栈溢出
-      let minX = Infinity,
-        minY = Infinity,
-        minZ = Infinity
-      let maxX = -Infinity,
-        maxY = -Infinity,
-        maxZ = -Infinity
-      for (const p of transformedPoints) {
+      const useWorking = uiStore.workingCoordinateSystem.enabled
+      let minX = Infinity
+      let minY = Infinity
+      let minZ = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
+      let maxZ = -Infinity
+      for (const item of selected) {
+        const p = useWorking ? uiStore.dataToWorking(item) : item
         if (p.x < minX) minX = p.x
         if (p.y < minY) minY = p.y
         if (p.z < minZ) minZ = p.z
@@ -170,94 +252,12 @@ export function useTransformSelection() {
       }
     }
 
-    // 包围盒范围（考虑尺寸、旋转、缩放）
-    // 使用 collision.ts 的 OBB 工具，与 Gizmo 吸附功能保持一致
-    let bboxBounds = null
-    if (selected.length > 0) {
-      const modelManager = getThreeModelManager()
-      const allCorners: { x: number; y: number; z: number }[] = []
-      const currentMode = settingsStore.settings.threeDisplayMode
-
-      for (const item of selected) {
-        if (isSlidePathItem(item)) {
-          const box = getSlidePathWorldBox(item)
-          if (box) {
-            const min = box.min
-            const max = box.max
-            const corners = [
-              new Vector3(min.x, min.y, min.z),
-              new Vector3(min.x, min.y, max.z),
-              new Vector3(min.x, max.y, min.z),
-              new Vector3(min.x, max.y, max.z),
-              new Vector3(max.x, min.y, min.z),
-              new Vector3(max.x, min.y, max.z),
-              new Vector3(max.x, max.y, min.z),
-              new Vector3(max.x, max.y, max.z),
-            ]
-
-            for (const corner of corners) {
-              const dataPos = matrixTransform.worldPositionToData(corner)
-              allCorners.push(uiStore.dataToWorking(dataPos))
-            }
-          }
-          continue
-        }
-
-        const {
-          worldMatrix: matrix,
-          useModelScale,
-          modelBox,
-        } = buildDisplayWorldMatrixFromItem(item, {
-          currentMode,
-          getFurnitureSize: (gameId) => gameDataStore.getFurnitureSize(gameId),
-          getModelConfig: (gameId) => gameDataStore.getFurnitureModelConfig(gameId),
-          getModelBoundingBox: (gameId) => modelManager.getModelBoundingBox(gameId),
-        })
-
-        // 生成 OBB（封装了 8 角点计算）
-        let obb: OBB
-        if (useModelScale && modelBox) {
-          obb = getOBBFromMatrixAndModelBox(matrix, modelBox)
-        } else {
-          obb = getOBBFromMatrix(matrix, new Vector3(1, 1, 1))
-        }
-
-        // 获取 OBB 的 8 个角点
-        const corners = obb.getCorners()
-
-        // 转换到工作坐标系（如果启用）
-        // OBB 角点已经在世界空间，需要转换到数据空间语义后再转换到工作坐标系
-        for (const corner of corners) {
-          // 世界空间 -> 数据空间
-          const dataPos = matrixTransform.worldPositionToData(corner)
-          // 数据空间 -> 工作坐标系
-          allCorners.push(uiStore.dataToWorking(dataPos))
-        }
-      }
-
-      // 计算 AABB（使用循环代替 spread 避免大数组栈溢出）
-      if (allCorners.length > 0) {
-        let minX = Infinity,
-          minY = Infinity,
-          minZ = Infinity
-        let maxX = -Infinity,
-          maxY = -Infinity,
-          maxZ = -Infinity
-        for (const p of allCorners) {
-          if (p.x < minX) minX = p.x
-          if (p.y < minY) minY = p.y
-          if (p.z < minZ) minZ = p.z
-          if (p.x > maxX) maxX = p.x
-          if (p.y > maxY) maxY = p.y
-          if (p.z > maxZ) maxZ = p.z
-        }
-
-        bboxBounds = {
-          min: { x: minX, y: minY, z: minZ },
-          max: { x: maxX, y: maxY, z: maxZ },
-        }
-      }
-    }
+    const partialCollection =
+      getSelectedCollection(scheme, ids, editorStore.collectionIndices)?.complete === false
+    const originCollectionName =
+      reference?.kind === 'collection'
+        ? scheme.collectionTree.value.nodes.find((node) => node.id === reference.id)?.name
+        : undefined
 
     return {
       count: selected.length,
@@ -265,13 +265,12 @@ export function useTransformSelection() {
       rotation,
       scale,
       bounds,
-      bboxBounds,
+      get bboxBounds() {
+        return bboxBounds.value
+      },
       originItemId,
-      partialCollection: getSelectedCollection(scheme)?.complete === false,
-      originCollectionName:
-        reference?.kind === 'collection'
-          ? scheme.collectionTree.value.nodes.find((node) => node.id === reference.id)?.name
-          : undefined,
+      partialCollection,
+      originCollectionName,
     }
   })
 
@@ -279,24 +278,19 @@ export function useTransformSelection() {
    * 获取当前选中物品的变换约束信息
    */
   const transformConstraints = computed<TransformConstraints | null>(() => {
-    if (!selectionInfo.value) return null
-
-    const scheme = editorStore.activeScheme
-    if (!scheme) return null
-
-    const selected = scheme.items.value.filter((item) =>
-      scheme.selectedItemIds.value.has(item.internalId)
-    )
-
+    const selected = editorStore.selectedItems
     if (selected.length === 0) return null
 
-    // 多选时取交集（最严格限制）
+    // 多选时取交集（最严格限制）；按 gameId 去重避免重复查询。
     let scaleMin = 0
     let scaleMax = Infinity
     let canRotateX = true
     let canRotateY = true
+    const seenGameIds = new Set<number>()
 
     for (const item of selected) {
+      if (seenGameIds.has(item.gameId)) continue
+      seenGameIds.add(item.gameId)
       const furniture = gameDataStore.getFurniture(item.gameId)
       if (furniture) {
         const range = gameDataStore.getFurnitureScaleRange(item.gameId)!

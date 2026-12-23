@@ -1,13 +1,27 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { BoxGeometry, Color, Group, InstancedMesh, Matrix4, MeshBasicMaterial } from 'three'
+import {
+  BoxGeometry,
+  Color,
+  Group,
+  InstancedMesh,
+  Matrix4,
+  MeshBasicMaterial,
+  Vector3,
+} from 'three'
 import { useLoadingStore } from '@/stores/loadingStore'
-import { useModelMode } from '@/composables/renderer/modes/useModelMode'
+import {
+  PROGRESSIVE_STREAM_ASSET_THRESHOLD,
+  prioritizeAssetIdsForCamera,
+  useModelMode,
+} from '@/composables/renderer/modes/useModelMode'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import { invalidateScene } from '@/composables/viewport/useSceneInvalidate'
 
 const state = vi.hoisted(() => ({
   editor: {
     activeScheme: null as any,
+    itemsMap: new Map<string, any>(),
     sceneVersion: 0,
     renderItemIds: null as ReadonlySet<string> | null,
     getRenderChanges: vi.fn(() => null as any),
@@ -63,6 +77,7 @@ beforeEach(() => {
   state.settings.modelAssetProfile = 'full'
   state.settings.materialAssetProfile = 'full'
   state.editor.activeScheme = { id: 'scheme-a', items: { value: [item('a')] } }
+  state.editor.itemsMap = new Map()
   state.editor.sceneVersion = 0
   state.editor.renderItemIds = null
   state.editor.getRenderChanges.mockReset().mockReturnValue(null)
@@ -89,7 +104,7 @@ beforeEach(() => {
     root: new Group(),
     batches,
     getConfig: () => ({ componentCount: 1, customData: [0], colorings: {} }),
-    getModelBounds: () => undefined,
+    getModelBounds: () => null,
     getInstance: (id: string) => instances.get(id),
     getBatchInstances: (id: number) =>
       [...instances]
@@ -208,10 +223,66 @@ it('sends ordinary edits through the incremental API without replacing meshes or
   expect(await mode.rebuild()).toBe(true)
   expect(mode.meshMap.value).toBe(visible)
   expect(mode.structureChanged).toBe(false)
+  expect(mode.matricesChanged).toBe(true)
   expect(state.layer.replaceAll).toHaveBeenCalledTimes(1)
   expect(state.layer.load).toHaveBeenCalledTimes(1)
   expect(state.layer.updateMatrices.mock.calls[0][0][0].matrix.elements[12]).toBe(42)
+  expect(state.layer.updateDyes).not.toHaveBeenCalled()
+  mode.dispose()
+})
+
+it('updates only dyes without touching matrices or invalidating shadows on dye-only edits', async () => {
+  state.layer.getConfig = () => ({
+    componentCount: 1,
+    customData: [0],
+    colorings: { '0': { '1': [[0, 77]] } },
+  })
+  const base = item('a')
+  state.editor.activeScheme.items.value = [base]
+  const mode = useModelMode()
+  await mode.rebuild()
+  vi.mocked(invalidateScene).mockClear()
+  state.layer.updateMatrices.mockClear()
+  state.layer.updateDyes.mockClear()
+
+  // Dye-only edit: only updateDyes runs, no matrix upload or shadow invalidation.
+  const dyed = { ...base, extra: { ...base.extra, ColorMap: { '0': 1 } } }
+  state.editor.activeScheme.items.value = [dyed]
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(new Map([['a', dyed]]))
+  expect(await mode.rebuild()).toBe(true)
+  expect(mode.structureChanged).toBe(false)
+  expect(mode.matricesChanged).toBe(false)
+  expect(state.layer.updateMatrices).not.toHaveBeenCalled()
   expect(state.layer.updateDyes).toHaveBeenCalledTimes(1)
+  expect(Array.from(state.layer.updateDyes.mock.calls[0][0][0].values)).toEqual([77])
+  expect(invalidateScene).not.toHaveBeenCalledWith({ shadows: true })
+
+  // Group-only edit: neither matrices nor dyes are uploaded.
+  state.layer.updateMatrices.mockClear()
+  state.layer.updateDyes.mockClear()
+  const grouped = { ...dyed, groupId: 5 }
+  state.editor.activeScheme.items.value = [grouped]
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(new Map([['a', grouped]]))
+  expect(await mode.rebuild()).toBe(true)
+  expect(mode.structureChanged).toBe(false)
+  expect(mode.matricesChanged).toBe(false)
+  expect(state.layer.updateMatrices).not.toHaveBeenCalled()
+  expect(state.layer.updateDyes).not.toHaveBeenCalled()
+  expect(invalidateScene).not.toHaveBeenCalledWith({ shadows: true })
+
+  // Combined transform + dye edit updates both.
+  const movedAndReset = { ...grouped, x: 99, extra: { ...grouped.extra, ColorMap: {} } }
+  state.editor.activeScheme.items.value = [movedAndReset]
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(new Map([['a', movedAndReset]]))
+  expect(await mode.rebuild()).toBe(true)
+  expect(mode.matricesChanged).toBe(true)
+  expect(state.layer.updateMatrices).toHaveBeenCalledTimes(1)
+  expect(state.layer.updateDyes).toHaveBeenCalledTimes(1)
+  expect(Array.from(state.layer.updateDyes.mock.calls[0][0][0].values)).toEqual([0])
+
   mode.dispose()
 })
 
@@ -643,7 +714,7 @@ it('ignores hidden edits and updates membership through the normal incremental s
   const hiddenChange = { ...outside, x: 300 }
   state.editor.activeScheme.items.value = [hiddenChange, inside, peer]
   state.editor.sceneVersion++
-  state.editor.getRenderChanges.mockReturnValue(new Map([['outside', hiddenChange]]))
+  state.editor.getRenderChanges.mockReturnValueOnce(new Map([['outside', hiddenChange]]))
   await mode.rebuild()
   expect(state.layer.load).not.toHaveBeenCalled()
   expect(state.layer.upsert).not.toHaveBeenCalled()
@@ -651,6 +722,7 @@ it('ignores hidden edits and updates membership through the normal incremental s
   const moved = { ...inside, x: 42 }
   state.editor.activeScheme.items.value = [hiddenChange, moved, peer]
   state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValueOnce(new Map([['inside', moved]]))
   await mode.rebuild()
   expect(state.layer.updateMatrices.mock.calls.at(-1)[0][0].matrix.elements[12]).toBe(42)
   const incoming = { ...hiddenChange, groupId: 7 }
@@ -803,5 +875,408 @@ it('fills newly visible slots when a previously capped scene shrinks back under 
   expect(await pending).toBe(true)
   expect([...mode.idToIndexMap.value.keys()].sort()).toEqual(['b', 'c'])
   expect(state.layer.getInstance('c')).toBeDefined()
+  mode.dispose()
+})
+
+it('hides fallbackMesh whenever count is zero so empty instanced meshes do not compile shaders', async () => {
+  state.editor.activeScheme.items.value = [item('model-item', 1)]
+  const mode = useModelMode()
+  await mode.rebuild()
+  expect(mode.fallbackMesh.value?.count).toBe(0)
+  expect(mode.fallbackMesh.value?.visible).toBe(false)
+
+  // Adding a fallback item reveals fallbackMesh.
+  state.layer.getConfig = (id: number) =>
+    id === 99 ? undefined : { componentCount: 1, customData: [0], colorings: {} }
+  state.editor.activeScheme.items.value = [item('model-item', 1), item('missing-item', 99)]
+  state.editor.sceneVersion++
+  await mode.rebuild()
+  expect(mode.fallbackMesh.value?.count).toBe(1)
+  expect(mode.fallbackMesh.value?.visible).toBe(true)
+
+  // Hiding instances hides fallbackMesh cleanly.
+  mode.hideInstances()
+  expect(mode.fallbackMesh.value?.count).toBe(0)
+  expect(mode.fallbackMesh.value?.visible).toBe(false)
+  mode.dispose()
+})
+
+it('prioritizes in-frustum near-camera and large landmark assets before distant or behind-camera assets', () => {
+  const nearSmall = { ...item('n1', 10), x: 300, y: 0, z: 0 }
+  const nearLarge = { ...item('n2', 20), x: 400, y: 0, z: 0 }
+  const farAhead = { ...item('f1', 30), x: 6000, y: 0, z: 0 }
+  const behindCam = { ...item('b1', 40), x: -200, y: 0, z: 0 }
+  const sizes: Record<number, [number, number, number]> = {
+    10: [80, 80, 80],
+    20: [1200, 1200, 400],
+    30: [100, 100, 100],
+    40: [200, 200, 200],
+  }
+
+  const ordered = prioritizeAssetIdsForCamera(
+    [40, 30, 10, 20],
+    [behindCam, farAhead, nearSmall, nearLarge],
+    { position: [0, 0, 100], target: [1000, 0, 0] },
+    (id) => sizes[id]
+  )
+  // Large near landmark beats small near item by footprint bonus, both beat far ahead, behind camera is last.
+  expect(ordered).toEqual([20, 10, 30, 40])
+})
+
+it('streams large scenes progressively in camera-prioritized chunks while revealing fallback proxies immediately', async () => {
+  const totalTypes = PROGRESSIVE_STREAM_ASSET_THRESHOLD + 6
+  const items = Array.from({ length: totalTypes }, (_, i) => ({
+    ...item(`item-${i}`, i + 1),
+    x: (totalTypes - i) * 200,
+    y: 0,
+    z: 0,
+  }))
+  state.editor.activeScheme.items.value = items
+
+  const loadOrder: number[] = []
+  let releaseFirstAsset!: () => void
+  let firstAssetBlocked = false
+  state.layer.load.mockImplementation(async ([id]: number[], task: any) => {
+    loadOrder.push(id!)
+    if (!firstAssetBlocked) {
+      firstAssetBlocked = true
+      await new Promise<void>((resolve) => {
+        releaseFirstAsset = resolve
+      })
+    }
+    task.onProgress?.({ phase: 'loading', completed: 1, total: 1 })
+    task.onProgress?.({ phase: 'preparing', completed: 1, total: 1 })
+  })
+
+  const commits: number[] = []
+  const mode = useModelMode()
+  const pending = mode.rebuild({
+    getCameraPose: () => ({ position: [0, 0, 200], target: [1000, 0, 0] }),
+    onProgressiveCommit: () => commits.push(mode.fallbackMesh.value?.count ?? 0),
+  })
+
+  await vi.waitFor(() => expect(releaseFirstAsset).toBeTypeOf('function'))
+  // Initial reveal publishes all placeholders immediately; while the first asset is still blocked,
+  // sibling continuous workers already flush the first 16-asset chunk without stalling on the straggler!
+  await vi.waitFor(() => expect(state.layer.upsert).toHaveBeenCalledTimes(1))
+  expect(state.layer.root.visible).toBe(true)
+  expect(commits[0]).toBe(totalTypes)
+  expect(mode.fallbackMesh.value?.visible).toBe(true)
+  expect(mode.fallbackMesh.value?.count).toBeLessThan(totalTypes)
+  // Closest items (highest gameId with smallest x) are requested first.
+  expect(loadOrder[0]).toBe(totalTypes)
+
+  releaseFirstAsset()
+  expect(await pending).toBe(true)
+  // Two progressive chunks were upserted and fallbackMesh shrank down to 0.
+  expect(state.layer.upsert).toHaveBeenCalledTimes(2)
+  expect(mode.fallbackMesh.value?.count).toBe(0)
+  expect(mode.fallbackMesh.value?.visible).toBe(false)
+  expect(mode.idToIndexMap.value.size).toBe(totalTypes)
+  expect(commits.length).toBeGreaterThanOrEqual(3)
+  expect(commits[0]).toBe(totalTypes)
+  expect(commits.at(-1)).toBe(0)
+  mode.dispose()
+})
+
+it('handles fallback transforms incrementally and skips redundant duplicate preview matrix uploads', async () => {
+  state.layer.getConfig = (id: number) =>
+    id === 99 ? undefined : { componentCount: 1, customData: [0], colorings: {} }
+  const modelItem = item('m1', 1)
+  const fallbackItem = item('f1', 99)
+  state.editor.activeScheme.items.value = [modelItem, fallbackItem]
+  const mode = useModelMode()
+  await mode.rebuild()
+
+  state.layer.load.mockClear()
+  state.layer.replaceAll.mockClear()
+  state.layer.upsert.mockClear()
+  state.layer.updateMatrices.mockClear()
+
+  // Simulate Gizmo drag pushing preview matrix for modelItem prior to mouseUp commit.
+  state.layer.root.updateMatrixWorld(true)
+  const movedModel = { ...modelItem, x: 120 }
+  const movedFallback = { ...fallbackItem, x: 250 }
+  const previewWorld = new Matrix4().makeTranslation(120, 0, 0)
+  mode.updateMatrices(new Map([['m1', previewWorld]]))
+  expect(state.layer.updateMatrices).toHaveBeenCalledTimes(1)
+  state.layer.updateMatrices.mockClear()
+
+  state.editor.activeScheme.items.value = [movedModel, movedFallback]
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(
+    new Map([
+      ['m1', movedModel],
+      ['f1', movedFallback],
+    ])
+  )
+
+  expect(await mode.rebuild()).toBe(true)
+  expect(mode.structureChanged).toBe(false)
+  expect(mode.matricesChanged).toBe(true)
+  expect(state.layer.load).not.toHaveBeenCalled()
+  expect(state.layer.upsert).not.toHaveBeenCalled()
+  // Duplicate model matrix upload was skipped because preview already matched the committed transform.
+  expect(state.layer.updateMatrices).not.toHaveBeenCalled()
+  // Fallback item matrix updated in place on fallbackMesh.
+  const fbMat = new Matrix4()
+  mode.fallbackMesh.value!.getMatrixAt(0, fbMat)
+  expect(fbMat.elements[12]).toBe(250)
+  mode.dispose()
+})
+
+it('passes resolved lamp state on replaceAll and updates incrementally via setInstanceState with upsert fallback', async () => {
+  const setInstanceState = vi.fn(() => true)
+  state.layer.setInstanceState = setInstanceState
+
+  const lampA = {
+    ...item('lamp-a', 1),
+    extra: { Scale: { X: 1, Y: 1, Z: 1 }, ColorMap: {}, state: 2, X6StateMachineID: 1 },
+  }
+  const lampB = {
+    ...item('lamp-b', 2),
+    extra: { Scale: { X: 1, Y: 1, Z: 1 }, ColorMap: {}, X6StateMachineID: 0 },
+  }
+  state.editor.activeScheme.items.value = [lampA, lampB]
+  const mode = useModelMode()
+  await mode.rebuild()
+
+  expect(state.layer.replaceAll).toHaveBeenCalledWith(
+    [
+      expect.objectContaining({ id: 'lamp-a', state: 2 }),
+      expect.objectContaining({ id: 'lamp-b', state: 0 }),
+    ],
+    expect.any(Object)
+  )
+
+  state.layer.load.mockClear()
+  state.layer.upsert.mockClear()
+  state.layer.updateMatrices.mockClear()
+  state.layer.updateDyes.mockClear()
+
+  // Incremental O(1) lamp state toggle via layer.setInstanceState.
+  const updatedLampA = { ...lampA, extra: { ...lampA.extra, state: 0, X6StateMachineID: 0 } }
+  state.editor.activeScheme.items.value = [updatedLampA, lampB]
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(new Map([['lamp-a', updatedLampA]]))
+
+  expect(await mode.rebuild()).toBe(true)
+  expect(mode.structureChanged).toBe(false)
+  expect(mode.matricesChanged).toBe(false)
+  expect(setInstanceState).toHaveBeenCalledTimes(1)
+  expect(setInstanceState).toHaveBeenCalledWith('lamp-a', 0)
+  expect(state.layer.upsert).not.toHaveBeenCalled()
+  expect(state.layer.updateMatrices).not.toHaveBeenCalled()
+
+  // Fallback to layer.upsert when setInstanceState is unavailable.
+  delete state.layer.setInstanceState
+  const restoredLampA = {
+    ...updatedLampA,
+    extra: { ...updatedLampA.extra, state: 1, X6StateMachineID: 1 },
+  }
+  state.editor.activeScheme.items.value = [restoredLampA, lampB]
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(new Map([['lamp-a', restoredLampA]]))
+
+  expect(await mode.rebuild()).toBe(true)
+  expect(state.layer.upsert).toHaveBeenCalledTimes(1)
+  expect(state.layer.upsert).toHaveBeenCalledWith(
+    [expect.objectContaining({ id: 'lamp-a', state: 1 })],
+    expect.any(Object)
+  )
+  mode.dispose()
+})
+
+it('calls layer.clearUnused on scheme replacement, filters getRenderChanges under unchanged renderItemIds scope, and tracks matricesApplied', async () => {
+  const clearUnused = vi.fn()
+  state.layer.clearUnused = clearUnused
+
+  const itemA = item('a', 1, 1)
+  const itemB = item('b', 2, 2)
+  state.editor.activeScheme.items.value = [itemA, itemB]
+  state.editor.renderItemIds = new Set(['a'])
+
+  const mode = useModelMode()
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).toHaveBeenCalledTimes(1)
+  expect(mode.matricesApplied).toBe(true)
+
+  // With unchanged non-null renderItemIds scope, incremental move uses getRenderChanges instead of full diff.
+  state.layer.root.updateMatrixWorld(true)
+  state.layer.updateMatrices.mockClear()
+  const movedA = { ...itemA, x: 50 }
+  const movedHiddenB = { ...itemB, x: 99 }
+  mode.updateMatrices(new Map([['a', new Matrix4().makeTranslation(50, 0, 0)]]))
+  state.layer.updateMatrices.mockClear()
+
+  state.editor.activeScheme.items.value = [movedA, movedHiddenB]
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(
+    new Map([
+      ['a', movedA],
+      ['b', movedHiddenB],
+    ])
+  )
+
+  expect(await mode.rebuild()).toBe(true)
+  expect(state.editor.getRenderChanges).toHaveBeenCalled()
+  expect(mode.structureChanged).toBe(false)
+  expect(mode.matricesChanged).toBe(true)
+  // Preview already pushed movedA's matrix, so matricesApplied is false and no redundant outline/layer upload runs.
+  expect(mode.matricesApplied).toBe(false)
+  expect(state.layer.updateMatrices).not.toHaveBeenCalled()
+  expect(mode.changedItems.map((entry) => entry.internalId)).toEqual(['a'])
+
+  // Switching to another scheme triggers clearUnused to evict unused previous-scheme assets.
+  clearUnused.mockClear()
+  state.editor.activeScheme = { id: 'scheme-b', items: { value: [item('c', 3)] } }
+  state.editor.renderItemIds = null
+  state.editor.sceneVersion++
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).toHaveBeenCalledTimes(1)
+
+  mode.dispose()
+})
+
+it('integrates native spline meshes, diffs TempInfo.points, previews single-node edits, and skips progressive placeholders for slide paths', async () => {
+  const splineMesh = new InstancedMesh(new BoxGeometry(10, 10, 10), new MeshBasicMaterial(), 1)
+  splineMesh.count = 1
+  const splineMeshes = new Map<string, InstancedMesh>([['slide-1', splineMesh]])
+  const updateSplinePoints = vi.fn(() => true)
+  state.layer.getSplineMeshes = () => splineMeshes
+  state.layer.updateSplinePoints = updateSplinePoints
+
+  const slideV1 = {
+    ...item('slide-1', SLIDE_PATH_GAME_ID),
+    extra: {
+      Scale: { X: 1, Y: 1, Z: 1 },
+      ColorMap: {},
+      TempInfo: {
+        points: [
+          [0, 0, 0],
+          [0, 400, 0],
+        ],
+      },
+    },
+  }
+  state.editor.activeScheme.items.value = [slideV1]
+  state.editor.itemsMap = new Map([['slide-1', slideV1]])
+
+  const mode = useModelMode()
+  expect(await mode.rebuild()).toBe(true)
+  expect(state.layer.replaceAll).toHaveBeenCalledWith(
+    [
+      expect.objectContaining({
+        id: 'slide-1',
+        assetId: SLIDE_PATH_GAME_ID,
+        splinePoints: [
+          [0, 0, 0],
+          [0, 400, 0],
+        ],
+      }),
+    ],
+    expect.any(Object)
+  )
+  expect(mode.meshMap.value.get('spline:slide-1')).toBe(splineMesh)
+  expect(mode.internalIdToMeshInfo.value.get('slide-1')).toEqual({
+    meshKey: 'spline:slide-1',
+    localIndex: 0,
+  })
+
+  // Incremental TempInfo.points edit updates spline points without full rebuild.
+  const slideV2 = {
+    ...slideV1,
+    extra: {
+      ...slideV1.extra,
+      TempInfo: {
+        points: [
+          [0, 0, 0],
+          [0, 700, 50],
+        ],
+      },
+    },
+  }
+  state.editor.activeScheme.items.value = [slideV2]
+  state.editor.itemsMap = new Map([['slide-1', slideV2]])
+  state.editor.sceneVersion++
+  state.editor.getRenderChanges.mockReturnValue(new Map([['slide-1', slideV2]]))
+  expect(await mode.rebuild()).toBe(true)
+  expect(mode.structureChanged).toBe(false)
+  expect(mode.splineChanged).toBe(true)
+  expect(updateSplinePoints).toHaveBeenCalledWith(
+    'slide-1',
+    [
+      [0, 0, 0],
+      [0, 700, 50],
+    ],
+    expect.any(Matrix4)
+  )
+
+  // Live single-node preview updates spline points and clearSlidePathPreview restores committed points.
+  updateSplinePoints.mockClear()
+  vi.mocked(invalidateScene).mockClear()
+  expect(mode.previewSlidePathPoint('slide-1', 1, new Vector3(900, 0, 120))).toBe(true)
+  expect(updateSplinePoints).toHaveBeenCalledWith(
+    'slide-1',
+    [
+      [0, 0, 0],
+      [0, 900, 120],
+    ],
+    expect.any(Matrix4)
+  )
+  expect(invalidateScene).toHaveBeenCalledWith({ shadows: true })
+
+  updateSplinePoints.mockClear()
+  expect(mode.clearSlidePathPreview()).toBe('slide-1')
+  expect(updateSplinePoints).toHaveBeenCalledWith(
+    'slide-1',
+    [
+      [0, 0, 0],
+      [0, 700, 50],
+    ],
+    expect.any(Matrix4)
+  )
+
+  // hideInstances() restores an active spline preview back to committed points before hiding.
+  expect(mode.previewSlidePathPoint('slide-1', 1, new Vector3(1100, 0, 200))).toBe(true)
+  updateSplinePoints.mockClear()
+  mode.hideInstances()
+  expect(updateSplinePoints).toHaveBeenCalledWith(
+    'slide-1',
+    [
+      [0, 0, 0],
+      [0, 700, 50],
+    ],
+    expect.any(Matrix4)
+  )
+  expect(mode.clearSlidePathPreview()).toBeNull()
+
+  // Progressive streaming skips tiny [10,10,10] placeholder boxes for slide paths with a model config.
+  const manyItems = Array.from({ length: PROGRESSIVE_STREAM_ASSET_THRESHOLD + 2 }, (_, idx) =>
+    item(`f-${idx}`, 2000 + idx)
+  )
+  manyItems.push(slideV2)
+  const pendingLoadResolvers: Array<() => void> = []
+  state.layer.load.mockImplementation(
+    () =>
+      new Promise<void>((resolve) => {
+        pendingLoadResolvers.push(resolve)
+      })
+  )
+  state.editor.activeScheme = { id: 'scheme-prog', items: { value: manyItems } }
+  state.editor.sceneVersion++
+  const progressivePromise = mode.rebuild()
+  await vi.waitFor(() => expect(pendingLoadResolvers.length).toBeGreaterThan(0))
+  expect(mode.fallbackMesh.value).not.toBeNull()
+  expect(mode.fallbackMesh.value!.count).toBe(PROGRESSIVE_STREAM_ASSET_THRESHOLD + 2)
+  expect(mode.internalIdToMeshInfo.value.get('slide-1')?.meshKey).not.toBe('-1')
+
+  mode.cancelPending()
+  for (const resolve of pendingLoadResolvers) resolve()
+  await progressivePromise
+
+  splineMesh.geometry.dispose()
+  ;(splineMesh.material as MeshBasicMaterial).dispose()
+  splineMesh.dispose()
   mode.dispose()
 })

@@ -38,15 +38,12 @@ const modelQueries = {
       vertexCount: geometry.getAttribute('position').count,
       triangleCount: (geometry.index?.count ?? geometry.getAttribute('position').count) / 3,
       boundingBox: { min: box.min.toArray(), max: box.max.toArray(), size: size.toArray() },
-      textureReferences: materials.reduce(
-        (sum, material) =>
-          sum +
-          Object.values(material.userData.textureInputs ?? {}).reduce<number>(
-            (count, input: any) => count + input.images.length,
-            0
-          ),
-        0
-      ),
+      textureReferences: materials.reduce((sum, material) => {
+        const inputs = material.userData.textureInputs as
+          Record<string, { images: readonly unknown[] }> | undefined
+        if (!inputs) return sum
+        return sum + Object.values(inputs).reduce((count, input) => count + input.images.length, 0)
+      }, 0),
       meshMaterialCounts:
         furnitureRender.value?.getConfig(id)?.meshes.map((mesh) => mesh.slots.length) ?? [],
     }

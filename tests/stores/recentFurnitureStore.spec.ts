@@ -136,3 +136,45 @@ it('adds a default same-type item through the existing command and undoes it in 
     getAddPositionFn.value = null
   }
 })
+
+it('records SLIDE_PATH_GAME_ID in recentIds when cataloged and initializes default non-aliased TempInfo.points on add', async () => {
+  const { gameData, recent } = setup()
+  gameData.furnitureData[SLIDE_PATH_GAME_ID] = {
+    name_cn: '飞花道',
+    name_en: 'Floral Path',
+    icon: 'slide-path',
+    size: [200, 400, 27],
+    scaleRange: [1, 1],
+    rotationAllowed: { x: false, y: false, z: true },
+    categoryId: 2004,
+  }
+
+  const { addFurnitureItem, getAddPositionFn } = useEditorItemAdd()
+  getAddPositionFn.value = () => [100, 200, 30]
+  try {
+    const first = addFurnitureItem(SLIDE_PATH_GAME_ID)!
+    await nextTick()
+    expect(recent.recentIds[0]).toBe(SLIDE_PATH_GAME_ID)
+    expect(first.extra.TempInfo).toEqual({
+      points: [
+        [0, 0, 0],
+        [0, 400, 0],
+      ],
+    })
+
+    const second = addFurnitureItem(SLIDE_PATH_GAME_ID)!
+    await nextTick()
+    expect(second.extra.TempInfo).toEqual({
+      points: [
+        [0, 0, 0],
+        [0, 400, 0],
+      ],
+    })
+    expect(first.extra.TempInfo).not.toBe(second.extra.TempInfo)
+    expect(first.extra.TempInfo!.points).not.toBe(second.extra.TempInfo!.points)
+    expect(first.extra.TempInfo!.points[0]).not.toBe(second.extra.TempInfo!.points[0])
+    expect(first.extra.TempInfo!.points[1]).not.toBe(second.extra.TempInfo!.points[1])
+  } finally {
+    getAddPositionFn.value = null
+  }
+})

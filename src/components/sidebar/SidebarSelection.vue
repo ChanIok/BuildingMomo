@@ -37,8 +37,8 @@ function removeTypeFromSelection(gameId: number, event: Event) {
   if (uiStore.sidebarHoveredGameId === gameId) {
     uiStore.setSidebarHoveredGameId(null)
   }
-  const toRemove = scheme.items.value
-    .filter((item) => scheme.selectedItemIds.value.has(item.internalId) && item.gameId === gameId)
+  const toRemove = editorStore.selectedItems
+    .filter((item) => item.gameId === gameId)
     .map((item) => item.internalId)
   if (toRemove.length > 0) {
     deselectItems(toRemove, { skipGroupExpansion: true, ignoreSelectionFilter: true })
@@ -67,19 +67,8 @@ function getItemDisplayName(item: AppItem, furniture: any) {
   return getFurnitureName(furniture, item.gameId)
 }
 
-function getItemIconUrl(itemId: number, hasFurniture: boolean) {
-  if (itemId === SLIDE_PATH_GAME_ID || !hasFurniture) return null
-  return gameDataStore.getIconUrl(itemId)
-}
-
 // 计算属性:选中物品列表
-const selectedItems = computed(() => {
-  const scheme = editorStore.activeScheme
-  if (!scheme) return []
-  const ids = scheme.selectedItemIds.value
-  if (ids.size === 0) return []
-  return scheme.items.value.filter((item) => ids.has(item.internalId))
-})
+const selectedItems = computed(() => editorStore.selectedItems)
 
 const selectedSingleItem = computed(() => {
   if (selectedItems.value.length !== 1) return null
@@ -145,8 +134,8 @@ const selectedItemDetails = computed(() => {
       type: 'single' as const,
       internalId: item.internalId,
       name: getItemDisplayName(item, furniture),
-      icon: getItemIconUrl(item.gameId, !!furniture),
-      hideIcon: item.gameId === SLIDE_PATH_GAME_ID,
+      icon: furniture ? gameDataStore.getIconUrl(item.gameId) : null,
+      hideIcon: !furniture && item.gameId === SLIDE_PATH_GAME_ID,
       itemId: item.gameId,
       instanceId: item.instanceId,
       dimensions,
@@ -177,8 +166,8 @@ const selectedItemDetails = computed(() => {
       itemStats.set(item.gameId, {
         itemId: item.gameId,
         name: getItemDisplayName(item, furniture),
-        icon: getItemIconUrl(item.gameId, !!furniture),
-        hideIcon: item.gameId === SLIDE_PATH_GAME_ID,
+        icon: furniture ? gameDataStore.getIconUrl(item.gameId) : null,
+        hideIcon: !furniture && item.gameId === SLIDE_PATH_GAME_ID,
         count: 1,
       })
     }
@@ -295,7 +284,9 @@ const canGroup = computed(() => canGroupSelection())
 
 const { canEditCollectionOrigin, clearCollectionOrigin } = useEditorCollectionOrigins()
 const collectionSelection = computed(() =>
-  editorStore.activeScheme ? getSelectedCollection(editorStore.activeScheme) : null
+  editorStore.activeScheme
+    ? getSelectedCollection(editorStore.activeScheme, undefined, editorStore.collectionIndices)
+    : null
 )
 const currentCollection = computed(() => collectionSelection.value?.node ?? null)
 const collectionFullySelected = computed(() => collectionSelection.value?.complete ?? false)

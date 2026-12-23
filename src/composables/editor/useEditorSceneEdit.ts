@@ -11,11 +11,8 @@ import {
 } from '@/lib/transform/selectionScaleTransform'
 import { createSelectionTransformFrame, translateItems } from '@/lib/transform/selectionTransform'
 import { rotateItemsInWorkingCoordinate } from '@/lib/transform/rotationTransform'
-import {
-  decodeColorMapToRecord,
-  encodeColorRecordToColorMap,
-  remapColorMapGroupIds,
-} from '@/lib/scheme/colorMap'
+import { decodeColorMapToRecord, encodeColorRecordToColorMap } from '@/lib/scheme/colorMap'
+import { reconcileSlidePathTempInfo } from '@/lib/geometry/slidePath'
 import { SceneAnalysisError, type AnalysisVector3 } from '@/lib/sceneAnalysis/types'
 import {
   invalidInput,
@@ -131,7 +128,12 @@ function readFields(spec: Record<string, unknown>): EditFields {
   const fields: EditFields = {}
   if (spec.position !== undefined) fields.position = readVector(spec.position)
   if (spec.rotation !== undefined) fields.rotation = readVector(spec.rotation)
-  if (spec.scale !== undefined) fields.scale = readVector(spec.scale)
+  if (spec.scale !== undefined) {
+    const scale = readVector(spec.scale)
+    if ([scale.x, scale.y, scale.z].some((value) => value <= 0))
+      invalidInput('scale must be positive')
+    fields.scale = scale
+  }
   if (spec.gameId !== undefined) {
     if (!Number.isSafeInteger(spec.gameId) || (spec.gameId as number) <= 0)
       invalidInput('gameId must be a positive integer')
@@ -320,22 +322,26 @@ function applyPatch(item: AppItem, patch: SceneItemPatch, furniture: FurnitureIt
     scale.X !== currentScale.X || scale.Y !== currentScale.Y || scale.Z !== currentScale.Z
   const colorChanged =
     nextColorMap !== undefined && !sameColorMap(item.extra.ColorMap, nextColorMap)
+  const nextTempInfo = reconcileSlidePathTempInfo(item.gameId, gameId, item.extra.TempInfo)
+  const tempInfoChanged = nextTempInfo !== item.extra.TempInfo
   if (
     !positionChanged &&
     !rotationChanged &&
     !scaleChanged &&
     !colorChanged &&
+    !tempInfoChanged &&
     gameId === item.gameId &&
     groupId === item.groupId
   )
     return item
 
   const nextExtra =
-    scaleChanged || colorChanged
+    scaleChanged || colorChanged || tempInfoChanged
       ? {
           ...item.extra,
           ...(scaleChanged ? { Scale: { ...scale } } : {}),
           ...(colorChanged ? { ColorMap: { ...nextColorMap } } : {}),
+          ...(tempInfoChanged ? { TempInfo: nextTempInfo } : {}),
         }
       : item.extra
 
@@ -416,15 +422,19 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
 
   function apply(
     parameters: unknown,
-    expected: { schemeId: string; sceneVersion: number }
+    expected: { schemeId: string; sceneVersion?: number; schemeVersion?: number }
   ): SceneEditResult {
     const scheme = editor.getSchemeById(expected.schemeId)
     function assertCurrent() {
+      const versionMismatch =
+        expected.schemeVersion !== undefined
+          ? editor.getSchemeVersion(expected.schemeId) !== expected.schemeVersion
+          : expected.sceneVersion !== undefined && editor.sceneVersion !== expected.sceneVersion
       if (
         !scheme ||
         editor.getSchemeById(expected.schemeId) !== scheme ||
         scheme.id !== expected.schemeId ||
-        editor.sceneVersion !== expected.sceneVersion
+        versionMismatch
       ) {
         throw new SceneAnalysisError('stale_snapshot', 'Scene changed before editing items')
       }
@@ -596,7 +606,6 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
           clone.y += dataOffset.y
           clone.z += dataOffset.z
           clone.groupId = groupMap.get(item.groupId) ?? 0
-          clone.extra.ColorMap = remapColorMapGroupIds(clone.extra.ColorMap, groupMap)
           created.push(clone)
           copyIds.push(newId)
         }
@@ -650,6 +659,9 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
             !sameColorRecord(decodeColorMapToRecord(current.extra.ColorMap), patch.colors))
         )
           validateColors(gameId, patch.colors, furniture)
+        if (patch.groupId !== undefined && patch.groupId > maxGroupId) {
+          maxGroupId = patch.groupId
+        }
       }
       nextItems = previous.map((item) => {
         const patch = patches.get(item.internalId)
@@ -703,13 +715,15 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
     recordTransaction(
       `items.ai_${command.kind}`,
       () => {
-        if (structureChanged) setSchemeItems(scheme, nextItems)
-        else scheme.items.value = nextItems
         if (nextCollectionTree !== scheme.collectionTree.value)
           scheme.collectionTree.value = nextCollectionTree
+        if (structureChanged) setSchemeItems(scheme, nextItems)
+        else scheme.items.value = nextItems
         if (origins !== scheme.groupOrigins.value) scheme.groupOrigins.value = origins
-        if (command.kind === 'place' || command.kind === 'duplicate') {
+        if (maxInstanceId > scheme.maxInstanceId.value) {
           scheme.maxInstanceId.value = maxInstanceId
+        }
+        if (maxGroupId > scheme.maxGroupId.value) {
           scheme.maxGroupId.value = maxGroupId
         }
         editor.triggerSceneUpdate(scheme)

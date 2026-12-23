@@ -1,12 +1,55 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { type AnalysisImageOutput } from '@/lib/sceneAnalysis/images'
+import { waitForCaptureReady, type AnalysisImageOutput } from '@/lib/sceneAnalysis/images'
 import { layoutAnalysisAtlas, renderAnalysisAtlas } from '@/lib/sceneAnalysis/catalogAtlas'
 import { composeBoard } from '@/lib/sceneAnalysis/board'
 import { analysisSnapshot } from '../../fixtures/sceneAnalysis'
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+it('shares only readiness wait time across captures without polling a pending rebuild', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  const budget = { remainingMs: 100 }
+  const rebuild = Promise.withResolvers<void>()
+  let ready = false
+  const check = vi.fn(() => ready)
+  const first = waitForCaptureReady(
+    controller.signal,
+    check,
+    'timeout',
+    budget,
+    () => rebuild.promise
+  )
+  await vi.advanceTimersByTimeAsync(60)
+  expect(check).toHaveBeenCalledOnce()
+  ready = true
+  rebuild.resolve()
+  await first
+  expect(budget.remainingMs).toBe(40)
+  await vi.advanceTimersByTimeAsync(500)
+  const expired = expect(
+    waitForCaptureReady(controller.signal, () => false, 'timeout', budget)
+  ).rejects.toMatchObject({ code: 'unavailable' })
+  await vi.advanceTimersByTimeAsync(40)
+  await expired
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('cancels without waiting for a stalled rebuild', async () => {
+  const controller = new AbortController()
+  const pending = waitForCaptureReady(
+    controller.signal,
+    () => false,
+    'timeout',
+    undefined,
+    () => new Promise<void>(() => {})
+  )
+  controller.abort()
+  await expect(pending).rejects.toMatchObject({ code: 'cancelled' })
 })
 const output = (): AnalysisImageOutput => ({
   blob: new Blob(['png'], { type: 'image/png' }),

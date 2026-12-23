@@ -5,7 +5,6 @@ import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
-import { calculateBounds } from '@/lib/geometry/geometry'
 import { useEditorHistory } from './useEditorHistory'
 import type { AppItem } from '@/types/editor'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
@@ -40,16 +39,33 @@ export function useEditorManipulation() {
     const selectedIds = scheme.selectedItemIds.value
     if (selectedIds.size === 0) return null
 
-    const list = scheme.items.value
-    const selectedItems = list.filter((item) => selectedIds.has(item.internalId))
+    const map = store.itemsMap
+    let minX = Infinity
+    let minY = Infinity
+    let minZ = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    let maxZ = -Infinity
+    let found = false
 
-    const bounds = calculateBounds(selectedItems)
-    if (!bounds) return null
+    for (const id of selectedIds) {
+      const item = map.get(id)
+      if (!item) continue
+      found = true
+      if (item.x < minX) minX = item.x
+      if (item.x > maxX) maxX = item.x
+      if (item.y < minY) minY = item.y
+      if (item.y > maxY) maxY = item.y
+      if (item.z < minZ) minZ = item.z
+      if (item.z > maxZ) maxZ = item.z
+    }
+
+    if (!found) return null
 
     return {
-      x: bounds.centerX,
-      y: bounds.centerY,
-      z: bounds.centerZ,
+      x: (minX + maxX) / 2,
+      y: (minY + maxY) / 2,
+      z: (minZ + maxZ) / 2,
     }
   }
 
@@ -63,7 +79,9 @@ export function useEditorManipulation() {
     }
 
     const scheme = activeScheme.value
-    const origin = scheme ? resolveSelectionReference(scheme)?.item : null
+    const origin = scheme
+      ? resolveSelectionReference(scheme, undefined, store.collectionIndices)?.item
+      : null
     if (origin) return { x: origin.x, y: origin.y, z: origin.z }
 
     // 优先级 3: 几何中心
@@ -90,7 +108,7 @@ export function useEditorManipulation() {
     selectedIds: Set<string>
   ): { x: number; y: number; z: number } | null {
     const origin = activeScheme.value
-      ? resolveSelectionReference(activeScheme.value, selectedIds)?.item
+      ? resolveSelectionReference(activeScheme.value, selectedIds, store.collectionIndices)?.item
       : null
     if (origin) return { x: origin.x, y: origin.y, z: origin.z }
     // 第二步：普通选择使用几何中心，与侧栏当前显示值保持一致。
@@ -106,11 +124,8 @@ export function useEditorManipulation() {
     recordTransaction('transform.translate', () => {
       // 第一步：读取当前选择快照，避免把未选中物品交给变换函数。
       const selectedIds = activeScheme.value!.selectedItemIds.value
-      const selectedItems = activeScheme.value!.items.value.filter((item) =>
-        selectedIds.has(item.internalId)
-      )
       // 第二步：通过共享平移纯函数生成结果并统一写回。
-      replaceSelectedItems(selectedIds, translateItems(selectedItems, delta))
+      replaceSelectedItems(selectedIds, translateItems(store.selectedItems, delta))
     })
   }
 
@@ -132,10 +147,7 @@ export function useEditorManipulation() {
         z: target.z - referencePoint.z,
       }
       // 第二步：绝对位置最终仍复用唯一的平移纯函数。
-      const selectedItems = activeScheme.value!.items.value.filter((item) =>
-        selectedIds.has(item.internalId)
-      )
-      replaceSelectedItems(selectedIds, translateItems(selectedItems, delta))
+      replaceSelectedItems(selectedIds, translateItems(store.selectedItems, delta))
     })
   }
 
@@ -162,11 +174,8 @@ export function useEditorManipulation() {
         store.itemsMap
       ) || { x: 0, y: 0, z: 0 }
       // 第二步：围绕同一选择 Pivot 调用唯一的相对旋转纯函数。
-      const selectedItems = activeScheme.value!.items.value.filter((item) =>
-        selectedIds.has(item.internalId)
-      )
       const transformedItems = rotateItemsInWorkingCoordinate(
-        selectedItems,
+        store.selectedItems,
         rotationDelta,
         pivot,
         workingRotation,
@@ -185,9 +194,10 @@ export function useEditorManipulation() {
     recordTransaction('transform.set_rotation', () => {
       const selectedIds = activeScheme.value!.selectedItemIds.value
       // 绝对旋转不经过相对变换管线，直接生成带目标 rotation 的新对象。
-      const transformedItems = activeScheme
-        .value!.items.value.filter((item) => selectedIds.has(item.internalId))
-        .map((item) => ({ ...item, rotation: { ...rotation } }))
+      const transformedItems = store.selectedItems.map((item) => ({
+        ...item,
+        rotation: { ...rotation },
+      }))
       replaceSelectedItems(selectedIds, transformedItems)
     })
   }
@@ -202,9 +212,7 @@ export function useEditorManipulation() {
       const selectedIds = activeScheme.value!.selectedItemIds.value
       const pivot = getRotationCenter()
       if (selectedIds.size === 0 || !pivot) return
-      const selectedItems = activeScheme.value!.items.value.filter((item) =>
-        selectedIds.has(item.internalId)
-      )
+      const selectedItems = store.selectedItems
       // 第一步：调用方使用视觉 x/y/z，构造 Gizmo 共享的视觉倍率。
       const requestedFactors = {
         x: axis === 'x' ? multiplier : 1,
@@ -246,11 +254,8 @@ export function useEditorManipulation() {
 
     recordTransaction(`transform.set_scale.${axis}`, () => {
       const selectedIds = activeScheme.value!.selectedItemIds.value
-      const selectedItems = activeScheme.value!.items.value.filter((item) =>
-        selectedIds.has(item.internalId)
-      )
       // 绝对缩放只设置物品自身 Scale，不改变物品之间的位置。
-      const transformedItems = setItemsAbsoluteScale(selectedItems, axis, value, (item) =>
+      const transformedItems = setItemsAbsoluteScale(store.selectedItems, axis, value, (item) =>
         settingsStore.settings.enableLimitDetection
           ? gameDataStore.getFurnitureScaleRange(item.gameId)
           : null
@@ -489,9 +494,7 @@ export function useEditorManipulation() {
       const deltaRotationMatrix = new Matrix4().makeRotationFromQuaternion(deltaQuat)
 
       // 分离原点物品和其他物品
-      const otherItems = scheme.items.value.filter(
-        (item) => selectedIds.has(item.internalId) && item.internalId !== originItemId
-      )
+      const otherItems = store.selectedItems.filter((item) => item.internalId !== originItemId)
 
       // 对其他物品应用四元数旋转变换（以原点为中心）
       const rotatedOtherItems = otherItems.map((item) => {
@@ -627,30 +630,68 @@ export function useEditorManipulation() {
   ) {
     if (!activeScheme.value) return
 
-    const doCommit = () => {
-      const updateMap = new Map(items.map((u) => [u.id, u]))
-      // 【同理：严禁使用 `item.x = xxx` 原地改变属性】
-      // 这里必须重产新引用以便事务引擎抓包
-      activeScheme.value!.items.value = activeScheme.value!.items.value.map((item) => {
-        const update = updateMap.get(item.internalId)
-        if (!update || !store.isItemEditable(item.internalId)) return item
+    // 【同理：严禁使用 `item.x = xxx` 原地改变属性】
+    // 必须生成新引用以便事务引擎抓包；位置始终来自本次批量结果，未参与的旋转或缩放保留原引用。
+    const applyBatchTransformUpdate = (
+      item: AppItem,
+      update: {
+        x: number
+        y: number
+        z: number
+        rotation?: { x: number; y: number; z: number }
+        scale?: { X: number; Y: number; Z: number }
+      }
+    ): AppItem => ({
+      ...item,
+      x: update.x,
+      y: update.y,
+      z: update.z,
+      rotation: update.rotation ?? item.rotation,
+      // 缩放存放在 extra.Scale，必须连同 extra 一起生成新引用供历史事务检测。
+      extra: update.scale
+        ? {
+            ...item.extra,
+            Scale: update.scale,
+          }
+        : item.extra,
+    })
 
-        // 位置始终来自本次批量结果；未参与的旋转或缩放字段保留原引用/原值。
-        return {
-          ...item,
-          x: update.x,
-          y: update.y,
-          z: update.z,
-          rotation: update.rotation ?? item.rotation,
-          // 缩放存放在 extra.Scale，必须连同 extra 一起生成新引用供历史事务检测。
-          extra: update.scale
-            ? {
-                ...item.extra,
-                Scale: update.scale,
-              }
-            : item.extra,
+    const doCommit = () => {
+      const scheme = activeScheme.value!
+      const currentItems = scheme.items.value
+      if (items.length === 0) {
+        store.triggerSceneUpdate()
+        return
+      }
+
+      const indexById = store.itemIndexById
+      const nextItems = currentItems.slice()
+      let allMatchedByIndex = true
+
+      // 按索引仅覆盖本次变更槽位，避免全量扫描。
+      for (const update of items) {
+        const idx = indexById.get(update.id)
+        if (idx === undefined) continue
+        const item = currentItems[idx]
+        if (!item || item.internalId !== update.id) {
+          allMatchedByIndex = false
+          break
         }
-      })
+        if (!store.isItemEditable(update.id)) continue
+        nextItems[idx] = applyBatchTransformUpdate(item, update)
+      }
+
+      if (allMatchedByIndex) {
+        scheme.items.value = nextItems
+      } else {
+        const updateMap = new Map(items.map((u) => [u.id, u]))
+        scheme.items.value = currentItems.map((item) => {
+          const update = updateMap.get(item.internalId)
+          if (!update || !store.isItemEditable(item.internalId)) return item
+          return applyBatchTransformUpdate(item, update)
+        })
+      }
+
       store.triggerSceneUpdate()
     }
 

@@ -423,4 +423,94 @@ describe('watch mode directory permission restore', () => {
     expect(ops.canRestoreWatchMode.value).toBe(false)
     expect(await ops.restoreWatchMode()).toBe(false)
   })
+
+  it.each(['denied', 'throw'] as const)(
+    'emits notification.warning when syncing latest BuildRecord fails (%s)',
+    async (failureMode) => {
+      const saveFileWritable = { write: vi.fn(async () => {}), close: vi.fn(async () => {}) }
+      const saveFileHandle = {
+        kind: 'file' as const,
+        name: 'BUILD_SAVEDATA_1.json',
+        queryPermission: vi.fn(async () => 'granted' as PermissionState),
+        requestPermission: vi.fn(async () => 'granted' as PermissionState),
+        getFile: vi.fn(async () => ({
+          name: 'BUILD_SAVEDATA_1.json',
+          lastModified: 1000,
+          text: async () => '{"NeedRestore":false,"PlaceInfo":[]}',
+        })),
+        createWritable: vi.fn(async () => saveFileWritable),
+      }
+      const recordFileHandle = {
+        kind: 'file' as const,
+        name: '12345.record',
+        queryPermission: vi.fn(
+          async () => (failureMode === 'denied' ? 'denied' : 'granted') as PermissionState
+        ),
+        requestPermission: vi.fn(
+          async () => (failureMode === 'denied' ? 'denied' : 'granted') as PermissionState
+        ),
+        getFile: vi.fn(async () => ({ name: '12345.record', lastModified: 2000 })),
+        createWritable: vi.fn(async () => {
+          if (failureMode === 'throw') throw new Error('disk full')
+          return { write: vi.fn(async () => {}), close: vi.fn(async () => {}) }
+        }),
+      }
+      const buildData = directory('BuildData')
+      buildData.values = vi.fn(async function* () {
+        yield saveFileHandle as unknown as FileSystemHandle
+      })
+      ;(buildData as any).getFileHandle = vi.fn(async () => saveFileHandle)
+      const buildRecord = directory('BuildRecord')
+      buildRecord.values = vi.fn(async function* () {
+        yield recordFileHandle as unknown as FileSystemHandle
+      })
+      const savedData = directory('SavedData', { BuildData: buildData, BuildRecord: buildRecord })
+      const saved = directory('Saved', { SavedData: savedData })
+      const root = directory('X6Game', { Saved: saved })
+      root.queryPermission.mockResolvedValue('granted')
+
+      vi.stubGlobal('window', { showDirectoryPicker: vi.fn(async () => root), setTimeout })
+      vi.stubGlobal('document', {
+        hidden: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })
+      vi.mocked(WatchHandleStore.getRootHandle).mockResolvedValue(root)
+
+      const notification = {
+        warning: vi.fn(),
+        success: vi.fn(),
+        error: vi.fn(),
+        confirm: vi.fn(),
+      }
+      const scheme = makeScheme([makeAppItem({ internalId: 'a' })])
+      const ops = createWatchModeOps({
+        editorStore: { activeScheme: scheme } as any,
+        settingsStore: { settings: {} } as any,
+        notification: notification as any,
+        t: (key: string) => key,
+        ensureResourcesReady: vi.fn(),
+        preloadActiveSchemeResources: vi.fn(),
+        prepareDataForSave: vi.fn(() => [
+          {
+            ItemID: 1,
+            InstanceID: 1000,
+            Location: { X: 0, Y: 0, Z: 0 },
+            Rotation: { Roll: 0, Pitch: 0, Yaw: 0 },
+            GroupID: 0,
+            Scale: { X: 1, Y: 1, Z: 1 },
+            AttachID: 0,
+          },
+        ]) as any,
+        importFromContent: vi.fn(),
+      })
+
+      expect(await ops.restoreWatchModeSilently()).toBe(true)
+      await ops.saveToGame()
+
+      expect(notification.warning).toHaveBeenCalledWith('fileOps.saveToGame.recordSyncFailed')
+      expect(notification.success).toHaveBeenCalledWith('fileOps.saveToGame.success')
+      ops.cleanup()
+    }
+  )
 })

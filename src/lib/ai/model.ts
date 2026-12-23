@@ -141,6 +141,12 @@ export function modelFailure(error: unknown): unknown {
       )
     )
       return new AiError('context_overflow')
+    if (
+      /does not support (?:image|vision)|image(?:_url| input)?s? (?:are |is )?not supported|不支持图片输入/i.test(
+        text
+      )
+    )
+      return new AiError('image_unsupported')
     if (/^max_(?:completion_)?tokens$/.test(String(detail.param ?? '')))
       return new AiError('output_limit')
     if (

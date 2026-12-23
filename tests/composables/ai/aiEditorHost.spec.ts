@@ -10,7 +10,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { makeAppItem } from '../../fixtures/item'
 import { analysisInput } from '../../fixtures/sceneAnalysis'
 import { createAnalysisSnapshot } from '@/lib/sceneAnalysis/snapshot'
-import type { AnalysisImageOutput } from '@/lib/sceneAnalysis/images'
+import type { AnalysisCaptureProvider, AnalysisImageOutput } from '@/lib/sceneAnalysis/images'
 
 vi.mock('@/composables/app/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 const scopes: ReturnType<typeof effectScope>[] = []
@@ -86,7 +86,7 @@ it('rejects the whole explicit set instead of silently filtering missing/hidden/
   expect(() => host.snapshot(scheme.id, ['missing', 'b'])).toThrow()
   expect(host.snapshot(scheme.id, ['b']).items).toHaveLength(1)
 })
-it.each(['abort', 'edit', 'dispose'])(
+it.each(['abort', 'edit', 'dispose', 'time', 'map'])(
   'rejects a pending capture after %s, before composing or publishing',
   async (action) => {
     let release!: (output: AnalysisImageOutput) => void
@@ -96,7 +96,7 @@ it.each(['abort', 'edit', 'dispose'])(
           release = resolve
         })
     )
-    const provider = { render }
+    const provider = { render, offscreenRevision: () => useSettingsStore().settings.todMinute }
     const { host, scheme, scope } = setup({ getCaptureProvider: () => provider }),
       controller = new AbortController()
     const run = host.render(
@@ -106,11 +106,17 @@ it.each(['abort', 'edit', 'dispose'])(
     )
     expect(render).toHaveBeenCalledOnce()
     expect(Object.isFrozen(render.mock.calls[0]?.[0])).toBe(true)
+    if (action === 'time') useSettingsStore().settings.todMinute++
+    if (action === 'map') scheme.filePath.value = 'WORLDBUILD_test'
     if (action === 'abort') controller.abort()
     if (action === 'edit') scheme.items.value = scheme.items.value.map((i) => ({ ...i, x: 1 }))
     if (action === 'dispose') scope.stop()
     release({ blob: new Blob(['png']), width: 10, height: 10, details: {} })
-    await expect(run).rejects.toBeDefined()
+    if (action === 'abort') await expect(run).rejects.toMatchObject({ name: 'AbortError' })
+    else
+      await expect(run).rejects.toMatchObject({
+        code: action === 'dispose' ? 'cancelled' : 'stale',
+      })
     expect(scheme.history.value).toBeUndefined()
   }
 )
@@ -127,20 +133,181 @@ it('keeps per-scheme data revisions stable across focus and render-policy change
   expect(host.schemes()).toHaveLength(2)
 })
 
-it('never borrows another scheme viewport even if its instance IDs overlap the requested members', async () => {
-  const render = vi.fn(),
-    provider = { render }
+it('renders background scheme scene panels with that scheme’s own items and options without switching viewport', async () => {
+  const environment = {
+    lightingMode: 'home',
+    todMinute: 1320,
+    shadows: true,
+    furnitureLighting: 'standard',
+  }
+  const render = vi.fn(async (_snapshot, request) => ({
+    ...sceneImage(),
+    details: {
+      environment,
+      renderedItemIds: request.itemIds,
+      missingItemIds: [],
+    },
+  }))
+  const provider = { render }
   const { store, scheme, host } = setup({ getCaptureProvider: () => provider })
-  store.createScheme('Other')
-  store.activeScheme!.items.value = [makeAppItem({ internalId: 'a', gameId: 99 })]
-  await expect(
-    host.render(
-      scheme.id,
-      [{ label: 'A', kind: 'scene', members: ['a'] }],
-      new AbortController().signal
-    )
-  ).rejects.toThrow('Open the target scheme')
-  expect(render).not.toHaveBeenCalled()
+  const otherId = store.createScheme('Other')
+  store.activeScheme!.items.value = [makeAppItem({ internalId: 'a', gameId: 99, x: 500 })]
+
+  // Background scheme renders offscreen with its own gameId/items, never borrowing active scheme's overlapping 'a'.
+  const result = await host.render(
+    scheme.id,
+    [
+      {
+        label: 'BG Whole',
+        todMinute: 1320,
+        kind: 'scene',
+        schemeId: scheme.id,
+      },
+    ],
+    new AbortController().signal
+  )
+  expect(store.activeSchemeId).toBe(otherId)
+  expect(render).toHaveBeenCalledOnce()
+  const [descriptor, request] = render.mock.calls[0]!
+  expect(descriptor.items.map((item: { gameId: number }) => item.gameId)).toEqual([
+    scheme.items.value[0]!.gameId,
+    scheme.items.value[1]!.gameId,
+  ])
+  expect(request).toMatchObject({
+    schemeId: scheme.id,
+    itemIds: ['a', 'b'],
+    worldBuild: false,
+    todMinute: 1320,
+  })
+  expect(result.details).toMatchObject({
+    panels: [
+      {
+        panel: 1,
+        environment,
+        schemeId: scheme.id,
+      },
+    ],
+  })
+})
+
+it('prefetches unseen background model bounds before snapshotting and supports multi-scheme boards', async () => {
+  const env = imageEnvironment()
+  const game = useGameDataStore()
+  const bgGameId = 222222
+  game.furnitureData = {
+    1170000010: {
+      name_cn: '木箱',
+      name_en: 'Crate',
+      icon: '',
+      size: [100, 100, 100],
+      scaleRange: [0.5, 2],
+      rotationAllowed: { x: true, y: true, z: true },
+      categoryId: 1,
+    },
+    [bgGameId]: {
+      name_cn: '花亭',
+      name_en: 'Pavilion',
+      icon: '',
+      size: [300, 300, 260],
+      scaleRange: [0.5, 2],
+      rotationAllowed: { x: true, y: true, z: true },
+      categoryId: 1,
+    },
+  }
+  game.furnitureDB = new Map([
+    [1170000010, { meshes: [{}] } as never],
+    [bgGameId, { meshes: [{}] } as never],
+  ])
+
+  const loadedBounds = new Map<number, Box3>([
+    [1170000010, new Box3(new Vector3(-10, -10, 0), new Vector3(10, 10, 20))],
+  ])
+  const ensureModelBounds = vi.fn(async (assetIds: readonly number[]) => {
+    for (const id of assetIds) {
+      loadedBounds.set(id, new Box3(new Vector3(-50, -50, 0), new Vector3(50, 50, 80)))
+    }
+  })
+  const render = vi.fn(async (_snapshot, request) => ({
+    ...sceneImage(),
+    details: { renderedItemIds: request.itemIds, missingItemIds: [] },
+  }))
+  const provider = {
+    render,
+    ensureModelBounds,
+    getModelBounds: (id: number) => loadedBounds.get(id) ?? null,
+  }
+  const { store, scheme, host } = setup({ getCaptureProvider: () => provider })
+
+  const bgSummary = await host.createScheme('BG', { activate: false })
+  expect(bgSummary.active).toBe(false)
+  expect(store.activeSchemeId).toBe(scheme.id)
+  const bgScheme = store.getSchemeById(bgSummary.id)!
+  bgScheme.items.value = [makeAppItem({ internalId: 'bg-1', gameId: bgGameId, instanceId: 2001 })]
+
+  const board = await host.render(
+    null,
+    [
+      { label: 'FG', kind: 'scene', schemeId: scheme.id, members: ['a'] },
+      { label: 'BG', kind: 'scene', schemeId: bgScheme.id },
+    ],
+    new AbortController().signal,
+    { columns: 2 }
+  )
+  expect(ensureModelBounds).toHaveBeenCalledWith([bgGameId], expect.any(AbortSignal), bgScheme.id)
+  expect(render).toHaveBeenCalledTimes(2)
+  expect(render.mock.calls[1]![0].items[0]).toMatchObject({
+    itemId: 'bg-1',
+    gameId: bgGameId,
+    bounds: { source: 'model-aabb' },
+  })
+  expect(render.mock.calls[1]![0].items[0]?.worldMatrix).toHaveLength(16)
+  expect(board.details.panels).toHaveLength(2)
+  expect(env.encode).toHaveBeenCalledOnce()
+})
+
+it('allows background scheme edits concurrently while foreground sceneVersion advances', async () => {
+  const { store, scheme, host } = setup()
+  const game = useGameDataStore()
+  game.furnitureData = {
+    1170000010: {
+      name_cn: '木箱',
+      name_en: 'Crate',
+      icon: '',
+      size: [100, 100, 100],
+      scaleRange: [0.5, 2],
+      rotationAllowed: { x: true, y: true, z: true },
+      categoryId: 1,
+    },
+  }
+  game.isInitialized = true
+
+  const bg = await host.createScheme('Background', { activate: false })
+  const bgScheme = store.getSchemeById(bg.id)!
+  bgScheme.items.value = [makeAppItem({ internalId: 'bg-a', instanceId: 1001, gameId: 1170000010 })]
+  const bgRevision = host.revision(bg.id)
+
+  // Foreground edits advance global editor.sceneVersion while background scheme stays untouched.
+  scheme.items.value = scheme.items.value.map((item) => ({ ...item, x: item.x + 50 }))
+  store.triggerSceneUpdate(scheme)
+
+  const editRes = host.apply(
+    bg.id,
+    { kind: 'edit', items: [{ itemId: 'bg-a', position: { x: 10, y: 20, z: 30 } }] },
+    bgRevision
+  )
+  expect(editRes.ok).toBe(true)
+  expect(bgScheme.items.value[0]?.x).toBe(10)
+
+  const orgRes = host.apply(
+    bg.id,
+    {
+      collections: [],
+      groups: [{ id: 'g0', name: 'BG Group', collectionId: null, itemIds: ['bg-a'] }],
+    },
+    host.revision(bg.id)
+  )
+  expect(orgRes.ok).toBe(true)
+  expect(bgScheme.items.value[0]?.groupId).toBeGreaterThan(0)
 })
 
 function imageEnvironment() {
@@ -361,8 +528,8 @@ it('composes scene and atlas panels with independent internal and external layou
   expect(provider.render).toHaveBeenCalledOnce()
 })
 
-it.each(['abort', 'edit', 'switch', 'resources'])(
-  'discards the whole batch after %s, without rendering later panels or encoding a partial board',
+it.each(['abort', 'edit', 'resources'])(
+  'discards the whole scene batch after %s, without rendering later panels or encoding a partial board',
   async (action) => {
     const env = imageEnvironment(),
       controller = new AbortController()
@@ -373,12 +540,11 @@ it.each(['abort', 'edit', 'switch', 'resources'])(
       return sceneImage()
     })
     const provider = { render, revision: () => generation }
-    const { host, scheme, store } = setup({ getCaptureProvider: () => provider })
+    const { host, scheme } = setup({ getCaptureProvider: () => provider })
     change = () => {
       if (action === 'abort') controller.abort()
       if (action === 'edit')
         scheme.items.value = scheme.items.value.map((item) => ({ ...item, x: 1 }))
-      if (action === 'switch') store.createScheme('Other')
       if (action === 'resources') generation++
     }
     await expect(
@@ -398,6 +564,49 @@ it.each(['abort', 'edit', 'switch', 'resources'])(
     expect(env.createElement).not.toHaveBeenCalled()
   }
 )
+
+it('invalidates viewport capture when active scheme switches mid-capture, while allowing scene render to continue', async () => {
+  const env = imageEnvironment()
+  let releaseViewport!: (output: AnalysisImageOutput) => void
+  const captureViewport = vi.fn(
+    () =>
+      new Promise<AnalysisImageOutput>((resolve) => {
+        releaseViewport = resolve
+      })
+  )
+  const render = vi.fn(async () => sceneImage())
+  const provider = { render, captureViewport }
+  const { host, scheme, store } = setup({ getCaptureProvider: () => provider })
+
+  const vpRun = host.render(
+    null,
+    [{ kind: 'viewport', label: 'Live' }],
+    new AbortController().signal
+  )
+  store.createScheme('Switched')
+  releaseViewport(sceneImage())
+  await expect(vpRun).rejects.toMatchObject({ code: 'stale' })
+
+  // Switching to yet another scheme mid-scene-batch does NOT invalidate the offscreen target scheme.
+  let switchedOnce = false
+  render.mockImplementation(async () => {
+    if (!switchedOnce) {
+      switchedOnce = true
+      store.createScheme('Third')
+    }
+    return sceneImage()
+  })
+  const sceneRun = await host.render(
+    scheme.id,
+    [
+      { kind: 'scene', label: 'V1', members: ['a'], camera: { azimuth: 0 } },
+      { kind: 'scene', label: 'V2', members: ['a'], camera: { azimuth: 90 } },
+    ],
+    new AbortController().signal
+  )
+  expect(sceneRun.details.panels).toHaveLength(2)
+  expect(env.encode).toHaveBeenCalledOnce()
+})
 
 it('exposes categories, world-space buildArea, full scheme validate, catalog atlas, and group origins', async () => {
   const env = imageEnvironment()
@@ -591,8 +800,8 @@ it('waits for model readiness before snapshotting bounds and sampling captureRev
         : undefined,
   } as never
 
-  const render = vi.fn(async () => sceneImage())
-  const waitUntilReady = vi.fn(async () => {
+  const render = vi.fn<AnalysisCaptureProvider['render']>(async () => sceneImage())
+  const waitUntilReady = vi.fn<NonNullable<AnalysisCaptureProvider['waitUntilReady']>>(async () => {
     loaded = true
     generation++
   })
@@ -604,8 +813,11 @@ it('waits for model readiness before snapshotting bounds and sampling captureRev
     [{ label: 'Cold model', kind: 'scene', members: ['a'] }],
     new AbortController().signal
   )
-  expect(waitUntilReady).toHaveBeenCalledWith('scene', expect.any(AbortSignal))
+  expect(waitUntilReady).toHaveBeenCalledWith('scene', expect.any(AbortSignal), {
+    remainingMs: 10_000,
+  })
   expect(render).toHaveBeenCalledOnce()
+  expect(render.mock.calls[0]![2].waitBudget).toBe(waitUntilReady.mock.calls[0]![2])
   const descriptor = render.mock.calls[0]![0]
   expect(descriptor.items[0]).toMatchObject({
     itemId: 'a',
@@ -615,7 +827,46 @@ it('waits for model readiness before snapshotting bounds and sampling captureRev
   expect(result.details).toMatchObject({ panels: [{ panel: 1, rendered: 1 }] })
 })
 
-it.each(['edit', 'provider'])(
+it('settles the viewport before a mixed board and rejects environment changes during model loading', async () => {
+  imageEnvironment()
+  let projection = 0
+  const provider = {
+    render: vi.fn(async () => sceneImage()),
+    captureViewport: vi.fn(async () => sceneImage()),
+    revision: () => projection,
+    offscreenRevision: () => useSettingsStore().settings.todMinute,
+    waitUntilReady: vi.fn(async () => {
+      projection++
+    }),
+    ensureModelBounds: vi.fn(async () => {
+      projection++
+    }),
+  }
+  const { host, scheme } = setup({ getCaptureProvider: () => provider })
+  const render = () =>
+    host.render(
+      scheme.id,
+      [
+        { kind: 'viewport', label: 'Live' },
+        { kind: 'scene', label: 'Scene', members: ['a'] },
+      ],
+      new AbortController().signal
+    )
+  await render()
+  expect(provider.waitUntilReady).toHaveBeenCalledWith(
+    'viewport',
+    expect.any(AbortSignal),
+    expect.any(Object)
+  )
+  provider.ensureModelBounds.mockImplementationOnce(async () => {
+    useSettingsStore().settings.todMinute++
+  })
+  await expect(render()).rejects.toMatchObject({ code: 'stale' })
+  expect(provider.captureViewport).toHaveBeenCalledOnce()
+  expect(provider.render).toHaveBeenCalledOnce()
+})
+
+it.each(['edit', 'provider', 'time'])(
   'rejects as stale when %s changes while waiting for capture readiness',
   async (action) => {
     let release!: () => void
@@ -626,7 +877,11 @@ it.each(['edit', 'provider'])(
           release = resolve
         })
     )
-    let activeProvider: Record<string, unknown> = { render, waitUntilReady }
+    let activeProvider: Record<string, unknown> = {
+      render,
+      waitUntilReady,
+      offscreenRevision: () => useSettingsStore().settings.todMinute,
+    }
     const { host, scheme } = setup({ getCaptureProvider: () => activeProvider as never })
     const run = host.render(
       scheme.id,
@@ -636,6 +891,7 @@ it.each(['edit', 'provider'])(
     expect(waitUntilReady).toHaveBeenCalledOnce()
     if (action === 'edit')
       scheme.items.value = scheme.items.value.map((item) => ({ ...item, x: 5 }))
+    if (action === 'time') useSettingsStore().settings.todMinute++
     if (action === 'provider') activeProvider = { render: vi.fn(), waitUntilReady: vi.fn() }
     release()
     await expect(run).rejects.toMatchObject({ code: 'stale' })
@@ -659,4 +915,149 @@ it('never reuses a revision when a closed scheme ID is reopened', () => {
   )
   const reopenedRevision = host.revision(originalId)
   expect(reopenedRevision).not.toBe(firstRevision)
+})
+
+it('calculates full-scheme load (including hidden/locked groups), expands combinations, and detects world mode', () => {
+  const { host, scheme } = setup()
+  const game = useGameDataStore()
+  game.furnitureCategories = {
+    1: { id: 1, name_cn: '建筑', name_en: 'Architecture', iconId: 1, parentId: null },
+  }
+  game.furnitureData = {
+    101: {
+      name_cn: '石柱',
+      name_en: 'Stone Pillar',
+      icon: '1',
+      size: [100, 100, 300],
+      scaleRange: [0.5, 2],
+      rotationAllowed: { x: true, y: true, z: true },
+      categoryId: 1,
+      load: 155,
+      localLoad: 8,
+    },
+    102: {
+      name_cn: '雕花灯',
+      name_en: 'Carved Lamp',
+      icon: '2',
+      size: [60, 60, 120],
+      scaleRange: [0.8, 1.2],
+      rotationAllowed: { x: false, y: false, z: true },
+      categoryId: 1,
+      load: 90,
+      localLoad: 5,
+    },
+    200: {
+      name_cn: '石柱组合',
+      name_en: 'Pillar Set',
+      icon: '3',
+      size: [300, 100, 300],
+      scaleRange: [1, 1],
+      rotationAllowed: { x: false, y: false, z: true },
+      categoryId: 1,
+      load: 233,
+      localLoad: 21,
+      combination: [
+        { itemId: 101, position: [-100, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+        { itemId: 101, position: [100, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+        { itemId: 102, position: [0, 0, 900], rotation: [0, 0, 0], scale: [1, 1, 1] },
+      ],
+    },
+  }
+
+  expect(host.catalog()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ gameId: 101, load: 155, localLoad: 8, combination: false }),
+      expect.objectContaining({ gameId: 200, load: 233, localLoad: 21, combination: true }),
+    ])
+  )
+
+  // Lock group 7: snapshot() hides locked items from editable list, while load() still counts them
+  scheme.items.value = [
+    makeAppItem({ internalId: 'a', instanceId: 1, gameId: 101, groupId: 7, x: 500, y: 200, z: 0 }),
+    makeAppItem({ internalId: 'b', instanceId: 2, gameId: 101, groupId: 0, x: 600, y: 200, z: 0 }),
+  ]
+  scheme.lockedGroupIds.value = new Set([7])
+
+  const islandReport = host.load({ schemeId: scheme.id, maxTotalLoad: 400000 }, 'en')
+  expect(islandReport).toMatchObject({
+    mode: 'island',
+    scope: 'scheme',
+    totalFurniture: 2,
+    hiddenOrLockedFurniture: 1,
+    totalLoad: 155 + 78,
+    maxTotalLoad: 400000,
+  })
+  expect(islandReport.topSpecies[0]?.name).toBe('Stone Pillar')
+  expect(islandReport.local?.peakAreaLoad).toBe(16)
+
+  // Expanding combination 200 alongside an existing 101 puts the two combo 101s at repeat cost (78 each)
+  // and places 102 at z = 900 cm (band 2) while 101s sit at z = 0 cm (band 1)
+  const candidateReport = host.load({
+    items: [
+      { gameId: 101, position: { x: 0, y: 0, z: 0 } },
+      { gameId: 200, position: { x: 0, y: 0, z: 0 } },
+    ],
+  })
+  expect(candidateReport.totalFurniture).toBe(4)
+  expect(candidateReport.totalLoad).toBe(155 + 78 + 78 + 90)
+  expect(candidateReport.local?.bands[0]?.peakAreaLoad).toBe(24) // 3 x 8 in band 1
+  expect(candidateReport.local?.bands[1]?.peakAreaLoad).toBe(5) // 1 x 5 in band 2
+
+  // WorldCraft save paths switch automatically to world mode (maxTotalLoad = 100,000, local = null)
+  scheme.filePath.value = 'WORLDBUILD_10001.json'
+  const worldReport = host.load({ schemeId: scheme.id })
+  expect(worldReport.mode).toBe('world')
+  expect(worldReport.maxTotalLoad).toBe(100000)
+  expect(worldReport.local).toBeNull()
+})
+
+it('uses offscreenRevision for scene panels so unrelated foreground viewport revision bumps do not abort background renders', async () => {
+  const env = imageEnvironment()
+  let fgRev = 0
+  let offRev = 0
+  const render = vi.fn(async () => {
+    fgRev += 1
+    return sceneImage()
+  })
+  const captureViewport = vi.fn(async () => {
+    fgRev += 1
+    return sceneImage()
+  })
+  const provider = {
+    render,
+    captureViewport,
+    revision: () => fgRev,
+    offscreenRevision: () => offRev,
+  }
+  const { host, scheme } = setup({ getCaptureProvider: () => provider })
+
+  // Foreground revision bump mid-scene-render must NOT abort scene panels when offscreenRevision stays stable.
+  const okBoard = await host.render(
+    scheme.id,
+    [
+      { kind: 'scene', label: 'A', members: ['a'], camera: { azimuth: 0 } },
+      { kind: 'scene', label: 'B', members: ['a'], camera: { azimuth: 90 } },
+    ],
+    new AbortController().signal
+  )
+  expect(okBoard.details.panels).toHaveLength(2)
+  expect(env.encode).toHaveBeenCalledOnce()
+
+  // Bumping offscreenRevision mid-scene-render DOES abort scene panels.
+  render.mockImplementationOnce(async () => {
+    offRev += 1
+    return sceneImage()
+  })
+  await expect(
+    host.render(
+      scheme.id,
+      [{ kind: 'scene', label: 'A', members: ['a'], camera: { azimuth: 0 } }],
+      new AbortController().signal
+    )
+  ).rejects.toMatchObject({ code: 'stale' })
+
+  // Bumping foreground revision mid-viewport capture DOES abort viewport panels.
+  await expect(
+    host.render(null, [{ kind: 'viewport', label: 'Live' }], new AbortController().signal)
+  ).rejects.toMatchObject({ code: 'stale' })
 })

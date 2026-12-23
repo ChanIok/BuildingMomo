@@ -100,6 +100,7 @@ export async function evaluateScript(
       'catalog',
       'buildArea',
       'validate',
+      'load',
       'organize',
       'edit',
       'place',

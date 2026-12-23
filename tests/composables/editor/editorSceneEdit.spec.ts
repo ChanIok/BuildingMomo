@@ -7,6 +7,7 @@ import {
   useEditorSceneEdit,
   verifySceneEdit,
 } from '@/composables/editor/useEditorSceneEdit'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import { makeAppItem } from '../../fixtures/item'
 
 vi.mock('@/composables/app/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
@@ -219,6 +220,36 @@ it('duplicates explicit furniture into offset batches in one transaction', () =>
   expect(scheme.items.value).toHaveLength(3)
 })
 
+it('preserves ColorMap on duplicate and advances maxGroupId while pruning dead groups on edit', () => {
+  const { scheme, apply } = setup()
+  scheme.items.value = scheme.items.value.map((item) =>
+    item.internalId === 'a'
+      ? { ...item, groupId: 7, extra: { ...item.extra, ColorMap: { '1': 11, '7': 72 } } }
+      : item
+  )
+  scheme.maxGroupId.value = 7
+  scheme.collectionTree.value = {
+    nodes: [{ id: 'c1', name: 'C1', parentId: null, order: 0 }],
+    groups: [{ groupId: 7, collectionId: 'c1', order: 0 }],
+  }
+
+  const dup = apply({
+    kind: 'duplicate',
+    itemIds: ['a'],
+    offsets: [{ x: 50, y: 0, z: 0 }],
+  })
+  const cloned = scheme.items.value.find((item) => item.internalId === dup.itemIds[0])!
+  expect(cloned.groupId).toBe(8)
+  expect(cloned.extra.ColorMap).toEqual({ '1': 11, '7': 72 })
+
+  apply({
+    kind: 'edit',
+    items: [{ itemId: 'a', groupId: 25 }],
+  })
+  expect(scheme.maxGroupId.value).toBe(25)
+  expect(scheme.collectionTree.value.groups.some((g) => g.groupId === 7)).toBe(false)
+})
+
 it('removes explicit members and invalidates the edit evidence after undo', () => {
   const { scheme, history, apply } = setup()
   const result = apply({ kind: 'remove', itemIds: ['a'] })
@@ -369,4 +400,37 @@ it('places, edits, validates and undoes furniture colors and combination color p
   )
   expect(placed.count).toBe(6)
   expect(scheme.items.value.find((i) => i.internalId === win!.internalId)!.extra.Scale.Y).toBe(3)
+})
+
+it('initializes and strips TempInfo.points when editing gameId into or out of SLIDE_PATH_GAME_ID', () => {
+  const { scheme, history, apply } = setup()
+  scheme.items.value[0] = {
+    ...scheme.items.value[0]!,
+    extra: {
+      ...scheme.items.value[0]!.extra,
+      TempInfo: { customFlag: 7 },
+    },
+  }
+
+  apply({ kind: 'edit', items: [{ itemId: 'a', gameId: SLIDE_PATH_GAME_ID }] })
+  expect(scheme.items.value[0]!.gameId).toBe(SLIDE_PATH_GAME_ID)
+  expect(scheme.items.value[0]!.extra.TempInfo).toEqual({
+    customFlag: 7,
+    points: [
+      [0, 0, 0],
+      [0, 400, 0],
+    ],
+  })
+
+  apply({ kind: 'edit', items: [{ itemId: 'a', gameId: 42 }] })
+  expect(scheme.items.value[0]!.gameId).toBe(42)
+  expect(scheme.items.value[0]!.extra.TempInfo).toEqual({ customFlag: 7 })
+  expect('points' in (scheme.items.value[0]!.extra.TempInfo ?? {})).toBe(false)
+
+  history.undo()
+  expect(scheme.items.value[0]!.gameId).toBe(SLIDE_PATH_GAME_ID)
+  expect(scheme.items.value[0]!.extra.TempInfo?.points).toEqual([
+    [0, 0, 0],
+    [0, 400, 0],
+  ])
 })

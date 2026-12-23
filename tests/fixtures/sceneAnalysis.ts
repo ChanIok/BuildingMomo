@@ -9,6 +9,8 @@ export const analysisFurniture: AnalysisFurniture = {
   category: { id: 5001, nameZh: '地板', nameEn: 'Floor', parentId: 5000 },
   sizeCm: [200, 200, 10],
   iconUrl: '/assets/furniture-icon/floor.webp',
+  load: 65,
+  localLoad: 2,
 }
 
 export function analysisInput(): AnalysisSnapshotInput {

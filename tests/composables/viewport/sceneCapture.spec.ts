@@ -1,3 +1,4 @@
+import { sceneEnvironment } from '../../fixtures/sceneEnvironment'
 import { afterEach, expect, it, vi } from 'vitest'
 import {
   Box3,
@@ -10,6 +11,7 @@ import {
   InstancedMesh,
   Matrix4,
   MeshBasicMaterial,
+  MeshDepthMaterial,
   Scene,
   ShaderChunk,
   Vector3,
@@ -71,6 +73,9 @@ function fixture() {
 
 it('borrows exact alpha/dye materials with original slots and reflected parent matrix; never disposes shared assets', () => {
   const { geometry, material, mesh, snapshot } = fixture()
+  mesh.customDepthMaterial = new MeshDepthMaterial({ alphaTest: 0.4 })
+  mesh.onBeforeShadow = vi.fn()
+  const depthDispose = vi.spyOn(mesh.customDepthMaterial, 'dispose')
   const geometryDispose = vi.spyOn(geometry, 'dispose'),
     materialDispose = vi.spyOn(material, 'dispose')
   const originalMatrices = mesh.instanceMatrix.array.slice(),
@@ -86,6 +91,8 @@ it('borrows exact alpha/dye materials with original slots and reflected parent m
   expect(capture.group.children).toEqual([borrowed])
   expect(borrowed.geometry).toBe(geometry)
   expect(borrowed.material).toBe(material)
+  expect(borrowed.customDepthMaterial).toBe(mesh.customDepthMaterial)
+  expect(borrowed.onBeforeShadow).toBe(mesh.onBeforeShadow)
   expect(borrowed.count).toBe(3)
   expect(borrowed.matrix.equals(mesh.matrixWorld)).toBe(true)
   const matrix = new Matrix4()
@@ -102,6 +109,8 @@ it('borrows exact alpha/dye materials with original slots and reflected parent m
   capture.dispose()
   expect(geometryDispose).not.toHaveBeenCalled()
   expect(materialDispose).not.toHaveBeenCalled()
+  expect(depthDispose).not.toHaveBeenCalled()
+  mesh.customDepthMaterial.dispose()
   expect(mesh.instanceMatrix.array).toEqual(originalMatrices)
   expect(mesh.instanceColor!.array).toEqual(originalColors)
   geometry.dispose()
@@ -296,10 +305,10 @@ function rendererMock() {
     setRenderTarget: vi.fn((target: unknown) => {
       state.target = target
     }),
-    setViewport: (v: Vector4 | number, y?: number, w?: number, h?: number) => {
+    setViewport: vi.fn((v: Vector4 | number, y?: number, w?: number, h?: number) => {
       if (v instanceof Vector4) state.viewport.copy(v)
       else state.viewport.set(v, y!, w!, h!)
-    },
+    }),
     setScissor: (v: Vector4) => state.scissor.copy(v),
     setScissorTest: (v: boolean) => {
       state.test = v
@@ -314,35 +323,19 @@ function rendererMock() {
   return { renderer, state }
 }
 
-it('uses the best shared HDR/depth MSAA up to 4x only for the scene pass, rechecking after context restore', () => {
+it('does not stack MSAA on the supersampled scene pass', () => {
   const { renderer } = rendererMock()
-  const gl = renderer.getContext()
-  const scene = new Scene()
-  const camera = frameAnalysisCamera([new Vector3()])
-  const draw = (samples: number) => {
-    renderer.setRenderTarget.mockClear()
-    readAnalysisPixels(renderer as never, scene, camera, new Group(), () => {}, {
-      width: 64,
-      height: 48,
-    })
-    const [hdr, output] = renderer.setRenderTarget.mock.calls
-    expect(hdr![0]).toMatchObject({ samples, depthBuffer: true, resolveDepthBuffer: false })
-    expect(output![0]).toMatchObject({ samples: 0, width: 64, height: 48 })
-  }
-  draw(4)
-  draw(4)
-  expect(gl.getInternalformatParameter.mock.calls).toEqual([
-    [gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES],
-    [gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, gl.SAMPLES],
-  ])
-  renderer.capabilities = { maxSamples: 4 }
-  gl.getInternalformatParameter.mockReturnValueOnce(new Int32Array([2]))
-  draw(2)
-  renderer.capabilities = { maxSamples: 4 }
-  gl.getInternalformatParameter
-    .mockReturnValueOnce(new Int32Array([4]))
-    .mockReturnValueOnce(new Int32Array([2]))
-  draw(0)
+  readAnalysisPixels(
+    renderer as never,
+    new Scene(),
+    frameAnalysisCamera([new Vector3()]),
+    new Group(),
+    () => {},
+    { width: 64, height: 48 }
+  )
+  const [hdr, output] = renderer.setRenderTarget.mock.calls
+  expect(hdr![0]).toMatchObject({ samples: 0, depthBuffer: true })
+  expect(output![0]).toMatchObject({ samples: 0, width: 64, height: 48 })
 })
 
 it.each([
@@ -469,6 +462,12 @@ it('uses ES 1.00 numeric mix selectors in the shared home curve and binds home u
       expect(material.uniforms.editorHomeGamma).toBe(
         homeOutputUniforms(renderer as never).editorHomeGamma
       )
+      expect(material.uniforms.editorHomeGrading).toBe(
+        homeOutputUniforms(renderer as never).editorHomeGrading
+      )
+      expect(material.uniforms.editorHomeColorToAP1).toBe(
+        homeOutputUniforms(renderer as never).editorHomeColorToAP1
+      )
       expect(material.uniforms.toneMappingExposure?.value).toBe(renderer.toneMappingExposure)
     })
     readAnalysisPixels(
@@ -497,6 +496,7 @@ it.each([false, true])(
       pixels: { data: Uint8ClampedArray }[] = []
     let currentCamera: unknown = originalCamera
     const context = {
+      drawImage: vi.fn(),
       createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
       putImageData: (image: { data: Uint8ClampedArray }) => pixels.push(image),
       fillRect: vi.fn(),
@@ -521,6 +521,7 @@ it.each([false, true])(
       }
     )
     const provider = createSceneCapture({
+      acquireEnvironment: async () => sceneEnvironment(),
       renderer: glRenderer as never,
       scene: new Scene(),
       getLayer: () => ({ getInstance: () => ({ mesh, index: 2 }) }) as never,
@@ -556,8 +557,7 @@ it.each([false, true])(
       assertCurrent() {},
     })
     const secondResult = expect(second).rejects.toMatchObject({ code: 'cancelled' })
-    await Promise.resolve()
-    expect(glRenderer.render).toHaveBeenCalledTimes(2)
+    await vi.waitFor(() => expect(glRenderer.render).toHaveBeenCalledTimes(2))
     expect(encodingCamera).toBe(originalCamera)
     expect(context.fillText).toHaveBeenCalledWith('1000', expect.any(Number), expect.any(Number))
     // Only requested item labels are baked in, never a diagnostic text/bar.
@@ -565,7 +565,7 @@ it.each([false, true])(
     expect(context.fillRect).toHaveBeenCalledTimes(1)
     expect(context.fillRect).not.toHaveBeenCalledWith(0, 0, width, 32)
     expect(pixels[0]?.data[0]).toBe(99)
-    expect(pixels[0]?.data[(height - 1) * width * 4]).toBe(42)
+    expect(pixels[0]?.data[(height * 1.5 - 1) * width * 1.5 * 4]).toBe(42)
     secondController.abort()
     encode(new Blob(['png'], { type: 'image/png' }))
     expect(await first).toMatchObject({
@@ -575,7 +575,7 @@ it.each([false, true])(
         renderedItemIds: ['a'],
         missingItemIds: [],
         camera: { projection: 'perspective' },
-        shadows: false,
+        backend: 'webgl2',
       },
     })
     await secondResult
@@ -617,6 +617,7 @@ it('waits for the live projection before capturing after a scene edit', async ()
     ready = true
   })
   const context = {
+    drawImage: vi.fn(),
     createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
     putImageData() {},
     fillRect() {},
@@ -639,6 +640,7 @@ it('waits for the live projection before capturing after a scene edit', async ()
     }
   )
   const provider = createSceneCapture({
+    acquireEnvironment: async () => sceneEnvironment(),
     renderer: glRenderer as never,
     scene: new Scene(),
     getLayer: () => ({ getInstance: () => ({ mesh, index: 0 }) }) as never,
@@ -677,6 +679,7 @@ it('exposes waitUntilReady and re-checks task validity after async wait before d
     ready = true
   })
   const provider = createSceneCapture({
+    acquireEnvironment: async () => sceneEnvironment(),
     renderer: glRenderer as never,
     scene: new Scene(),
     getLayer: () => ({ getInstance: () => ({ mesh, index: 0 }) }) as never,
@@ -709,6 +712,409 @@ it('exposes waitUntilReady and re-checks task validity after async wait before d
   ).rejects.toThrow('stale')
   expect(waitUntilReady).toHaveBeenCalledOnce()
   expect(glRenderer.render).not.toHaveBeenCalled()
+  geometry.dispose()
+  material.dispose()
+  mesh.dispose()
+})
+
+it('uses logical viewport dimensions on HiDPI displays and preserves shadowUpdates state during analysis', async () => {
+  const { renderer, state } = rendererMock()
+  let shadowEnabledInBeforeRender: boolean | undefined
+  let shadowEnabledInRender: boolean | undefined
+  renderer.render.mockImplementation((arg: unknown) => {
+    if (arg instanceof Scene) {
+      shadowEnabledInRender = renderer.shadowMap.enabled
+    }
+  })
+
+  const scene = new Scene()
+  const camera = frameAnalysisCamera(
+    boxCorners(new Box3(new Vector3(-1, -1, -1), new Vector3(1, 1, 1))),
+    {}
+  )
+  readAnalysisPixels(
+    renderer as never,
+    scene,
+    camera,
+    new Group(),
+    () => {
+      shadowEnabledInBeforeRender = renderer.shadowMap.enabled
+    },
+    { width: 512, height: 512 }
+  )
+  expect(shadowEnabledInBeforeRender).toBe(true)
+  expect(shadowEnabledInRender).toBe(false)
+  // setViewport is only called in finally to restore the saved viewport, never overwriting hdr target viewport.
+  expect(renderer.setViewport).toHaveBeenCalledTimes(1)
+  expect(renderer.setViewport).toHaveBeenCalledWith(state.viewport)
+
+  const context = {
+    drawImage: vi.fn(),
+  }
+  vi.stubGlobal('document', {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => context,
+      toBlob(callback: (blob: Blob) => void) {
+        callback(new Blob(['webp'], { type: 'image/webp' }))
+      },
+    }),
+  })
+  const dprRenderer = {
+    ...renderer,
+    domElement: { width: 1600, height: 1200 },
+    getPixelRatio: () => 2,
+    getContext: () => ({ isContextLost: () => false }),
+  }
+  dprRenderer.setViewport.mockClear()
+  const provider = createSceneCapture({
+    acquireEnvironment: async () => sceneEnvironment(),
+    renderer: dprRenderer as never,
+    scene,
+    getLayer: () => null,
+    isReady: () => true,
+    isViewportReady: () => true,
+    getViewportCamera: () => camera,
+    beforeRender() {},
+    invalidate() {},
+    getRevision: () => 0,
+    withCamera(_cam, draw) {
+      return draw()
+    },
+  })
+  const captured = await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(dprRenderer.setViewport).toHaveBeenNthCalledWith(1, 0, 0, 800, 600)
+  expect(captured.width).toBe(1024)
+  expect(captured.height).toBe(768)
+  provider.dispose()
+})
+
+it('composites WebGPU canvas beneath the transparent WebGL overlay during captureViewport and falls back cleanly', async () => {
+  const { renderer, state } = rendererMock()
+  const scene = new Scene()
+  const worldRoot = new Group()
+  scene.add(worldRoot)
+  const camera = frameAnalysisCamera(
+    boxCorners(new Box3(new Vector3(-1, -1, -1), new Vector3(1, 1, 1))),
+    {}
+  )
+
+  const drawnSources: unknown[] = []
+  const context = {
+    drawImage: vi.fn((source: unknown) => drawnSources.push(source)),
+  }
+  vi.stubGlobal('document', {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => context,
+      toBlob(callback: (blob: Blob) => void) {
+        callback(new Blob(['webp'], { type: 'image/webp' }))
+      },
+    }),
+  })
+
+  const webglCanvas = { width: 1600, height: 1200, tag: 'webgl' }
+  const webgpuCanvas = { width: 1600, height: 1200, tag: 'webgpu' } as unknown as HTMLCanvasElement
+  const glRenderer = {
+    ...renderer,
+    clear: vi.fn(),
+    domElement: webglCanvas,
+    getPixelRatio: () => 2,
+    getContext: () => ({ isContextLost: () => false }),
+  }
+
+  let worldVisibleDuringOverlay: boolean | undefined
+  let shadowsEnabledDuringOverlay: boolean | undefined
+  let clearAlphaDuringOverlay: number | undefined
+  glRenderer.render.mockImplementation(() => {
+    worldVisibleDuringOverlay = worldRoot.visible
+    shadowsEnabledDuringOverlay = glRenderer.shadowMap.enabled
+    clearAlphaDuringOverlay = state.alpha
+  })
+
+  let webgpuActive = true
+  let hasOverlay = true
+  let captureResult: HTMLCanvasElement | null = webgpuCanvas
+  const renderFrame = vi.fn()
+  const captureCanvas = vi.fn(async () => captureResult)
+  const markOverlayDirty = vi.fn()
+  const invalidate = vi.fn()
+
+  const provider = createSceneCapture({
+    acquireEnvironment: async () => sceneEnvironment(),
+    renderer: glRenderer as never,
+    scene,
+    getLayer: () => null,
+    isReady: () => true,
+    isViewportReady: () => true,
+    getViewportCamera: () => camera,
+    beforeRender() {},
+    invalidate,
+    getRevision: () => 0,
+    webgpu: {
+      isActive: () => webgpuActive,
+      renderFrame,
+      captureCanvas,
+      hasOverlay: () => hasOverlay,
+      markOverlayDirty,
+      withOverlayPass(draw) {
+        worldRoot.visible = false
+        try {
+          return draw()
+        } finally {
+          worldRoot.visible = true
+        }
+      },
+    },
+    withCamera(_cam, draw) {
+      return draw()
+    },
+  })
+
+  // 1. WebGPU active + overlay enabled: WebGPU canvas drawn underneath transparent WebGL overlay,
+  // and camera pose stays frozen across async captureCanvas() even if the live camera moves.
+  const initialCameraPos = camera.position.clone()
+  captureCanvas.mockImplementationOnce(async () => {
+    camera.position.set(999, 888, 777)
+    camera.updateMatrixWorld(true)
+    return webgpuCanvas
+  })
+  const composited = await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(renderFrame).toHaveBeenCalledTimes(1)
+  const capturedCam = renderFrame.mock.calls[0]![0]
+  expect(capturedCam).not.toBe(camera)
+  expect(capturedCam.position.x).toBeCloseTo(initialCameraPos.x, 6)
+  expect(glRenderer.render).toHaveBeenCalledWith(scene, capturedCam)
+  expect(composited.details.camera.position.x).toBeCloseTo(initialCameraPos.x, 6)
+  expect(captureCanvas).toHaveBeenCalledTimes(1)
+  expect(drawnSources).toEqual([webgpuCanvas, webglCanvas])
+  expect(worldVisibleDuringOverlay).toBe(false)
+  expect(shadowsEnabledDuringOverlay).toBe(false)
+  expect(clearAlphaDuringOverlay).toBe(0)
+  // Renderer state and world visibility are restored after capture.
+  expect(worldRoot.visible).toBe(true)
+  expect(glRenderer.shadowMap.enabled).toBe(true)
+  expect(state.alpha).toBe(0.4)
+  expect(composited.width).toBe(1024)
+  expect(composited.height).toBe(768)
+
+  // 2. WebGPU active + overlay hidden: skips WebGL overlay draw completely.
+  drawnSources.length = 0
+  glRenderer.render.mockClear()
+  hasOverlay = false
+  await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(drawnSources).toEqual([webgpuCanvas])
+  expect(glRenderer.render).not.toHaveBeenCalled()
+
+  // 3. WebGPU captureCanvas returns null: falls back to full WebGL draw, then clears overlay and marks dirty.
+  drawnSources.length = 0
+  glRenderer.clear.mockClear()
+  markOverlayDirty.mockClear()
+  hasOverlay = true
+  captureResult = null
+  await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(drawnSources).toEqual([webglCanvas])
+  expect(glRenderer.render).toHaveBeenCalledTimes(1)
+  expect(worldVisibleDuringOverlay).toBe(true)
+  expect(glRenderer.clear).toHaveBeenCalledTimes(1)
+  expect(markOverlayDirty).toHaveBeenCalledTimes(1)
+
+  // 4. WebGPU inactive: bypasses WebGPU hooks and uses WebGL2 path.
+  drawnSources.length = 0
+  renderFrame.mockClear()
+  captureCanvas.mockClear()
+  glRenderer.render.mockClear()
+  webgpuActive = false
+  await provider.captureViewport!({
+    signal: new AbortController().signal,
+    assertCurrent() {},
+  })
+  expect(renderFrame).not.toHaveBeenCalled()
+  expect(captureCanvas).not.toHaveBeenCalled()
+  expect(drawnSources).toEqual([webglCanvas])
+  expect(glRenderer.render).toHaveBeenCalledTimes(1)
+
+  provider.dispose()
+})
+
+it('routes background schemes through offscreenPool in both WebGPU (without blocking on foreground readiness) and WebGL2 fallback, and delegates model bounds', async () => {
+  const { renderer, state } = rendererMock()
+  const { geometry, material, mesh, snapshot } = fixture()
+  const scene = new Scene()
+  const glRenderer = {
+    ...renderer,
+    domElement: { width: 800, height: 600 },
+  }
+
+  const context = {
+    font: '',
+    fillStyle: '',
+    drawImage: vi.fn(),
+    createImageData: (w: number, h: number) => ({
+      width: w,
+      height: h,
+      data: new Uint8ClampedArray(w * h * 4),
+    }),
+    putImageData: vi.fn(),
+    measureText: () => ({ width: 20 }),
+    fillRect: vi.fn(),
+    fillText: vi.fn(),
+  }
+  vi.stubGlobal('document', {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => context,
+      toBlob: (callback: (blob: Blob) => void) =>
+        callback(new Blob(['png'], { type: 'image/png' })),
+    }),
+  })
+
+  const releaseLayer = vi.fn()
+  const flushLayer = vi.fn()
+  const acquiredLayer = {
+    getInstance: (id: string) => (id === 'a' ? { mesh, index: 2 } : undefined),
+    flush: flushLayer,
+  }
+  const webgpuOffscreenResult = {
+    blob: new Blob(['png'], { type: 'image/png' }),
+    width: 320,
+    height: 240,
+    details: { backend: 'webgpu-offscreen', itemIds: ['a'], renderedItemIds: ['a'] },
+  }
+  const offscreenPool = {
+    poolCount: { value: 0 } as never,
+    getModelBounds: vi.fn((id: number) =>
+      id === 99 ? new Box3(new Vector3(0, 0, 0), new Vector3(10, 10, 10)) : null
+    ),
+    ensureModelBounds: vi.fn(async () => {}),
+    acquireSyncedLayer: vi.fn(async () => ({
+      layer: acquiredLayer as never,
+      release: releaseLayer,
+    })),
+    renderWebGpuOffscreen: vi.fn(async () => webgpuOffscreenResult),
+    clearAll: vi.fn(),
+    dispose: vi.fn(),
+  }
+
+  let webgpuActive = true
+  let foregroundReady = false
+  const waitUntilReady = vi.fn(async () => {})
+  const foregroundLayer = {
+    getInstance: () => undefined,
+  } as never
+
+  const provider = createSceneCapture({
+    acquireEnvironment: async () => sceneEnvironment(),
+    renderer: glRenderer as never,
+    scene,
+    getLayer: () => foregroundLayer,
+    getActiveSchemeId: () => 'fg-scheme',
+    offscreenPool: offscreenPool as never,
+    isReady: () => foregroundReady,
+    waitUntilReady,
+    beforeRender() {},
+    invalidate() {},
+    getRevision: () => 0,
+    webgpu: {
+      isActive: () => webgpuActive,
+      renderFrame: vi.fn(),
+      captureCanvas: vi.fn(async () => null),
+      renderOffscreenFrame: vi.fn(async () => null),
+    },
+    withCamera(_cam, draw) {
+      return draw()
+    },
+  })
+
+  const signal = new AbortController().signal
+  await provider.ensureModelBounds!([99], signal, 'bg-scheme')
+  expect(offscreenPool.ensureModelBounds).toHaveBeenCalledWith([99], signal, 'bg-scheme')
+  expect(provider.getModelBounds!(99)?.max.x).toBe(10)
+
+  // 1. WebGPU active + background scheme: renders via offscreenPool without waiting on foreground isReady().
+  const bgItem = {
+    internalId: 'a',
+    gameId: 1,
+    instanceId: 1,
+    x: 0,
+    y: 0,
+    z: 0,
+    rotation: { x: 0, y: 0, z: 0 },
+    groupId: 0,
+    extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0 },
+  }
+  const gpuOut = await provider.render(
+    snapshot,
+    { schemeId: 'bg-scheme', schemeItems: [bgItem], itemIds: ['a'], width: 320, height: 240 },
+    { signal, assertCurrent() {} }
+  )
+  expect(gpuOut).toMatchObject(webgpuOffscreenResult)
+  expect(gpuOut.blob).toBe(webgpuOffscreenResult.blob)
+  expect(gpuOut.details.environment).toEqual({
+    lightingMode: 'home',
+    todMinute: 720,
+    shadows: false,
+    furnitureLighting: 'off',
+  })
+  expect(offscreenPool.renderWebGpuOffscreen).toHaveBeenCalledOnce()
+  expect(waitUntilReady).not.toHaveBeenCalled()
+
+  // 2. WebGL2 fallback + background scheme: flushes layer before borrow, reports the active backend, and releases.
+  webgpuActive = false
+  foregroundReady = true
+  const glOut = await provider.render(
+    snapshot,
+    {
+      schemeId: 'bg-scheme',
+      schemeItems: [bgItem],
+      itemIds: ['a'],
+      width: 128,
+      height: 128,
+    },
+    { signal, assertCurrent() {} }
+  )
+  expect(offscreenPool.acquireSyncedLayer).toHaveBeenCalledWith('bg-scheme', [bgItem], signal)
+  expect(flushLayer).toHaveBeenCalledOnce()
+  expect(releaseLayer).toHaveBeenCalledOnce()
+  expect(glOut.width).toBe(128)
+  expect(glOut.details).toMatchObject({
+    backend: 'webgl2',
+  })
+  // Original renderer clear color restored.
+  expect(state.color.getHexString()).toBe('123456')
+
+  // 3. Cancellation right after acquireSyncedLayer still releases the acquired layer in finally.
+  await expect(
+    provider.render(
+      snapshot,
+      { schemeId: 'bg-scheme', schemeItems: [bgItem], itemIds: ['a'], width: 128, height: 128 },
+      {
+        signal,
+        assertCurrent() {
+          if (offscreenPool.acquireSyncedLayer.mock.calls.length === 2)
+            throw new Error('stale mid-acquire')
+        },
+      }
+    )
+  ).rejects.toThrow('stale mid-acquire')
+  expect(releaseLayer).toHaveBeenCalledTimes(2)
+
+  provider.dispose()
   geometry.dispose()
   material.dispose()
   mesh.dispose()

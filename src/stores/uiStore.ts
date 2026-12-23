@@ -25,6 +25,7 @@ export interface ActiveSlidePathPoint {
 }
 
 import { useSettingsStore } from './settingsStore'
+import { useEditorStore } from './editorStore'
 
 /**
  * UI状态管理Store
@@ -32,6 +33,7 @@ import { useSettingsStore } from './settingsStore'
  */
 export const useUIStore = defineStore('ui', () => {
   const settingsStore = useSettingsStore()
+  const editorStore = useEditorStore()
 
   // 视图模式状态
   const viewMode = ref<'2d' | '3d'>('3d')
@@ -113,6 +115,21 @@ export const useUIStore = defineStore('ui', () => {
   const isSelectingAlignReference = ref(false)
   const alignReferenceItemId = ref<string | null>(null)
   const alignReferencePosition = ref<'min' | 'center' | 'max'>('max')
+
+  watch(
+    [
+      () => editorStore.activeSchemeId,
+      () => editorStore.sceneVersion,
+      () => editorStore.activeScheme?.items.value,
+    ],
+    ([schemeId], [prevSchemeId]) => {
+      if (!alignReferenceItemId.value) return
+      if (schemeId !== prevSchemeId || !editorStore.itemsMap.has(alignReferenceItemId.value)) {
+        alignReferenceItemId.value = null
+      }
+    },
+    { flush: 'sync' }
+  )
 
   // 快速对齐目标选择模式（临时状态，不持久化）
   const isSelectingQuickAlignTarget = ref(false)
@@ -306,6 +323,7 @@ export const useUIStore = defineStore('ui', () => {
     customPivotEnabled.value = enabled
     if (!enabled) {
       customPivotPosition.value = null
+      isSelectingPivotItem.value = false
     }
   }
 

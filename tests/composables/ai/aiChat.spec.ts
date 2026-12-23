@@ -212,6 +212,45 @@ it('supports ordinary conversations without any loaded scheme', async () => {
   expect(s.chat.entries.value.at(-1)?.text).toBe('Hello')
 })
 
+it('commits image-only messages before sending, then restores and deletes their local assets', async () => {
+  const s = await setup()
+  const committed = vi.fn()
+  const requests: string[] = []
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    requests.push(String(init.body))
+    return stream({ content: 'Seen' }, 'stop')
+  })
+  const image = { blob: new Blob(['png'], { type: 'image/png' }), width: 64, height: 32 }
+  await s.chat.send('', [image], committed)
+  expect(committed).toHaveBeenCalledOnce()
+  expect(requests[0]).toContain('data:image/png;base64,cG5n')
+  const id = s.chat.entries.value[0]!.images![0]!.id
+  expect(await (await s.chat.loadImage(id))!.text()).toBe('png')
+  const trace = JSON.parse((await s.chat.exportTrace())!)
+  expect(trace.images).toEqual([expect.objectContaining({ id, bytes: 3 })])
+  expect(JSON.stringify(trace)).not.toContain('base64,cG5n')
+  s.scope.stop()
+  const { chat } = await s.mount()
+  expect(chat.entries.value[0]?.images?.[0]?.id).toBe(id)
+  expect(chat.contextInfo.value?.images).toBe(1)
+  await chat.resume()
+  expect(chat.entries.value.filter((row) => row.role === 'user')).toHaveLength(1)
+  expect(requests[1]).toContain('data:image/png;base64,cG5n')
+  await chat.deleteSession()
+  expect(await s.repository.read(id)).toBeUndefined()
+})
+
+it('rejects oversized reference batches before creating a conversation or clearing the draft', async () => {
+  const s = await setup()
+  s.settings.imageBudgetMiB = 1
+  const committed = vi.fn()
+  const blob = new Blob([new Uint8Array(800000)], { type: 'image/png' })
+  expect(await s.chat.send('Inspect', [{ blob, width: 900, height: 900 }], committed)).toBe(false)
+  expect(s.chat.error.value).toBe('ai.errors.image_budget')
+  expect(committed).not.toHaveBeenCalled()
+  expect(s.chat.sessions.value).toHaveLength(0)
+})
+
 it('freezes the message target before asynchronous conversation creation', async () => {
   const s = await setup(),
     create = s.repository.create.bind(s.repository)

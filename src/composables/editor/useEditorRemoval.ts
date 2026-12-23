@@ -3,6 +3,7 @@ import { useCloudSchemeStore } from '@/stores/cloudSchemeStore'
 import { useEditorStore } from '@/stores/editorStore'
 import {
   getEmptyCollectionIds,
+  hasEditorOperationTargets,
   hasOperationTargets,
   resolveEditorOperationTargets,
   type EditorOperationTargets,
@@ -22,27 +23,43 @@ export function useEditorRemoval() {
   const emptyCollectionCount = computed(() => {
     const scheme = store.activeScheme
     return scheme
-      ? getEmptyCollectionIds(scheme.collectionTree.value, scheme.items.value).length
+      ? getEmptyCollectionIds(scheme.collectionTree.value, scheme.items.value, store.groupsMap)
+          .length
       : 0
   })
+
+  function hasDirectoryEditCapability(
+    scheme: HomeScheme,
+    entries: readonly CollectionEntry[] | null
+  ): boolean {
+    return (
+      (entries?.length ?? 0) === 0 ||
+      scheme.source.value !== 'cloud' ||
+      (scheme.collectionsSupported.value && cloud.isConnected && cloud.schemeId === scheme.id)
+    )
+  }
 
   function getRemovalTarget(entries?: readonly CollectionEntry[]): RemovalTarget | null {
     const scheme = store.activeScheme
     if (!scheme) return null
-    const target = resolveEditorOperationTargets(scheme, store.isItemEditable, entries)
+    const target = resolveEditorOperationTargets(
+      scheme,
+      store.isItemEditable,
+      entries,
+      store.collectionIndices
+    )
     if (!target || !hasOperationTargets(target)) return null
     // 节点操作要求目录编辑能力；原有画布家具操作仍可离线记入事务。
-    if (
-      (target.entries?.length ?? 0) > 0 &&
-      scheme.source.value === 'cloud' &&
-      (!scheme.collectionsSupported.value || !cloud.isConnected || cloud.schemeId !== scheme.id)
-    )
-      return null
+    if (!hasDirectoryEditCapability(scheme, target.entries)) return null
     return { ...target, scheme }
   }
 
   function canRemove(entries?: readonly CollectionEntry[]) {
-    return getRemovalTarget(entries) !== null
+    const scheme = store.activeScheme
+    if (!scheme) return false
+    const selectedEntries = entries ?? scheme.selectedEntries.value
+    if (!hasDirectoryEditCapability(scheme, selectedEntries)) return false
+    return hasEditorOperationTargets(scheme, store.isItemEditable, entries, store.collectionIndices)
   }
 
   /** 仅在调用方的事务内执行，不另开历史记录。 */
@@ -105,9 +122,11 @@ export function useEditorRemoval() {
     const scheme = store.activeScheme
     if (!scheme) return 0
     // 点击时重新解析当前方案，不使用按钮显示的计数或当前选区作为删除依据。
-    const entries = getEmptyCollectionIds(scheme.collectionTree.value, scheme.items.value).map(
-      (id) => ({ kind: 'collection' as const, id })
-    )
+    const entries = getEmptyCollectionIds(
+      scheme.collectionTree.value,
+      scheme.items.value,
+      store.groupsMap
+    ).map((id) => ({ kind: 'collection' as const, id }))
     const target = getRemovalTarget(entries)
     if (!target) return 0
     recordTransaction('collection.cleanup_empty', () => applyRemoval(target), scheme)

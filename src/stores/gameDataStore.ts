@@ -5,7 +5,10 @@ import {
   type FurnitureModelConfig,
   type ModelAssetProfile,
 } from '@nuan5-pro/render/furniture'
+import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
+import type { MaterialAssetProfile } from '@/stores/settingsStore'
 import { getSafeScaleRange } from '@/lib/transform/scaleLimits'
+import { normalizeLoadNumber, repeatFurnitureLoad } from '@/lib/scheme/homeLoad'
 import type {
   FurnitureItem,
   FurnitureCategory,
@@ -20,7 +23,7 @@ const FURNITURE_DATA_URL = import.meta.env.BASE_URL + 'assets/data/building-momo
 // 可建造区域数据
 const BUILDABLE_AREA_URL = import.meta.env.BASE_URL + 'assets/data/home-buildable-area.json'
 // 家具模型数据库
-const FURNITURE_ROOT_URL = import.meta.env.BASE_URL + 'assets/furniture-v2/'
+const FURNITURE_ROOT_URL = import.meta.env.BASE_URL + 'assets/furniture-v3/'
 // 本地图标路径
 const ICON_BASE_URL = import.meta.env.BASE_URL + 'assets/furniture-icon/'
 const CATEGORY_ICON_BASE_URL = import.meta.env.BASE_URL + 'assets/category-icon/'
@@ -125,6 +128,13 @@ export const useGameDataStore = defineStore('gameData', () => {
     const meshes = [...furnitureDB.value.values()].flatMap((item) => item.meshes)
     return meshes.length && meshes.every((mesh) => mesh.models.lite) ? ['full', 'lite'] : ['full']
   })
+  const availableMaterialProfiles = computed<MaterialAssetProfile[]>(() => {
+    const tiers = furnitureRender.value?.availableTiers.material
+    if (tiers && tiers.length > 0) {
+      return [...tiers]
+    }
+    return ['low', 'lite', 'full']
+  })
 
   // ========== 数据加载 (Furniture) ==========
 
@@ -166,6 +176,8 @@ export const useGameDataStore = defineStore('gameData', () => {
         colors,
         rawCombination,
         rawCombinationColors,
+        rawLoad,
+        rawLocalLoad,
       ],
     ] of json.d) {
       const size: [number, number, number] =
@@ -189,6 +201,8 @@ export const useGameDataStore = defineStore('gameData', () => {
         rotation,
         scale,
       }))
+      const load = normalizeLoadNumber(rawLoad)
+      const localLoad = normalizeLoadNumber(rawLocalLoad)
       furniture[itemId.toString()] = {
         name_cn: String(nameZh ?? ''),
         name_en: String(nameEn ?? ''),
@@ -206,7 +220,27 @@ export const useGameDataStore = defineStore('gameData', () => {
         combinationColorPresets: combination
           ? normalizeCombinationColorPresets(combination.length, rawCombinationColors)
           : undefined,
+        load,
+        localLoad,
       }
+    }
+
+    // Fallback for legacy payloads where combination load/localLoad were omitted or 0.
+    for (const item of Object.values(furniture)) {
+      if (!item.combination?.length || (item.load && item.localLoad)) continue
+      let comboLoad = 0
+      let comboLocalLoad = 0
+      const seen = new Set<number>()
+      for (const member of item.combination) {
+        const target = furniture[member.itemId.toString()]
+        if (!target) continue
+        const unitLoad = target.load ?? 0
+        comboLoad += seen.has(member.itemId) ? repeatFurnitureLoad(unitLoad) : unitLoad
+        comboLocalLoad += target.localLoad ?? 0
+        seen.add(member.itemId)
+      }
+      if (!item.load) item.load = comboLoad
+      if (!item.localLoad) item.localLoad = comboLocalLoad
     }
 
     return { furniture, categories }
@@ -297,6 +331,14 @@ export const useGameDataStore = defineStore('gameData', () => {
     return furniture?.size ?? null
   }
 
+  function getFurnitureLoad(itemId: number): { load: number; localLoad: number } {
+    const furniture = getFurniture(itemId)
+    return {
+      load: furniture?.load ?? 0,
+      localLoad: furniture?.localLoad ?? 0,
+    }
+  }
+
   // 获取图标 URL（导出为 webp 格式）
   function getIconUrl(itemId: number): string {
     const furniture = getFurniture(itemId)
@@ -377,6 +419,7 @@ export const useGameDataStore = defineStore('gameData', () => {
     furnitureDBRevision,
     furnitureDBError,
     availableModelProfiles,
+    availableMaterialProfiles,
 
     // 方法
     initialize,
@@ -384,6 +427,7 @@ export const useGameDataStore = defineStore('gameData', () => {
     getFurnitureSelectionCategoryId,
     getFurnitureScaleRange,
     getFurnitureSize,
+    getFurnitureLoad,
     getIconUrl,
     getCategoryIconUrl,
     getFurnitureModelConfig,

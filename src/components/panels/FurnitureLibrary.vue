@@ -235,39 +235,33 @@ function clearSearch() {
         <!-- Expand / Collapse Toggle Button -->
         <Tooltip>
           <TooltipTrigger as-child>
-            <button
-              type="button"
-              class="group hidden h-8 w-8 shrink-0 cursor-default items-center justify-center bg-transparent focus-visible:outline-none sm:flex"
+            <Button
+              variant="ghost"
+              size="icon"
+              class="hidden size-7 shrink-0 text-muted-foreground hover:text-foreground sm:flex"
               :aria-label="
                 isExpanded ? t('furnitureLibrary.collapse') : t('furnitureLibrary.expand')
               "
               @click="isExpanded = !isExpanded"
             >
-              <div
-                class="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-all duration-200 group-hover:bg-accent group-hover:text-foreground"
-              >
-                <Minimize2 v-if="isExpanded" class="h-4 w-4" />
-                <Maximize2 v-else class="h-4 w-4" />
-              </div>
-            </button>
+              <Minimize2 v-if="isExpanded" class="size-4" />
+              <Maximize2 v-else class="size-4" />
+            </Button>
           </TooltipTrigger>
           <TooltipContent side="bottom" class="pointer-events-none text-xs">
             {{ isExpanded ? t('furnitureLibrary.collapse') : t('furnitureLibrary.expand') }}
           </TooltipContent>
         </Tooltip>
 
-        <button
-          type="button"
-          class="group flex h-8 w-8 shrink-0 cursor-default items-center justify-center bg-transparent focus-visible:outline-none"
+        <Button
+          variant="ghost"
+          size="icon"
+          class="size-7 shrink-0 text-muted-foreground hover:text-foreground"
           :aria-label="t('common.close')"
           @click="close"
         >
-          <div
-            class="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-all duration-200 group-hover:bg-accent group-hover:text-foreground"
-          >
-            <X class="h-4 w-4" />
-          </div>
-        </button>
+          <X class="size-4" />
+        </Button>
       </div>
 
       <div class="flex min-h-0 flex-1">

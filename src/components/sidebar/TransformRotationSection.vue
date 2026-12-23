@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, watchEffect } from 'vue'
+import { computed, onUnmounted, ref, watch, watchEffect } from 'vue'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useEditorManipulation } from '@/composables/editor/useEditorManipulation'
@@ -53,16 +53,29 @@ const rotationMode = computed({
 
 // 监听选择变化以重置输入
 watch(
-  () => editorStore.activeScheme?.selectedItemIds.value,
+  [
+    () => editorStore.activeSchemeId,
+    () => editorStore.activeScheme?.selectedItemIds.value,
+    () => editorStore.selectionVersion,
+  ],
   () => {
     rotationState.value = { x: 0, y: 0, z: 0 }
-  },
-  { deep: true }
+  }
 )
 
 // 监听定点旋转开关，同步到 uiStore
-watch(customPivotEnabled, (enabled) => {
-  uiStore.setCustomPivotEnabled(enabled)
+watch(
+  customPivotEnabled,
+  (enabled) => {
+    uiStore.setCustomPivotEnabled(enabled)
+  },
+  { immediate: true }
+)
+
+onUnmounted(() => {
+  if (uiStore.customPivotEnabled) {
+    uiStore.setCustomPivotEnabled(false)
+  }
 })
 
 // 启用时确保有定点坐标（始终显示当前坐标）

@@ -271,10 +271,14 @@ export function useThreePointerRouter(options: UseThreePointerRouterOptions) {
     return evt.pointerType !== 'touch'
   }
 
-  function captureContainerPointer(evt: PointerEvent) {
+  function captureContainerPointer(evt: PointerEvent, preferTargetElement = false) {
     if (!shouldUseManualPointerCapture(evt)) return
 
-    const el = evt.currentTarget as HTMLElement | null
+    const target = evt.target as HTMLElement | null
+    const el =
+      preferTargetElement && typeof target?.setPointerCapture === 'function'
+        ? target
+        : (evt.currentTarget as HTMLElement | null)
     if (!el) return
 
     try {
@@ -288,14 +292,43 @@ export function useThreePointerRouter(options: UseThreePointerRouterOptions) {
     if (!shouldUseManualPointerCapture(evt)) return
 
     const el = evt.currentTarget as HTMLElement | null
-    if (!el) return
-
-    try {
-      if (el.hasPointerCapture(evt.pointerId)) {
-        el.releasePointerCapture(evt.pointerId)
+    if (el) {
+      try {
+        if (el.hasPointerCapture(evt.pointerId)) {
+          el.releasePointerCapture(evt.pointerId)
+        }
+      } catch {
+        // 某些浏览器在 pointer cancel 后会抛错，忽略即可
       }
-    } catch {
-      // 某些浏览器在 pointer cancel 后会抛错，忽略即可
+    }
+
+    // OrbitControls 监听 document 级 pointerup 并调用 canvas.releasePointerCapture；
+    // 让冒泡先到达 document，再在微任务里兜底释放 canvas 捕获，避免抛出 NotFoundError。
+    const target = evt.target as HTMLElement | null
+    const pointerId = evt.pointerId
+    if (target && target !== el && typeof target.hasPointerCapture === 'function') {
+      queueMicrotask(() => {
+        try {
+          if (target.hasPointerCapture(pointerId)) {
+            target.releasePointerCapture(pointerId)
+          }
+        } catch {
+          // ignore
+        }
+      })
+    }
+  }
+
+  function handleContainerMouseDown(evt: MouseEvent) {
+    // 阻断 Windows Chromium 原生中键自动滚屏（autoscroll），避免中键转镜头掉帧/被劫持
+    if (evt.button === 1) {
+      evt.preventDefault()
+    }
+  }
+
+  function handleContainerAuxClick(evt: MouseEvent) {
+    if (evt.button === 1) {
+      evt.preventDefault()
     }
   }
 
@@ -334,8 +367,12 @@ export function useThreePointerRouter(options: UseThreePointerRouterOptions) {
 
   // 容器级指针事件：先交给导航，再交给选择/tooltip
   function handleContainerPointerDown(evt: PointerEvent) {
-    // 鼠标场景下捕获指针，确保移出画布后仍能响应事件
-    captureContainerPointer(evt)
+    if (evt.button === 1) {
+      evt.preventDefault()
+    }
+    const willSelect = activePointerRoute.value.route === 'none' && shouldStartSelectionRoute(evt)
+    // Orbit 导航将 pointer capture 留在 canvas 上，配合 OrbitControls document pointerup 正常释放
+    captureContainerPointer(evt, !willSelect && options.controlMode.value === 'orbit')
     registerTouchPointer(evt)
     if (evt.pointerType === 'touch') {
       stopTouchLongPressGuard(evt.pointerId)
@@ -444,7 +481,6 @@ export function useThreePointerRouter(options: UseThreePointerRouterOptions) {
 
       updateTouchPointerPosition(evt)
       options.handleNavPointerMove(evt)
-      options.hideTooltip()
       return
     }
 
@@ -498,16 +534,7 @@ export function useThreePointerRouter(options: UseThreePointerRouterOptions) {
     const session = activePointerRoute.value
 
     if (session.route === 'selection' && session.pointerId === evt.pointerId) {
-      const isTouchSession = session.pointerType === 'touch' || evt.pointerType === 'touch'
-      if (isTouchSession) {
-        options.cancelSelectionSession()
-        clearPointerRoute(evt.pointerId)
-        options.hideTooltip()
-        options.isPointerOverGizmo.value = false
-        return
-      }
-
-      options.handleSelectionPointerUp(evt)
+      options.cancelSelectionSession()
       clearPointerRoute(evt.pointerId)
     } else if (session.route === 'navigation') {
       if (session.pointerType === 'touch') {
@@ -576,6 +603,8 @@ export function useThreePointerRouter(options: UseThreePointerRouterOptions) {
   return {
     orbitControlsEnabled,
     contextMenuState,
+    handleContainerMouseDown,
+    handleContainerAuxClick,
     handleContainerTouchStartCapture,
     handleContainerPointerDownCapture,
     handleContainerPointerDown,

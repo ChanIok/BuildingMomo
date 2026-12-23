@@ -23,9 +23,11 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { homeCloudPlacements, homeSkyAsset } from '@/lib/environment/homeSkyData'
+import { HOME_SKY_ASSET_QUERY, homeCloudPlacements } from '@/lib/environment/homeSkyData'
 import type { HomeTodSample } from '@/lib/environment/homeTod'
+import { fetchTerrainTierArrayBuffer } from '@/lib/environment/terrainAssetUrl'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
+import type { MaterialAssetProfile } from '@/stores/settingsStore'
 import { homeOutputUniforms } from './homeOutput'
 import { sampleAtmosphere } from '@/lib/environment/homeAtmosphere'
 import { createHomeMountains } from './homeMountains'
@@ -78,6 +80,7 @@ const cloudFragment = /* glsl */ `
 ${homeTodCurveShader}
 uniform sampler2D cloudAtlas;
 uniform vec3 cloudShade;
+uniform vec3 cloudMid;
 uniform vec3 cloudLight;
 uniform float maskThreshold;
 varying vec2 cloudUv;
@@ -85,9 +88,9 @@ void main() {
   vec4 packed = texture2D(cloudAtlas, cloudUv);
   if (packed.a < maskThreshold) discard;
   // M_StaticClouds / MI_StaticClouds_01: the SRGB view decodes RGB, never alpha.
-  // The source shader blends shade -> white with R, then -> bloom with G;
+  // The source shader blends shade -> mid/white with R, then -> bloom with G;
   // A is opacity. B is not a blue albedo channel.
-  vec3 color = mix(cloudShade, vec3(1.), packed.r);
+  vec3 color = mix(cloudShade, cloudMid, packed.r);
   color = mix(color, cloudLight, packed.g);
   color *= homeCloudTODColor();
   gl_FragColor = vec4(color, packed.a);
@@ -107,18 +110,30 @@ function disposePackedAssets(root: Group, curve: Texture | null) {
       material.dispose()
     }
   })
-  textures.forEach((texture) => texture.dispose())
+  const images = new Set<unknown>()
+  for (const texture of textures) {
+    if (texture.source?.data) images.add(texture.source.data)
+    if (texture.image) images.add(texture.image)
+    texture.dispose()
+  }
+  for (const image of images) {
+    if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) image.close()
+  }
 }
 
 /** Source cloud meshes and masks, without volumetric raymarch/OIT or animation.
  * Background directions are camera-relative; editor objects keep real coordinates. */
-export function createHomeSky(renderer: WebGLRenderer) {
+export function createHomeSky(
+  renderer: WebGLRenderer,
+  deferReveal = false,
+  initialProfile: MaterialAssetProfile = 'full',
+  todCurve = homeTodCurveUniforms(renderer),
+  output = homeOutputUniforms(renderer)
+) {
   const root = new Group()
   root.name = 'home-sky'
   const mountains = createHomeMountains()
   root.add(mountains.root)
-  const output = homeOutputUniforms(renderer)
-  const todCurve = homeTodCurveUniforms(renderer)
   const width = 96,
     height = 64
   const radiance = new Float32Array(width * height * 4)
@@ -160,6 +175,7 @@ export function createHomeSky(renderer: WebGLRenderer) {
     ...todCurve,
     cloudAtlas: { value: null as Texture | null },
     cloudShade: { value: new Vector3(1, 1, 1) },
+    cloudMid: { value: new Vector3(1, 1, 1) },
     cloudLight: { value: new Vector3(1, 1, 1) },
   }
   const materials = [0.001, 0.3333].map(
@@ -175,19 +191,78 @@ export function createHomeSky(renderer: WebGLRenderer) {
       })
   )
   let disposed = false
+  let revealed = !deferReveal
+  let assetsLoaded = false
+  let loadRequested = false
+  let materialProfile: MaterialAssetProfile = initialProfile
+  let loadedProfile: MaterialAssetProfile | null = null
+  let loadGeneration = 0
+  let loadController: AbortController | null = null
   let pending: Promise<void> | null = null
   let packedScene: Group | null = null
   let packedCurve: Texture | null = null
   const cloudGeometries: BufferGeometry[] = []
   const cloudMeshes: Mesh[] = []
 
+  function syncVisibility() {
+    const show = revealed && atmosphereMinute >= 0
+    dome.visible = show
+    mountains.root.visible = show && assetsLoaded
+    cloudMeshes.forEach((mesh) => (mesh.visible = show))
+  }
+
+  function clearLoadedAssets() {
+    for (const mesh of cloudMeshes) mesh.removeFromParent()
+    cloudMeshes.length = 0
+    for (const geometry of cloudGeometries) geometry.dispose()
+    cloudGeometries.length = 0
+    mountains.clear()
+    cloudUniforms.cloudAtlas.value = null
+    todCurve.editorCloudTODCurve.value = null
+    todCurve.editorCloudTODReady.value = false
+    if (packedScene) {
+      disposePackedAssets(packedScene, packedCurve)
+      packedScene = null
+      packedCurve = null
+    }
+    assetsLoaded = false
+    loadedProfile = null
+  }
+
   function load() {
+    if (disposed) return Promise.resolve()
+    loadRequested = true
     if (pending) return pending
-    pending = (async () => {
+    if (assetsLoaded && loadedProfile === materialProfile) return Promise.resolve()
+
+    const targetProfile = materialProfile
+    const request = ++loadGeneration
+    const activeController = new AbortController()
+    loadController = activeController
+    const { signal } = activeController
+
+    const task = (async () => {
       const draco = new DRACOLoader().setDecoderPath(import.meta.env.BASE_URL + 'draco/')
       const loader = new GLTFLoader().setDRACOLoader(draco).setMeshoptDecoder(MeshoptDecoder)
       const meshIds = [...new Set(homeCloudPlacements.map((value) => value.mesh))]
-      const model = await loader.loadAsync(homeSkyAsset).finally(() => draco.dispose())
+      let model: Awaited<ReturnType<GLTFLoader['parseAsync']>>
+      try {
+        const { bytes } = await fetchTerrainTierArrayBuffer(
+          'home-sky',
+          targetProfile,
+          HOME_SKY_ASSET_QUERY,
+          'Home sky GLB',
+          signal
+        )
+        if (disposed || request !== loadGeneration || signal.aborted) return
+        model = await loader.parseAsync(bytes, '')
+      } catch (error) {
+        if (disposed || request !== loadGeneration || signal.aborted) return
+        throw error
+      } finally {
+        draco.dispose()
+      }
+
       let curve: Texture | null = null
       const sources = new Map<string, Mesh>()
       model.scene.traverse((object) => {
@@ -204,17 +279,25 @@ export function createHomeSky(renderer: WebGLRenderer) {
         disposePackedAssets(model.scene, curve)
         throw error
       }
-      if (disposed) {
+      if (disposed || request !== loadGeneration || signal.aborted) {
         disposePackedAssets(model.scene, curve)
         return
+      }
+      if (packedScene || cloudMeshes.length > 0) {
+        clearLoadedAssets()
       }
       packedScene = model.scene
       packedCurve = curve
       const cloudSource = sources.get('S_StaticClouds_01')!
-      if (!(cloudSource.material instanceof MeshBasicMaterial))
+      if (!(cloudSource.material instanceof MeshBasicMaterial)) {
+        clearLoadedAssets()
         throw new Error('Invalid home cloud material')
+      }
       const atlas = cloudSource.material.map
-      if (!atlas) throw new Error('Missing home cloud atlas')
+      if (!atlas) {
+        clearLoadedAssets()
+        throw new Error('Missing home cloud atlas')
+      }
       atlas.colorSpace = SRGBColorSpace
       atlas.flipY = false
       cloudUniforms.cloudAtlas.value = atlas
@@ -254,13 +337,36 @@ export function createHomeSky(renderer: WebGLRenderer) {
         mesh.frustumCulled = false
         mesh.renderOrder = -9999 + index
         mesh.raycast = () => {}
-        mesh.visible = atmosphereMinute >= 0
+        mesh.visible = false
         cloudMeshes.push(mesh)
         root.add(mesh)
       })
       mountains.setAssets(sources)
-    })()
-    return pending
+      assetsLoaded = true
+      loadedProfile = targetProfile
+      syncVisibility()
+    })().finally(() => {
+      if (request === loadGeneration) {
+        pending = null
+        loadController = null
+      }
+    })
+    pending = task
+    return task
+  }
+
+  function setMaterialProfile(nextProfile: MaterialAssetProfile): Promise<void> {
+    if (disposed || nextProfile === materialProfile) return Promise.resolve()
+    materialProfile = nextProfile
+    if (!loadRequested && !assetsLoaded && !pending) return Promise.resolve()
+
+    loadGeneration++
+    loadController?.abort()
+    loadController = null
+    pending = null
+    clearLoadedAssets()
+    syncVisibility()
+    return load()
   }
 
   function prepareAtmosphere(sample: HomeTodSample) {
@@ -275,6 +381,10 @@ export function createHomeSky(renderer: WebGLRenderer) {
     const version = ++atmosphereRevision
     const promise = (async () => {
       const next = new Float32Array(radiance.length)
+      const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
+      const nightWeight = 1 - dayWeight
+      const moonElevation = Math.max(0, Math.min(1, sample.atmosphereSunDirectionWorld[2] / 0.57))
+      const nightGlowScale = 0.55 + 0.45 * moonElevation
       let start = performance.now()
       for (let y = 0; y < height; y++) {
         if (disposed || version !== atmosphereRevision) return
@@ -289,17 +399,21 @@ export function createHomeSky(renderer: WebGLRenderer) {
           )
         )
         const horizon = t ** sample.skyGradientPower
+        const nightAirglow =
+          nightWeight * nightGlowScale * (0.42 + 0.45 * (1 - y / (height - 1)) ** 1.6)
         for (let x = 0; x < width; x++) {
           const color = sampleAtmosphere(
             sample.atmosphere,
             elevation,
             (x / (width - 1)) * Math.PI,
-            sample.sunDirectionWorld[2]
+            sample.atmosphereSunDirectionWorld[2]
           )
           const offset = (y * width + x) * 4
           for (let c = 0; c < 3; c++) {
-            const value = color[c]! * sample.skyZenith[c]! * (1 + horizon * sample.skyHorizon[c]!)
-            next[offset + c] = value
+            const scattered =
+              color[c]! * sample.skyZenith[c]! * (1 + horizon * sample.skyHorizon[c]!)
+            const airglow = nightAirglow * sample.atmosphere.fogColor[c]!
+            next[offset + c] = scattered + airglow
           }
           next[offset + 3] = 1
         }
@@ -321,35 +435,65 @@ export function createHomeSky(renderer: WebGLRenderer) {
 
   return {
     root,
+    isCaptureReady: () => revealed && !pending && !atmospherePending && dome.visible,
     load,
+    setMaterialProfile,
+    reveal() {
+      if (disposed || revealed) return
+      revealed = true
+      syncVisibility()
+    },
     async update(sample: HomeTodSample) {
       todCurve.editorCloudTODTime.value = sample.minute / 1440
-      sky.uniforms.sunDirection!.value.fromArray(sample.sunDirectionWorld)
+      sky.uniforms.sunDirection!.value.fromArray(sample.atmosphereSunDirectionWorld)
       sky.uniforms.sunColor!.value.fromArray(sample.sunColor)
       sky.uniforms.sunVisible!.value = sample.sunVisible
-      cloudUniforms.cloudShade.value.fromArray(sample.cloudShade)
-      cloudUniforms.cloudLight.value.fromArray(sample.cloudLight)
+      const dayWeight = Math.max(0, Math.min(1, 0.5 + 0.5 * sample.swapLightFactor))
+      const nightWeight = 1 - dayWeight
+      const hour = sample.minute / 60
+      // home-sky.glb's 8-bit CA_CloudTODColor clamps Midday MPC_TOD.CloudTint [1.363, 1.610, 1.780]
+      // to [1, 1, 1]; restore the HDR boost over the Midday window while leaving sunrise/dusk/night untouched.
+      const middayCloudWeight =
+        dayWeight *
+        Math.max(0, Math.min(1, (hour - 6) * 2)) *
+        Math.max(0, Math.min(1, (20.5 - hour) * 2))
+      const cloudHdrR = 1 + 0.363 * middayCloudWeight
+      const cloudHdrG = 1 + 0.61 * middayCloudWeight
+      const cloudHdrB = 1 + 0.78 * middayCloudWeight
+      // Daytime keeps authored cumulus shading under native 1.0x exposure;
+      // nighttime narrows the 50:1 shade-to-bloom spread to ~2.5:1 while homeCloudTODColor() owns overall night luminance.
+      cloudUniforms.cloudShade.value.set(
+        (sample.cloudShade[0] * dayWeight + 0.42 * nightWeight) * cloudHdrR,
+        (sample.cloudShade[1] * dayWeight + 0.52 * nightWeight) * cloudHdrG,
+        (sample.cloudShade[2] * dayWeight + 0.78 * nightWeight) * cloudHdrB
+      )
+      cloudUniforms.cloudMid.value.set(
+        (dayWeight + 0.68 * nightWeight) * cloudHdrR,
+        (dayWeight + 0.76 * nightWeight) * cloudHdrG,
+        (dayWeight + 0.96 * nightWeight) * cloudHdrB
+      )
+      const nightLightScale = 0.32
+      cloudUniforms.cloudLight.value.set(
+        sample.cloudLight[0] * (dayWeight + nightLightScale * nightWeight) * cloudHdrR,
+        sample.cloudLight[1] * (dayWeight + nightLightScale * nightWeight) * cloudHdrG,
+        sample.cloudLight[2] * (dayWeight + nightLightScale * nightWeight) * cloudHdrB
+      )
       mountains.update(sample)
 
       await prepareAtmosphere(sample)
       if (disposed || atmosphereMinute !== sample.minute) return
-      dome.visible = true
-      mountains.root.visible = true
-      cloudMeshes.forEach((mesh) => (mesh.visible = true))
+      syncVisibility()
     },
     dispose() {
       disposed = true
+      loadGeneration++
+      loadController?.abort()
+      loadController = null
+      pending = null
+      clearLoadedAssets()
       mountains.dispose()
       root.removeFromParent()
-      cloudGeometries.forEach((geometry) => geometry.dispose())
-      cloudMeshes.length = 0
       dome.geometry.dispose()
-      if (packedScene) disposePackedAssets(packedScene, packedCurve)
-      packedScene = null
-      packedCurve = null
-      cloudUniforms.cloudAtlas.value = null
-      todCurve.editorCloudTODCurve.value = null
-      todCurve.editorCloudTODReady.value = false
       atmosphere.dispose()
       sky.dispose()
       materials.forEach((material) => material.dispose())

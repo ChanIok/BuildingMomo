@@ -19,15 +19,19 @@ export function useEditorOrganization() {
 
   function organize(
     parameters: unknown,
-    expected: { schemeId: string; sceneVersion: number }
+    expected: { schemeId: string; sceneVersion?: number; schemeVersion?: number }
   ): OrganizationChanges {
     const scheme = editor.getSchemeById(expected.schemeId)
     function assertCurrent() {
+      const versionMismatch =
+        expected.schemeVersion !== undefined
+          ? editor.getSchemeVersion(expected.schemeId) !== expected.schemeVersion
+          : expected.sceneVersion !== undefined && editor.sceneVersion !== expected.sceneVersion
       if (
         !scheme ||
         editor.getSchemeById(expected.schemeId) !== scheme ||
         scheme.id !== expected.schemeId ||
-        editor.sceneVersion !== expected.sceneVersion
+        versionMismatch
       ) {
         throw new SceneAnalysisError('stale_snapshot', 'Scene changed before organizing items')
       }

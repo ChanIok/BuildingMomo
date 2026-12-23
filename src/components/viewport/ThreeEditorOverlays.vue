@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useInputStore } from '@/stores/inputStore'
-import { computed, type CSSProperties } from 'vue'
+import { computed, ref, watch, type CSSProperties, type Ref, type ShallowRef } from 'vue'
 import { useMediaQuery, useWindowSize } from '@vueuse/core'
 import {
   DropdownMenu,
@@ -28,6 +28,7 @@ import CanvasToolbar from './CanvasToolbar.vue'
 import FurnitureLibrary from '@/components/panels/FurnitureLibrary.vue'
 import RecentFurniturePanel from '@/components/panels/RecentFurniturePanel.vue'
 import DyePanel from '@/components/panels/DyePanel.vue'
+import LightingPanel from '@/components/panels/LightingPanel.vue'
 import GroupPanel from '@/components/panels/GroupPanel.vue'
 import { useCanvasPanels } from '@/composables/panels/useCanvasPanels'
 import { useGroupPanelResize } from '@/composables/panels/useGroupPanelResize'
@@ -53,8 +54,9 @@ interface ContextMenuState {
 }
 
 interface TooltipState {
-  visible: boolean
-  data: ThreeTooltipData | null
+  visible: Ref<boolean>
+  data: ShallowRef<ThreeTooltipData | null>
+  position: ShallowRef<{ x: number; y: number }>
 }
 
 interface SelectionState {
@@ -90,6 +92,21 @@ interface Props {
 }
 
 const props = defineProps<Props>()
+const tooltipElRef = ref<HTMLElement | null>(null)
+
+function formatTooltipTransform(pos: { x: number; y: number }): string {
+  return `translate3d(${pos.x + 12}px, ${pos.y - 10}px, 0) translateY(-100%)`
+}
+
+// Update tooltip position directly on the DOM node so pointer motion triggers zero Vue VDOM re-renders.
+watch(
+  () => props.tooltip.position.value,
+  (pos) => {
+    const el = tooltipElRef.value
+    if (el) el.style.transform = formatTooltipTransform(pos)
+  },
+  { flush: 'sync' }
+)
 const {
   width: groupPanelWidth,
   minWidth: groupPanelMinWidth,
@@ -387,6 +404,7 @@ function handleViewInfoClick() {
     </div>
   </div>
   <DyePanel v-model:open="commandStore.showDyePanel" :style="dyePanelStyle" />
+  <LightingPanel v-model:open="commandStore.showLightingPanel" :style="dyePanelStyle" />
 
   <!-- 右键菜单 -->
   <DropdownMenu v-model:open="contextMenuOpen" :modal="false">
@@ -497,31 +515,30 @@ function handleViewInfoClick() {
 
   <!-- 3D Tooltip -->
   <div
-    v-if="tooltip.visible && tooltip.data"
-    class="pointer-events-none absolute z-50 min-w-max rounded border bg-background/90 p-1 shadow-xl backdrop-blur-sm"
+    v-if="tooltip.visible.value && tooltip.data.value"
+    ref="tooltipElRef"
+    class="pointer-events-none absolute top-0 left-0 z-50 min-w-max rounded border bg-background/90 p-1 shadow-xl backdrop-blur-sm will-change-transform"
     :style="{
-      left: `${tooltip.data.position.x + 12}px`,
-      top: `${tooltip.data.position.y - 10}px`,
-      transform: 'translateY(-100%)',
+      transform: formatTooltipTransform(tooltip.data.value.position),
     }"
   >
     <div class="flex items-center gap-2 text-sm">
       <img
-        v-if="tooltip.data.icon"
-        :src="tooltip.data.icon"
+        v-if="tooltip.data.value.icon"
+        :src="tooltip.data.value.icon"
         class="h-12 w-12 rounded"
-        :alt="tooltip.data.name"
+        :alt="tooltip.data.value.name"
         @error="(e) => ((e.target as HTMLImageElement).style.display = 'none')"
       />
       <div class="flex-shrink-0 px-1">
-        <div class="font-medium">{{ tooltip.data.name }}</div>
+        <div class="font-medium">{{ tooltip.data.value.name }}</div>
       </div>
       <div
         v-if="isDev"
         class="ml-1 flex flex-col border-l pl-2 font-mono text-[12px] leading-tight text-muted-foreground"
       >
-        <span>ID: {{ tooltip.data.gameId }}</span>
-        <span>INS: {{ tooltip.data.instanceId }}</span>
+        <span>ID: {{ tooltip.data.value.gameId }}</span>
+        <span>INS: {{ tooltip.data.value.instanceId }}</span>
       </div>
     </div>
   </div>

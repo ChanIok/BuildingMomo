@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
-const DEFAULT_INPUT = path.resolve(__dirname, '../public/assets/furniture-v2/manifest.json')
+const DEFAULT_INPUT = path.resolve(__dirname, '../public/assets/furniture-v3/manifest.json')
 const DEFAULT_METADATA = path.resolve(
   __dirname,
   '../public/assets/data/building-momo-furniture.json'

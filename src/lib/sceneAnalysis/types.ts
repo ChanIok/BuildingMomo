@@ -30,6 +30,8 @@ export interface AnalysisFurniture {
   readonly sizeCm: readonly [number, number, number] | null
   /** Local asset URL, not an image attachment sent to a model. */
   readonly iconUrl: string | null
+  readonly load?: number
+  readonly localLoad?: number
 }
 
 export interface AnalysisItem {
@@ -66,7 +68,11 @@ export interface AnalysisSnapshot {
     readonly scale: 'visual-axes'
   }
   readonly items: readonly AnalysisItem[]
-  readonly furniture: readonly (AnalysisFurniture & { readonly instanceCount: number })[]
+  readonly furniture: readonly (AnalysisFurniture & {
+    readonly instanceCount: number
+    readonly load: number
+    readonly localLoad: number
+  })[]
   readonly groups: readonly AnalysisGroup[]
   readonly collections: readonly Readonly<SchemeCollection>[]
 }

@@ -1,3 +1,5 @@
+import type { Box3 } from 'three'
+import type { AppItem } from '@/types/editor'
 import type { AnalysisBounds, AnalysisVector3 } from './types'
 import { SceneAnalysisError } from './types'
 
@@ -26,6 +28,10 @@ export interface AnalysisRenderSnapshot {
   readonly items: readonly AnalysisRenderItem[]
 }
 export interface AnalysisViewRequest {
+  readonly schemeId?: string
+  readonly todMinute?: number
+  readonly worldBuild?: boolean
+  readonly schemeItems?: readonly AppItem[]
   readonly camera?: AnalysisCamera
   readonly focusItemIds?: readonly string[]
   readonly width?: number
@@ -34,7 +40,45 @@ export interface AnalysisViewRequest {
   readonly labels?: Readonly<Record<string, string>>
   readonly itemIds: readonly string[]
 }
+// Count only time spent waiting for readiness, not drawing, encoding or queueing panels.
+export interface CaptureWaitBudget {
+  remainingMs: number
+}
+
+export async function waitForCaptureReady(
+  signal: AbortSignal,
+  ready: () => boolean,
+  message: string,
+  budget: CaptureWaitBudget = { remainingMs: 10_000 },
+  pending?: () => Promise<void> | null
+) {
+  const start = performance.now()
+  try {
+    while (true) {
+      if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
+      if (ready()) return
+      const left = budget.remainingMs - (performance.now() - start)
+      if (left <= 0) throw new SceneAnalysisError('unavailable', message)
+      const runner = pending?.()
+      // Only states without a completion signal need polling (e.g. an active drag).
+      const wake = Promise.withResolvers<void>()
+      const timer = setTimeout(wake.resolve, runner ? left : Math.min(16, left))
+      const abort = () => wake.resolve()
+      signal.addEventListener('abort', abort)
+      try {
+        await (runner ? Promise.race([runner, wake.promise]) : wake.promise)
+      } finally {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', abort)
+      }
+    }
+  } finally {
+    budget.remainingMs -= performance.now() - start
+  }
+}
+
 export interface AnalysisImageTask {
+  readonly waitBudget?: CaptureWaitBudget
   signal: AbortSignal
   assertCurrent: () => void
 }
@@ -55,10 +99,24 @@ export interface ViewportCameraInfo {
   readonly projectionMatrix: readonly number[]
 }
 export interface AnalysisCaptureProvider {
-  /** Environment/context generation, not camera or hover state. */
+  /** Foreground projection generation, sampled after model preparation. */
   revision?: () => number
+  /** Shared resources and settings, independent of the foreground furniture projection. */
+  offscreenRevision?: () => number
   getCamera?(): ViewportCameraInfo | null
-  waitUntilReady?(mode: 'scene' | 'viewport', signal: AbortSignal): Promise<void>
+  waitUntilReady?(
+    mode: 'scene' | 'viewport',
+    signal: AbortSignal,
+    budget?: CaptureWaitBudget
+  ): Promise<void>
+  /** Ensure model geometry/AABBs for unseen asset IDs are loaded into shared cache before framing. */
+  ensureModelBounds?(
+    assetIds: readonly number[],
+    signal: AbortSignal,
+    schemeId?: string
+  ): Promise<void>
+  /** Look up loaded model local AABB across foreground and offscreen pooled layers. */
+  getModelBounds?(gameId: number): Box3 | null
   render(
     snapshot: AnalysisRenderSnapshot,
     request: AnalysisViewRequest,
@@ -87,6 +145,35 @@ export function createAnalysisCanvas(width: number, height: number) {
   const context = canvas.getContext('2d')
   if (!context) throw new SceneAnalysisError('unavailable', 'Canvas2D is unavailable')
   return { canvas, context }
+}
+
+export function sceneSampleSize(width: number, height: number, aa: 'off' | 'fxaa' | 'taa') {
+  const scale = { off: 1.25, fxaa: 1.5, taa: 1.75 }[aa]
+  return { width: Math.round(width * scale), height: Math.round(height * scale) }
+}
+
+export function resolveScenePixels(
+  pixels: Uint8ClampedArray | Uint8Array,
+  source: { width: number; height: number },
+  width: number,
+  height: number,
+  flipY = false
+) {
+  const input = createAnalysisCanvas(source.width, source.height)
+  const image = input.context.createImageData(source.width, source.height)
+  if (flipY) {
+    const stride = source.width * 4
+    for (let row = 0; row < source.height; row++) {
+      const offset = (source.height - row - 1) * stride
+      image.data.set(pixels.subarray(offset, offset + stride), row * stride)
+    }
+  } else image.data.set(pixels)
+  input.context.putImageData(image, 0, 0)
+  const output = createAnalysisCanvas(width, height)
+  output.context.imageSmoothingEnabled = true
+  output.context.imageSmoothingQuality = 'high'
+  output.context.drawImage(input.canvas, 0, 0, width, height)
+  return output
 }
 
 export function canvasImage(

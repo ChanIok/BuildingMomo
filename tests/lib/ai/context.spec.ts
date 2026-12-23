@@ -90,6 +90,42 @@ const assemble = (data: ConversationRecords) =>
     outcomes: [],
   })
 
+it('keeps a pending reference batch above the trim target and archives it by ID after compaction', () => {
+  const data = records()
+  const asset = { id: 'ref', width: 64, height: 64, bytes: 600 }
+  data.tools[0]!.assets = [{ ...asset, id: 'older' }]
+  data.messages.push({
+    ...data.messages[0]!,
+    sequence: 8,
+    id: 'new',
+    content: 'Compare',
+    assets: [asset],
+  })
+  const view = assembleContext({
+    records: data,
+    connection,
+    system: 'rules',
+    toolTokens: 0,
+    scene: {},
+    outcomes: [],
+    policy: createPolicy(16000, 4000, { imageTriggerBytes: 1200, imageTargetBytes: 500 }),
+  })
+  expect(view.images).toBe(1)
+  expect(JSON.stringify(view.messages)).toContain('momo-asset:ref')
+  expect(JSON.stringify(view.messages)).not.toContain('momo-asset:older')
+  data.checkpoint = {
+    id: 'summary',
+    conversationId: 'c',
+    throughSequence: 9,
+    text: 'Done',
+    requestId: 'r',
+  }
+  const archived = assemble(data)
+  expect(archived.images).toBe(0)
+  expect(JSON.stringify(archived.messages)).toContain('用户参考图 1 ref')
+  expect(data.messages.at(-1)?.assets).toEqual([asset])
+})
+
 it('budgets exported tool declarations rather than Zod internals or local metadata', async () => {
   const declarations = await Promise.all(
     Object.entries(workbenchTools).map(async ([name, tool]) => ({

@@ -210,6 +210,7 @@ it('never downloads an external file URL or sends a request when an image is mis
 it.each([
   [401, { message: 'Denied' }, 'auth'],
   [404, { message: 'Missing model' }, 'not_found'],
+  [400, { message: 'Model does not support image input' }, 'image_unsupported'],
   [
     400,
     { code: 'context_length_exceeded', message: 'Input plus max_tokens exceeds context' },

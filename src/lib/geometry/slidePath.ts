@@ -1,4 +1,5 @@
 import { Box3, Euler, MathUtils, Matrix4, Quaternion, Vector3 } from 'three'
+import { resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
 import type { AppItem } from '@/types/editor'
 
 // 飞花道在游戏中的 gameId，用于识别和特殊处理
@@ -23,6 +24,13 @@ const _scale = new Vector3()
 
 export type SlidePathPoint = [number, number, number]
 export type SlidePathAxis = 0 | 1 | 2
+
+export function createDefaultSlidePathPoints(): [SlidePathPoint, SlidePathPoint] {
+  return [
+    [0, 0, 0],
+    [0, 400, 0],
+  ]
+}
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
@@ -75,9 +83,7 @@ export function normalizeSlidePathTempInfo<T extends Record<string, unknown>>(te
   }
 }
 
-// 从游戏存档的 extra.TempInfo.points 读取原始点位数组，逐个校验后返回
-export function getSlidePathPoints(item: AppItem): SlidePathPoint[] {
-  const rawPoints = item.extra.TempInfo?.points
+function parseSlidePathPoints(rawPoints: unknown): SlidePathPoint[] {
   if (!Array.isArray(rawPoints)) return []
 
   const points: SlidePathPoint[] = []
@@ -87,6 +93,31 @@ export function getSlidePathPoints(item: AppItem): SlidePathPoint[] {
   }
 
   return points
+}
+
+// 从游戏存档的 extra.TempInfo.points 读取原始点位数组，逐个校验后返回
+export function getSlidePathPoints(item: AppItem): SlidePathPoint[] {
+  return parseSlidePathPoints(item.extra.TempInfo?.points)
+}
+
+export function reconcileSlidePathTempInfo(
+  prevGameId: number,
+  nextGameId: number,
+  tempInfo: AppItem['extra']['TempInfo']
+): AppItem['extra']['TempInfo'] {
+  if (prevGameId !== SLIDE_PATH_GAME_ID && nextGameId === SLIDE_PATH_GAME_ID) {
+    if (parseSlidePathPoints(tempInfo?.points).length >= 2) return tempInfo
+    return {
+      ...(tempInfo ?? {}),
+      points: createDefaultSlidePathPoints(),
+    }
+  }
+  if (prevGameId === SLIDE_PATH_GAME_ID && nextGameId !== SLIDE_PATH_GAME_ID) {
+    if (!tempInfo || !('points' in tempInfo)) return tempInfo
+    const { points: _removed, ...rest } = tempInfo
+    return rest
+  }
+  return tempInfo
 }
 
 // 游戏坐标系 → 飞花道局部坐标系：X↔Y 互换并取反 X，使局部坐标以道路延伸方向为 X 轴
@@ -115,12 +146,31 @@ export function isSlidePathItem(item: AppItem | null | undefined): item is AppIt
   return !!item && item.gameId === SLIDE_PATH_GAME_ID
 }
 
-export function hasEditableSlidePath(item: AppItem | null | undefined): item is AppItem {
-  return isSlidePathItem(item) && getSlidePathPoints(item).length > 0
-}
-
 export function shouldRenderAsSlidePath(item: AppItem): boolean {
   return isSlidePathItem(item) && getSlidePathPoints(item).length >= 2
+}
+
+export function areSlidePathPointsEqual(
+  a: readonly SlidePathPoint[],
+  b: readonly SlidePathPoint[]
+): boolean {
+  if (a.length !== b.length) return false
+
+  for (let i = 0; i < a.length; i++) {
+    const pa = a[i]!
+    const pb = b[i]!
+    if (pa[0] !== pb[0] || pa[1] !== pb[1] || pa[2] !== pb[2]) return false
+  }
+  return true
+}
+
+export function sameSlidePathPoints(prev: AppItem | undefined, next: AppItem): boolean {
+  if (!prev) return false
+  if (isSlidePathItem(prev) !== isSlidePathItem(next)) return false
+  if (!isSlidePathItem(prev)) return true
+  if (prev.extra.TempInfo?.points === next.extra.TempInfo?.points) return true
+
+  return areSlidePathPointsEqual(getSlidePathPoints(prev), getSlidePathPoints(next))
 }
 
 export function resolveFurnitureSize(
@@ -146,13 +196,18 @@ export function getSlidePathLocalVector(point: SlidePathPoint): Vector3 {
   return new Vector3(localPoint[0], localPoint[1], localPoint[2])
 }
 
-// 将飞花道的原始点位转换为场景空间坐标：局部坐标 → 乘以物品旋转 → 加上物品位置
+// 将飞花道的原始点位转换为场景空间坐标：局部坐标 → 乘以物品缩放与旋转 → 加上物品位置
 export function getSlidePathScenePoints(item: AppItem): Vector3[] {
   const rotation = getSlidePathSceneQuaternion(item)
   const origin = new Vector3(item.x, item.y, item.z)
-  return getSlidePathPoints(item).map((point) =>
-    getSlidePathLocalVector(point).applyQuaternion(rotation).add(origin)
-  )
+  const scaleX = resolvePositiveScaleAxis(item.extra?.Scale?.Y)
+  const scaleY = resolvePositiveScaleAxis(item.extra?.Scale?.X)
+  const scaleZ = resolvePositiveScaleAxis(item.extra?.Scale?.Z)
+  return getSlidePathPoints(item).map((point) => {
+    const local = getSlidePathLocalVector(point)
+    local.set(local.x * scaleX, local.y * scaleY, local.z * scaleZ)
+    return local.applyQuaternion(rotation).add(origin)
+  })
 }
 
 // 场景空间 → 世界空间：Y 轴取反，与标准 renderer 的 Scale(1,-1,1) 父级翻转一致
@@ -181,6 +236,10 @@ export function worldPointToSlidePathDataPoint(
   const scenePoint = slidePathWorldPointToScene(worldPoint)
   const localVector = scenePoint.sub(new Vector3(item.x, item.y, item.z))
   localVector.applyQuaternion(getSlidePathSceneQuaternion(item).invert())
+  const scaleX = resolvePositiveScaleAxis(item.extra?.Scale?.Y)
+  const scaleY = resolvePositiveScaleAxis(item.extra?.Scale?.X)
+  const scaleZ = resolvePositiveScaleAxis(item.extra?.Scale?.Z)
+  localVector.set(localVector.x / scaleX, localVector.y / scaleY, localVector.z / scaleZ)
   return slideLocalPointToData([localVector.x, localVector.y, localVector.z])
 }
 

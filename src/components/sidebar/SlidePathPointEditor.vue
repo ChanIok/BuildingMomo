@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, watch, type ComponentPublicInstance } from 'vue'
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-vue-next'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -37,6 +37,47 @@ const selectedSlideItem = computed(() => {
 
 const points = computed(() =>
   selectedSlideItem.value ? getSlidePathLocalPoints(selectedSlideItem.value) : []
+)
+
+const activePointIndex = computed(() => {
+  const item = selectedSlideItem.value
+  const activePoint = uiStore.activeSlidePathPoint
+  if (!item || !activePoint || activePoint.itemId !== item.internalId) return null
+  return activePoint.pointIndex
+})
+
+const pointCardRefs = new Map<number, HTMLElement>()
+
+function setPointCardRef(pointIndex: number, el: Element | ComponentPublicInstance | null) {
+  if (el instanceof HTMLElement) {
+    pointCardRefs.set(pointIndex, el)
+  } else {
+    pointCardRefs.delete(pointIndex)
+  }
+}
+
+function selectPoint(pointIndex: number) {
+  const targetItem = selectedSlideItem.value
+  if (!targetItem) return
+
+  const activePoint = uiStore.activeSlidePathPoint
+  if (activePoint?.itemId === targetItem.internalId && activePoint.pointIndex === pointIndex) {
+    return
+  }
+
+  uiStore.setActiveSlidePathPoint({
+    itemId: targetItem.internalId,
+    pointIndex,
+  })
+}
+
+watch(
+  [() => selectedSlideItem.value?.internalId, activePointIndex],
+  ([, pointIndex]) => {
+    if (pointIndex === null) return
+    pointCardRefs.get(pointIndex)?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+  },
+  { immediate: true, flush: 'post' }
 )
 
 function formatValue(value: number) {
@@ -230,11 +271,25 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
       <div
         v-for="(point, pointIndex) in points"
         :key="pointIndex"
-        class="rounded-md bg-sidebar-accent/60 px-2 py-2"
+        :ref="(el) => setPointCardRef(pointIndex, el)"
+        class="rounded-md border px-2 py-2 transition-colors"
+        :class="
+          activePointIndex === pointIndex
+            ? 'border-primary/60 bg-primary/10'
+            : 'border-transparent bg-sidebar-accent/60 hover:border-primary/30 hover:bg-sidebar-accent'
+        "
+        @click="selectPoint(pointIndex)"
       >
         <div class="mb-2 flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <span class="text-[10px] font-semibold text-sidebar-foreground">
+          <div class="flex items-center gap-1.5">
+            <span
+              v-if="activePointIndex === pointIndex"
+              class="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
+            />
+            <span
+              class="text-[10px] font-semibold transition-colors"
+              :class="activePointIndex === pointIndex ? 'text-primary' : 'text-sidebar-foreground'"
+            >
               {{ t('transform.slidePath.pointLabel', { n: pointIndex + 1 }) }}
             </span>
             <span v-if="pointIndex === 0" class="text-[10px] text-amber-500">
@@ -247,7 +302,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
               class="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
               :disabled="pointIndex === 0"
               :title="t('transform.slidePath.moveUp')"
-              @click="movePoint(pointIndex, -1)"
+              @click.stop="movePoint(pointIndex, -1)"
             >
               <ArrowUp class="h-3 w-3" />
             </button>
@@ -256,7 +311,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
               class="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
               :disabled="pointIndex === points.length - 1"
               :title="t('transform.slidePath.moveDown')"
-              @click="movePoint(pointIndex, 1)"
+              @click.stop="movePoint(pointIndex, 1)"
             >
               <ArrowDown class="h-3 w-3" />
             </button>
@@ -269,7 +324,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
                   ? t('transform.slidePath.deleteDisabled')
                   : t('transform.slidePath.deletePoint')
               "
-              @click="deletePoint(pointIndex)"
+              @click.stop="deletePoint(pointIndex)"
             >
               <Trash2 class="h-3 w-3" />
             </button>
@@ -283,6 +338,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
               type="number"
               step="1"
               :value="formatValue(point[0])"
+              @focus="selectPoint(pointIndex)"
               @change="(event) => updatePointValue(pointIndex, 0, event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
@@ -293,6 +349,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
               type="number"
               step="1"
               :value="formatValue(point[1])"
+              @focus="selectPoint(pointIndex)"
               @change="(event) => updatePointValue(pointIndex, 1, event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
@@ -303,6 +360,7 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
               type="number"
               step="1"
               :value="formatValue(point[2])"
+              @focus="selectPoint(pointIndex)"
               @change="(event) => updatePointValue(pointIndex, 2, event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />

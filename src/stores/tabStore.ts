@@ -28,13 +28,15 @@ export const useTabStore = defineStore('tab', () => {
 
   /**
    * 打开方案标签
-   * 如果方案标签已存在，则激活；否则创建新标签
+   * 如果方案标签已存在，按 activate 决定是否激活；否则创建新标签
    */
-  function openSchemeTab(schemeId: string, schemeName: string) {
+  function openSchemeTab(schemeId: string, schemeName: string, options?: { activate?: boolean }) {
+    const shouldActivate = options?.activate ?? true
     const existing = tabs.value.find((t) => t.type === 'scheme' && t.schemeId === schemeId)
     if (existing) {
-      // 已存在，直接激活
-      activeTabId.value = existing.id
+      if (shouldActivate) {
+        activeTabId.value = existing.id
+      }
     } else {
       // 不存在，创建新标签
       const newTab: Tab = {
@@ -44,7 +46,9 @@ export const useTabStore = defineStore('tab', () => {
         schemeId,
       }
       tabs.value.push(newTab)
-      activeTabId.value = newTab.id
+      if (shouldActivate) {
+        activeTabId.value = newTab.id
+      }
     }
   }
 

@@ -195,6 +195,40 @@ describe('buildTransactionByRef', () => {
       ])
     }
   })
+
+  it('handles same-length reordered items via fallback without false patch_items', () => {
+    const a = makeAppItem({ internalId: 'a', x: 10 })
+    const b = makeAppItem({ internalId: 'b', x: 20 })
+    const c = makeAppItem({ internalId: 'c', x: 30 })
+    const scheme = makeScheme([a, b, c])
+
+    // Pure reorder with same object references yields null (no changes).
+    const beforeReorder = captureSchemeSnapshot(scheme)
+    scheme.items.value = [c, a, b]
+    expect(
+      buildTransactionByRef({
+        schemeId: 's',
+        intent: 'reorder-noop',
+        before: beforeReorder,
+        after: captureSchemeSnapshot(scheme),
+      })
+    ).toBeNull()
+
+    // Reorder combined with modifying one item records only the modified item.
+    const beforeMixed = captureSchemeSnapshot(scheme)
+    scheme.items.value = [b, { ...c, x: 99 }, a]
+    const tx = buildTransactionByRef({
+      schemeId: 's',
+      intent: 'reorder-patch',
+      before: beforeMixed,
+      after: captureSchemeSnapshot(scheme),
+    })!
+    expect(tx.ops).toHaveLength(1)
+    expect(tx.ops[0]).toMatchObject({
+      type: 'patch_items',
+      changes: [{ itemId: 'c', before: { x: 30 }, after: { x: 99 } }],
+    })
+  })
 })
 
 describe('invertEditorTransaction + applyEditorTransactionToScheme', () => {

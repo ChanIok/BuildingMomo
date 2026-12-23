@@ -41,8 +41,8 @@ export function useNotification() {
      * 普通提示
      * @example notification.info('数据已加载')
      */
-    info: (message: string) => {
-      toast.info(message)
+    info: (message: string, options?: Parameters<typeof toast.info>[1]) => {
+      toast.info(message, options)
     },
 
     /**

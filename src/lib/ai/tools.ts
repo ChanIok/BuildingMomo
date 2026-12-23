@@ -27,30 +27,31 @@ vars 是会话持久化普通对象，仅支持有限数值 JSON 数据与家具
 完整数据留在 vars 中供代码筛选与计算；仅 console.log/return 的内容进入上下文，图片回执与编辑结果由宿主自动附上。
 
 ## 通用约定
-- 坐标与字段：Vector3 = {x,y,z}；position/bounds 为世界厘米、Z 向上；rotation 为视觉角度（度）；scale 为视觉 x/y/z；colors 为 {区域号:色盘编号}（未染色为 {}，写 0 或 {} 恢复默认色）。
-- Furniture = {ref,instanceId,gameId,name,groupId,position,rotation,scale,colors,bounds:{min,max,source:'model-aabb'|'furniture-box'|'slide-path'}|null}。
+- 坐标与字段：Vector3 = {x,y,z}；position/bounds 为世界厘米、Z 向上，地面为 Z=0；rotation 为视觉角度（度）；scale 为视觉 x/y/z；colors 为 {区域号:色盘编号}（未染色为 {}，写 0 或 {} 恢复默认色）。
+- Furniture = {ref,instanceId,gameId,name,groupId,position,rotation,scale,colors,bounds:{min,max,source:'model-aabb'|'furniture-box'|'slide-path'}|null,load,localLoad}；load 为首件总负载，localLoad 为单件局部负载。
 - position 是家具轴点（未必在几何中心或底面），精确占空以 bounds 为准；bounds 为保守 AABB，接近不证明接触；ref 由宿主管理，须传读取到的家具对象或保留原 ref。
 - 方案目标：省略 schemeId 时使用本轮固定的默认方案（createScheme/switchScheme 不改变默认方案，操作新方案须显式传其 id）；api.camera() 与 kind:'viewport' 面板始终读取当前打开的 3D 视口。
 
 ## 读取与方案
 api.schemes() → [{id,name,active,source,itemCount}]，列出已加载方案。
-api.createScheme(name?) → 新建本地空方案并立即切为前台激活标签，返回方案摘要。
-api.switchScheme(schemeId) → 将前台激活标签切到指定已加载方案（scene 渲染要求目标方案在前台），返回方案摘要。
+api.createScheme(name?,options?) → 新建本地空方案，默认切为前台激活标签；传 {activate:false} 可在后台静默创建不打断用户当前视口。
+api.switchScheme(schemeId) → 将前台激活标签切到指定已加载方案（仅 viewport 截屏要求前台视口，scene 渲染支持任意后台方案）。
 api.items(schemeId?) → 可见、未锁定家具的完整数组。
 api.selection(schemeId?) → 当前选区家具数组，空选区返回 []。
 api.structure(schemeId?) → {groups:[{...,originInstanceId}],collections}，现有分组（含组原点）与分类树（含空分类），通过 groupId 对应家具。
 api.refresh(items) → 按原成员及顺序重读当前数据；成员缺失、隐藏或锁定时整次报错。
 api.camera() → 纯数据读取当前 3D 视口相机 {projection,position,forward,azimuth,elevation,fov?,viewMatrix,projectionMatrix}（无 3D 视口时返回 null）；不截图、不占图片预算。
 api.categories() → 背包家具分类树 [{id,name,parentId,itemCount}]（含子分类累计数量）。
-api.catalog({query?,categoryId?,gameIds?,offset?,limit?}) → 宿主端按关键词、分类（自动包含子分类）或精确 gameId 筛选；至少传三者之一，单次上限 100 条（超限时显式传 offset/limit 分页）。返回 {gameId,name,categoryId,sizeCm,scaleRange,rotationAllowed,colors,combination,combinationColorPresets?}；sizeCm 为 [长,宽,高]（cm），scaleRange 约束视觉 x/y/z 各轴，colors 为 {区域号:可选色盘编号数组} 或 null。
+api.catalog({query?,categoryId?,gameIds?,offset?,limit?}) → 宿主端按关键词、分类（自动包含子分类）或精确 gameId 筛选；至少传三者之一，单次上限 100 条（超限时显式传 offset/limit 分页）。返回 {gameId,name,categoryId,sizeCm,scaleRange,rotationAllowed,colors,load,localLoad,combination,combinationColorPresets?}；sizeCm 为 [长,宽,高]（cm），scaleRange 约束视觉 x/y/z 各轴，colors 为 {区域号:可选色盘编号数组} 或 null，组合预制（combination:true）的 load/localLoad 为其独立展开后的参考总值（实际增量取决于场景已有同种家具）。
 api.buildArea() → 世界空间可建造区域 {loaded,coordinateSystem,zRange,maxGroupSize,bounds,polygons}。
 api.validate(schemeIdOrOptions?,options?) → 实时校验越界、缩放、染色、重复家具，以及可选的旋转轴限制（checkRotation）与单组 50 件上限（checkGroupSize）。可传 schemeId、{schemeId?,checkRotation?,checkGroupSize?} 或 (schemeId,{checkRotation?,checkGroupSize?})；后两项默认随编辑器限制开关，也可显式覆盖。
+api.load(target?,options?) → 默认统计完整方案（含隐藏、锁定）；可传 schemeId、候选 [{gameId,position?,count?}] 或选项对象 {schemeId?,items?,mode?,maxTotalLoad?,topCells?,topSpecies?}。返回 totalLoad、totalOverLimit、local.hotCells 和 topSpecies。家园未指定上限时总量超限未知（null）；大世界固定 10 万，无局部负载。
 
 ## 渲染（唯一出图入口）
-api.render(panels,layout?) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图。panels 为非空数组，所有场景/物品面板家具须来自同一方案：
-- scene（默认）：{items,label,focus?,camera?,width?,height?,color?,labels?}。items 须非空且目标方案须在前台打开模型视图；focus 为 items 的非空子集，仅控制取景；labels=true 标出 InstanceID；默认 ${defaultScenePanelSize}px、长边上限 ${maxScenePanelSize}px。camera={azimuth?,elevation?,fov?,distance?,target?}：azimuth 0=相机在 +X 朝内看、90=在 +Y 朝内看，elevation>0 为俯视，默认 45°/25°/45° 自动取景；可直接复用 api.camera() 的 azimuth/elevation 对齐用户当前朝向。
-- atlas：{items|gameIds,label,kind:'atlas',layout?}。items（场景家具）与 gameIds（目录候选，无需先摆放或打开方案）二选一；不接受 width/height/labels/camera；默认 4 列、240×232 单元格。
-- viewport：{label,kind:'viewport'}。捕获用户当前带地形/天空/阴影的 3D 实景画布，仅接受 label 与 kind；可与 scene/atlas 面板拼在同一张合图。
+api.render(panels,layout?) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图。panels 为非空数组，支持渲染前台或任意后台方案（可跨方案拼图）：
+- scene（默认）：{items?,schemeId?,label?,focus?,camera?,todMinute?,width?,height?,color?,labels?}。items 或 schemeId 至少传其一。传 items 仅渲染指定家具，否则渲染方案全部可见家具；focus 必须是渲染对象的子集，仅控制取景，不隐藏其他家具；labels=true 标出 InstanceID；默认 ${defaultScenePanelSize}px、长边上限 ${maxScenePanelSize}px。camera={azimuth?,elevation?,fov?,distance?,target?}：azimuth 0=相机在 +X 朝内看、90=在 +Y 朝内看，elevation>0 为俯视，默认 45°/25°/45° 自动取景。实景默认跟随编辑器显示设置；todMinute 可指定家园时间（0..1440 分钟），不影响视口。回执 environment 包含实际光照模式、时间、阴影及家具灯光档位。
+- atlas：{items|gameIds,label?,kind:'atlas',layout?}。items（场景家具）与 gameIds（目录候选，无需先摆放或打开方案）二选一；不接受 width/height/labels/camera；默认 4 列、240×232 单元格。
+- viewport：{label?,kind:'viewport'}。捕获用户当前带地形/天空/阴影的 3D 实景画布，仅接受 label 与 kind；可与 scene/atlas 面板拼在同一张合图。
 layout={columns?,cellWidth?,cellHeight?}（面板内仅用于 atlas；外层省略时自动紧凑排版不裁切，显式指定时外层 cellHeight 须大于 32）。
 
 ## 编辑与回查
@@ -72,6 +73,7 @@ api.math.dominantFrame(items) → {yaw,origin,support}，估计非空家具集�
 api.math.toFrame(pos,frame) / api.math.fromFrame(pos,frame) → 世界坐标与主轴局部坐标互转。
 api.math.gap(boundsA,boundsB) → 保守 AABB 最短距离（cm，任一为 null 返回 null，0 表示接触或重叠）。
 api.math.inBuildArea(point:{x,y,z?},buildArea) → 判断世界坐标点是否在 api.buildArea() 区域内。
+api.math.speciesLoad(unitLoad,count=1) → 同种家具总负载。api.math.homeLoadCell(point) → 世界坐标所在区块 {key,x,y,band,...}。
 api.math.inViewport(items,camera,{margin?}?) → {item,screen:{x,y},distance}[]，按 api.camera() 视锥筛选视野内家具（screen.x 0左→1右、y 0上→1下，按 distance 升序）。
 
 ## 常用工作流与示例
@@ -183,6 +185,8 @@ const standardFurnitureFields = new Set([
   'scale',
   'colors',
   'bounds',
+  'load',
+  'localLoad',
 ])
 
 function collectReachableRefs(
@@ -291,6 +295,8 @@ export function createWorkbenchTools(
             ...item,
             ref,
             name: (language === 'en' ? info?.nameEn : info?.nameZh) ?? null,
+            load: info?.load ?? 0,
+            localLoad: info?.localLoad ?? 0,
           }
         })
       }
@@ -377,10 +383,35 @@ export function createWorkbenchTools(
           readString(args[0] ?? defaultSchemeId, 'schemeId (no default scheme; call api.schemes())')
         if (method === 'schemes') return serializeData(host.schemes())
         if (method === 'createScheme') {
-          if (args.length > 1)
-            throw new AiError('invalid_input', 'createScheme accepts at most one optional name')
-          const name = args[0] === undefined ? undefined : readString(args[0], 'scheme name', 200)
-          const created = await host.createScheme(name)
+          if (args.length > 2)
+            throw new AiError('invalid_input', 'createScheme accepts at most (name?, options?)')
+          let name: string | undefined
+          let rawOptions: unknown
+          if (
+            args.length === 1 &&
+            args[0] !== undefined &&
+            typeof args[0] === 'object' &&
+            args[0] !== null
+          ) {
+            const spec = readObject(args[0], ['name', 'activate'])
+            if (spec.name !== undefined) name = readString(spec.name, 'scheme name', 200)
+            rawOptions = spec.activate !== undefined ? { activate: spec.activate } : undefined
+          } else {
+            name = args[0] === undefined ? undefined : readString(args[0], 'scheme name', 200)
+            rawOptions = args[1]
+          }
+          const parsedOptions =
+            rawOptions === undefined ? undefined : readObject(rawOptions, ['activate'])
+          if (
+            parsedOptions?.activate !== undefined &&
+            typeof parsedOptions.activate !== 'boolean'
+          ) {
+            throw new AiError('invalid_input', 'createScheme activate must be boolean')
+          }
+          const created =
+            parsedOptions?.activate !== undefined
+              ? await host.createScheme(name, { activate: parsedOptions.activate as boolean })
+              : await host.createScheme(name)
           assertNotAborted(controller.signal)
           return serializeData(created)
         }
@@ -461,6 +492,137 @@ export function createWorkbenchTools(
           }
           return serializeData(host.validate(id, Object.keys(options).length ? options : undefined))
         }
+        if (method === 'load') {
+          if (args.length > 2)
+            throw new AiError('invalid_input', 'load accepts at most (target, options)')
+          const allowedCandidateKeys = [...standardFurnitureFields, 'count']
+          const parseCandidates = (rawList: unknown) => {
+            if (!Array.isArray(rawList))
+              throw new AiError('invalid_input', 'load items must be an array')
+            return rawList.map((value, index) => {
+              try {
+                const entry = readObject(value, allowedCandidateKeys)
+                if (!Number.isSafeInteger(entry.gameId) || (entry.gameId as number) <= 0)
+                  throw new AiError('invalid_input', 'gameId must be a positive integer')
+                if (
+                  entry.count !== undefined &&
+                  (!Number.isSafeInteger(entry.count) || (entry.count as number) < 0)
+                )
+                  throw new AiError('invalid_input', 'count must be a nonnegative integer')
+                return {
+                  gameId: entry.gameId as number,
+                  ...(entry.position !== undefined ? { position: readVector(entry.position) } : {}),
+                  ...(entry.count !== undefined ? { count: entry.count as number } : {}),
+                }
+              } catch (error) {
+                throw new AiError(
+                  'invalid_input',
+                  `items[${index}]: ${error instanceof Error ? error.message : String(error)}`
+                )
+              }
+            })
+          }
+          let targetSchemeId: unknown
+          let rawItems: unknown
+          let rawOptions: unknown
+          if (Array.isArray(args[0])) {
+            rawItems = args[0]
+            rawOptions = args[1]
+          } else if (args[0] !== undefined && typeof args[0] === 'object' && args[0] !== null) {
+            if (args.length > 1 && args[1] !== undefined)
+              throw new AiError(
+                'invalid_input',
+                'Pass options as the single object argument or after (schemeId|items)'
+              )
+            rawOptions = args[0]
+          } else {
+            targetSchemeId = args[0]
+            rawOptions = args[1]
+          }
+          const parsedOptions =
+            rawOptions === undefined
+              ? {}
+              : readObject(rawOptions, [
+                  'schemeId',
+                  'items',
+                  'mode',
+                  'maxTotalLoad',
+                  'topCells',
+                  'topSpecies',
+                ])
+          if (parsedOptions.schemeId !== undefined) {
+            if (targetSchemeId !== undefined)
+              throw new AiError(
+                'invalid_input',
+                'Pass schemeId either as the first argument or inside options, not both'
+              )
+            targetSchemeId = parsedOptions.schemeId
+          }
+          if (parsedOptions.items !== undefined) {
+            if (rawItems !== undefined)
+              throw new AiError(
+                'invalid_input',
+                'Pass items either as the first argument or inside options, not both'
+              )
+            rawItems = parsedOptions.items
+          }
+          if (
+            parsedOptions.mode !== undefined &&
+            parsedOptions.mode !== 'island' &&
+            parsedOptions.mode !== 'world'
+          )
+            throw new AiError('invalid_input', 'load mode must be "island" or "world"')
+          if (
+            parsedOptions.maxTotalLoad !== undefined &&
+            (!Number.isSafeInteger(parsedOptions.maxTotalLoad) ||
+              (parsedOptions.maxTotalLoad as number) < 1)
+          )
+            throw new AiError('invalid_input', 'load maxTotalLoad must be a positive safe integer')
+          for (const key of ['topCells', 'topSpecies'] as const) {
+            const n = parsedOptions[key]
+            if (
+              n !== undefined &&
+              (!Number.isSafeInteger(n) || (n as number) < 0 || (n as number) > 100)
+            )
+              throw new AiError('invalid_input', `load ${key} must be an integer in 0..100`)
+          }
+          const items = rawItems === undefined ? undefined : parseCandidates(rawItems)
+          let resolvedSchemeId: string | undefined
+          if (targetSchemeId !== undefined) {
+            resolvedSchemeId = readString(targetSchemeId, 'schemeId')
+          } else if (items === undefined) {
+            resolvedSchemeId = readString(
+              defaultSchemeId,
+              'schemeId (no default scheme; call api.schemes() or pass items)'
+            )
+          } else if (
+            defaultSchemeId &&
+            host.schemes().some((entry) => entry.id === defaultSchemeId)
+          ) {
+            resolvedSchemeId = defaultSchemeId
+          }
+          return serializeData(
+            host.load(
+              {
+                ...(resolvedSchemeId !== undefined ? { schemeId: resolvedSchemeId } : {}),
+                ...(items !== undefined ? { items } : {}),
+                ...(parsedOptions.mode !== undefined
+                  ? { mode: parsedOptions.mode as 'island' | 'world' }
+                  : {}),
+                ...(parsedOptions.maxTotalLoad !== undefined
+                  ? { maxTotalLoad: parsedOptions.maxTotalLoad as number }
+                  : {}),
+                ...(parsedOptions.topCells !== undefined
+                  ? { topCells: parsedOptions.topCells as number }
+                  : {}),
+                ...(parsedOptions.topSpecies !== undefined
+                  ? { topSpecies: parsedOptions.topSpecies as number }
+                  : {}),
+              },
+              language
+            )
+          )
+        }
         if (method === 'items') return serializeData(read(schemeId()))
         if (method === 'selection') {
           const id = schemeId()
@@ -493,8 +655,18 @@ export function createWorkbenchTools(
               'render expects a nonempty panels array, e.g. [{items:vars.selected,label:"Selection"}]'
             )
           const layout = readLayout(args[1], true)
-          let scheme: string | undefined
+          const referencedSchemes = new Set<string>()
           let knownGameIds: Set<number> | null = null
+          const sceneOnlyKeys = [
+            'schemeId',
+            'focus',
+            'camera',
+            'width',
+            'height',
+            'color',
+            'labels',
+            'todMinute',
+          ] as const
           // Validate the entire batch before rendering its first panel.
           const panels = args[0].map((value, index) => {
             try {
@@ -503,15 +675,11 @@ export function createWorkbenchTools(
                 'gameIds',
                 'label',
                 'kind',
-                'focus',
-                'camera',
-                'width',
-                'height',
-                'color',
-                'labels',
                 'layout',
+                ...sceneOnlyKeys,
               ])
-              const label = readString(p.label, 'panel label')
+              const label =
+                p.label === undefined ? String(index + 1) : readString(p.label, 'panel label')
               if (
                 p.kind !== undefined &&
                 p.kind !== 'scene' &&
@@ -527,37 +695,34 @@ export function createWorkbenchTools(
                     : ('scene' as const)
               if (
                 kind === 'viewport' &&
-                [
-                  'items',
-                  'gameIds',
-                  'focus',
-                  'camera',
-                  'width',
-                  'height',
-                  'color',
-                  'labels',
-                  'layout',
-                ].some((key) => p[key] !== undefined)
+                ['items', 'gameIds', 'layout', ...sceneOnlyKeys].some((key) => p[key] !== undefined)
               )
                 throw new AiError('invalid_input', 'viewport only accepts label and kind')
               if (kind === 'viewport') return { label, kind }
-              if (
-                kind === 'atlas' &&
-                ['focus', 'camera', 'width', 'height', 'color', 'labels'].some(
-                  (key) => p[key] !== undefined
-                )
-              )
+              if (kind === 'atlas' && sceneOnlyKeys.some((key) => p[key] !== undefined))
                 throw new AiError(
                   'invalid_input',
                   'atlas only accepts items/gameIds, label, kind and layout'
                 )
               if (kind === 'scene' && p.gameIds !== undefined)
-                throw new AiError('invalid_input', 'scene panels require items, not gameIds')
+                throw new AiError(
+                  'invalid_input',
+                  'scene panels require items or schemeId, not gameIds'
+                )
               if (kind === 'scene' && p.layout !== undefined)
                 throw new AiError(
                   'invalid_input',
                   'scene does not accept panel.layout; pass the board layout as the second argument'
                 )
+              const todMinute = p.todMinute
+              if (
+                todMinute !== undefined &&
+                (typeof todMinute !== 'number' ||
+                  !Number.isFinite(todMinute) ||
+                  todMinute < 0 ||
+                  todMinute > 1440)
+              )
+                throw new AiError('invalid_input', 'todMinute must be a finite number in 0..1440')
               const atlasLayout = readLayout(p.layout)
               if (kind === 'atlas' && p.gameIds !== undefined) {
                 if (p.items !== undefined)
@@ -589,11 +754,34 @@ export function createWorkbenchTools(
                   layout: atlasLayout,
                 }
               }
-              const refs = references(p.items),
-                id = oneScheme(refs)
-              if (scheme !== undefined && scheme !== id)
-                throw new AiError('invalid_input', 'All panels must use furniture from one scheme')
-              scheme = id
+
+              let panelSchemeId: string
+              let members: string[] | undefined
+              if (p.items !== undefined) {
+                const refs = references(p.items)
+                panelSchemeId = oneScheme(refs)
+                if (p.schemeId !== undefined) {
+                  const explicitSchemeId = readString(p.schemeId, 'schemeId')
+                  if (explicitSchemeId !== panelSchemeId)
+                    throw new AiError(
+                      'invalid_input',
+                      'panel.schemeId must match the scheme of panel.items'
+                    )
+                }
+                members = [...new Set(refs.map((r) => r.internalId))]
+              } else if (kind === 'scene' && p.schemeId !== undefined) {
+                panelSchemeId = readString(p.schemeId, 'schemeId')
+                members = undefined
+              } else {
+                throw new AiError(
+                  'invalid_input',
+                  kind === 'scene'
+                    ? 'scene panels require items or schemeId'
+                    : 'atlas requires items or gameIds'
+                )
+              }
+              referencedSchemes.add(panelSchemeId)
+
               for (const key of ['width', 'height']) {
                 const n = p[key]
                 if (n !== undefined && (!Number.isSafeInteger(n) || (n as number) < 1))
@@ -625,8 +813,12 @@ export function createWorkbenchTools(
               const focus = p.focus === undefined ? undefined : references(p.focus)
               if (focus && !focus.length)
                 throw new AiError('invalid_input', 'focus must be nonempty when provided')
-              const members = new Set(refs.map((r) => r.internalId))
-              if (focus?.some((r) => r.schemeId !== id || !members.has(r.internalId)))
+              const memberSet = members ? new Set(members) : null
+              if (
+                focus?.some(
+                  (r) => r.schemeId !== panelSchemeId || (memberSet && !memberSet.has(r.internalId))
+                )
+              )
                 throw new AiError(
                   'invalid_input',
                   'focus must be a subset of the rendered furniture'
@@ -637,7 +829,8 @@ export function createWorkbenchTools(
               return {
                 label,
                 kind,
-                members: [...members],
+                schemeId: panelSchemeId,
+                ...(members !== undefined ? { members } : {}),
                 focus: focus?.map((r) => r.internalId),
                 camera: camera as AnalysisCamera | undefined,
                 ...(kind === 'scene'
@@ -648,6 +841,7 @@ export function createWorkbenchTools(
                   : {}),
                 color: p.color as string | undefined,
                 labels: p.labels as boolean | undefined,
+                todMinute,
                 layout: atlasLayout,
               }
             } catch (error) {
@@ -657,7 +851,8 @@ export function createWorkbenchTools(
               )
             }
           })
-          const image = await host.render(scheme ?? null, panels, controller.signal, layout)
+          const singleSchemeId = referencedSchemes.size === 1 ? [...referencedSchemes][0]! : null
+          const image = await host.render(singleSchemeId, panels, controller.signal, layout)
           assertNotAborted(controller.signal)
           const imageId = `asset:${records.conversation.id}:${crypto.randomUUID()}`
           attachments.push({
@@ -665,7 +860,7 @@ export function createWorkbenchTools(
             blob: image.blob,
             width: image.width,
             height: image.height,
-            details: { ...(scheme ? { schemeId: scheme } : {}), ...image.details },
+            details: { ...(singleSchemeId ? { schemeId: singleSchemeId } : {}), ...image.details },
           })
           return data({ imageId, width: image.width, height: image.height, details: image.details })
         }
@@ -769,6 +964,8 @@ export function createWorkbenchTools(
               scaleRange: entry.scaleRange,
               rotationAllowed: entry.rotationAllowed,
               colors: entry.colors,
+              load: entry.load,
+              localLoad: entry.localLoad,
               combination: entry.combination,
               ...(entry.combinationColorPresets
                 ? { combinationColorPresets: entry.combinationColorPresets }

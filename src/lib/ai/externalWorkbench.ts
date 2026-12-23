@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { executeInput } from './toolInputs'
 import { executeWorkbenchTool, unresolvedEdits } from './execution'
-import { acquireAiExecution } from './executionGate'
+import { acquireAiExecution, aiExecutionExclusive } from './executionGate'
 import type { ConversationRepository } from './repository'
 import type { ScriptExecutor } from './scriptClient'
 import {
@@ -23,6 +23,13 @@ export const externalExecuteInput = executeInput.extend({
     ),
 })
 
+interface ActiveExternalTask {
+  controller: AbortController
+  done: Promise<ConversationRecords>
+  contextId?: string
+  releaseLock: () => void
+}
+
 export function createExternalWorkbench(options: {
   repository: ConversationRepository
   host: EditorHost
@@ -30,12 +37,15 @@ export function createExternalWorkbench(options: {
   onChange?: (records: ConversationRecords) => void
 }) {
   const { repository, host } = options
-  let active: { controller: AbortController; done: Promise<ConversationRecords> } | null = null
-  let current: ConversationRecords | null = null
+  const activeTasks = new Map<string, ActiveExternalTask>()
+  const runningByContextId = new Map<string, ActiveExternalTask>()
+  const recordsCache = new Map<string, ConversationRecords>()
+
   const publish = (records: ConversationRecords) => {
-    current = records
+    recordsCache.set(records.conversation.id, records)
     options.onChange?.(records)
   }
+
   async function createContext() {
     const context = host.context()
     const conversation = await repository.create(context.title ?? 'BuildingMomo', {
@@ -56,19 +66,25 @@ export function createExternalWorkbench(options: {
     publish(records)
     return records
   }
+
   async function load(contextId: string) {
     // Loading a live record from storage would run crash recovery on a healthy task.
-    if (active && current?.conversation.id === contextId) return current
-    if (current?.conversation.id === contextId) {
-      const meta = await repository.meta(contextId)
-      if (!meta?.external)
-        throw new AiError(
-          'scope',
-          'Unknown external contextId; create a new context by omitting contextId.'
-        )
-      if (meta.etag && meta.etag === current.conversation.etag && meta.lastRun?.state !== 'running')
-        return current
-    }
+    const cached = recordsCache.get(contextId)
+    if (runningByContextId.has(contextId) && cached) return cached
+    // Check meta BEFORE repository.load so passing a live internal chat UUID never triggers crash recovery on it.
+    const meta = await repository.meta(contextId)
+    if (!meta?.external)
+      throw new AiError(
+        'scope',
+        'Unknown external contextId; create a new context by omitting contextId.'
+      )
+    if (
+      cached &&
+      meta.etag &&
+      meta.etag === cached.conversation.etag &&
+      meta.lastRun?.state !== 'running'
+    )
+      return cached
     const records = await repository.load(contextId)
     if (!records?.conversation.external)
       throw new AiError(
@@ -77,19 +93,32 @@ export function createExternalWorkbench(options: {
       )
     return records
   }
+
   async function execute(
     input: z.infer<typeof externalExecuteInput>,
     signal: AbortSignal,
-    language: string
+    language: string,
+    task: ActiveExternalTask
   ) {
     assertNotAborted(signal)
     const records = input.contextId ? await load(input.contextId) : await createContext()
+    const resolvedContextId = records.conversation.id
+    if (!input.contextId) {
+      // Promote pending lock to resolvedContextId without dropping active count to 0.
+      const releaseResolved = acquireAiExecution(resolvedContextId)
+      const releasePending = task.releaseLock
+      task.releaseLock = releaseResolved
+      releasePending()
+    }
+    task.contextId = resolvedContextId
+    runningByContextId.set(resolvedContextId, task)
+
     assertNotAborted(signal)
     const runId = crypto.randomUUID()
     const sequence = records.conversation.nextSequence
     const tool: ToolRecord = {
-      id: `tool:${records.conversation.id}:${String(sequence).padStart(12, '0')}:000000`,
-      conversationId: records.conversation.id,
+      id: `tool:${resolvedContextId}:${String(sequence).padStart(12, '0')}:000000`,
+      conversationId: resolvedContextId,
       messageId: '',
       providerCallId: runId,
       name: 'execute_js',
@@ -106,6 +135,7 @@ export function createExternalWorkbench(options: {
     records.conversation = await repository.save(nextConversation, [tool])
     records.tools = [...records.tools, tool]
     publish(records)
+
     try {
       assertNotAborted(signal)
       await executeWorkbenchTool({
@@ -140,61 +170,100 @@ export function createExternalWorkbench(options: {
         error: failure(error),
       }
     }
+
     records.conversation = await repository.save(records.conversation, [tool])
     publish(records)
     return records
   }
+
   return {
     async createContext() {
-      if (active) throw new AiError('busy')
+      if (aiExecutionExclusive.value) throw new AiError('busy')
       return createContext()
     },
     load,
     reset() {
-      current = null
+      recordsCache.clear()
     },
     async run(value: unknown, signal: AbortSignal, language = 'zh') {
       const input = externalExecuteInput.parse(value)
-      const release = acquireAiExecution()
+      if (input.contextId && runningByContextId.has(input.contextId)) {
+        throw new AiError('busy')
+      }
+      const lockKey = input.contextId ?? `pending:${crypto.randomUUID()}`
+      const release = acquireAiExecution(lockKey)
       const controller = new AbortController()
+      const task: ActiveExternalTask = {
+        controller,
+        done: null as unknown as Promise<ConversationRecords>,
+        contextId: input.contextId,
+        releaseLock: release,
+      }
+
       try {
-        const done = execute(input, AbortSignal.any([signal, controller.signal]), language)
-        active = { controller, done }
+        const done = execute(input, AbortSignal.any([signal, controller.signal]), language, task)
+        task.done = done
+        activeTasks.set(lockKey, task)
         return await done
       } catch (error) {
         // An uncaught storage failure may leave in-memory records ahead of storage.
-        current = null
+        const affectedId = task.contextId ?? input.contextId
+        if (affectedId) recordsCache.delete(affectedId)
         throw error
       } finally {
-        active = null
+        activeTasks.delete(lockKey)
+        if (task.contextId && runningByContextId.get(task.contextId) === task) {
+          runningByContextId.delete(task.contextId)
+        }
+        task.releaseLock()
+      }
+    },
+    async stop(contextId?: string) {
+      if (contextId) {
+        const task = runningByContextId.get(contextId) ?? activeTasks.get(contextId)
+        if (!task) return
+        task.controller.abort()
+        await task.done.catch(() => {})
+        return
+      }
+      const tasks = [...activeTasks.values()]
+      for (const task of tasks) task.controller.abort()
+      await Promise.allSettled(tasks.map((task) => task.done))
+    },
+    async remove(contextId: string) {
+      if (runningByContextId.has(contextId)) {
+        throw new AiError('busy')
+      }
+      const release = acquireAiExecution(contextId)
+      try {
+        const records = await load(contextId)
+        await repository.remove(records.conversation)
+        recordsCache.delete(contextId)
+      } finally {
         release()
       }
     },
-    async stop() {
-      const task = active
-      task?.controller.abort()
-      await task?.done.catch(() => {})
-    },
-    async remove(contextId: string) {
-      if (active) throw new AiError('busy')
-      const records = await load(contextId)
-      await repository.remove(records.conversation)
-      if (current?.conversation.id === contextId) current = null
-    },
     async acknowledge(contextId: string, text: string) {
-      if (active) throw new AiError('busy')
-      const records = await load(contextId)
-      const next = await repository.append(records.conversation, {
-        role: 'user',
-        content: text,
-        state: 'complete',
-        runId: crypto.randomUUID(),
-        toolIds: [],
-        acknowledges: unresolvedEdits(records).map((edit) => edit.id),
-      })
-      records.conversation = next.conversation
-      records.messages.push(next.message)
-      publish(records)
+      if (runningByContextId.has(contextId)) {
+        throw new AiError('busy')
+      }
+      const release = acquireAiExecution(contextId)
+      try {
+        const records = await load(contextId)
+        const next = await repository.append(records.conversation, {
+          role: 'user',
+          content: text,
+          state: 'complete',
+          runId: crypto.randomUUID(),
+          toolIds: [],
+          acknowledges: unresolvedEdits(records).map((edit) => edit.id),
+        })
+        records.conversation = next.conversation
+        records.messages.push(next.message)
+        publish(records)
+      } finally {
+        release()
+      }
     },
   }
 }

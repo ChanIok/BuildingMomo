@@ -107,6 +107,15 @@ export const zhLocale = {
     modelVision: '支持图片输入',
     modelTextOnly: '仅文本输入',
     modelTools: '支持工具调用',
+    customEffort: '自定义',
+    referenceImage: '参考图',
+    addImage: '添加参考图',
+    removeImage: '移除参考图',
+    dropImages: '松开以添加图片',
+    imageCountLimit: '每条消息最多添加 {count} 张图片。',
+    imageFormat: '仅支持 PNG、JPEG 和 WebP 图片。',
+    imageSizeLimit: '每张图片不能超过 {size} MiB。',
+    imageDecodeFailed: '图片读取失败，请更换图片。',
     reasoningLabel: '思考强度',
     reasoningCustom: '由高级参数控制',
     restoreReasoning: '恢复统一设置',
@@ -240,6 +249,8 @@ export const zhLocale = {
       models_network: '无法读取模型列表，请检查网络、地址和浏览器跨域许可。仍可手填模型 ID。',
       models_timeout: '获取模型列表超时，请重试或手填模型 ID。',
       models_format: '接口返回的模型目录格式或分页信息无效，未使用不完整的列表。仍可手填模型 ID。',
+      image_budget: '本次参考图超过图片体积预算，请减少图片或在设置中调整预算。',
+      image_unsupported: '当前模型不支持图片输入，请在设置中切换到支持图片的模型。',
       reasoning_settings:
         '接口拒绝了推理参数。请核对模型能力，以及高级设置中的 providerOptions 或兼容接口扩展参数。',
       compute: '本地计算失败。',
@@ -511,6 +522,7 @@ export const zhLocale = {
       scaleUniformHint: '按住 {key} 拖动可等比缩放',
       toggleFurnitureLibrary: '家具背包',
       toggleDyePanel: '染色面板',
+      toggleLightingPanel: '光照',
       toggleGroupPanel: '组面板',
       quickAlign: '快速对齐',
       replaceFurniture: '替换家具',
@@ -592,6 +604,7 @@ export const zhLocale = {
       noData: '没有可保存的数据',
       noPermission: '没有文件写入权限',
       success: '保存成功！',
+      recordSyncFailed: '未能同步写入最新建造记录（BuildRecord），请检查文件写入权限',
       failed: '保存失败: {reason}',
     },
     watch: {
@@ -797,8 +810,26 @@ export const zhLocale = {
       confirm: '立即导入',
       cancel: '稍后',
     },
+    appUpdate: {
+      message: '发现新版本，刷新页面即可使用最新内容',
+      reload: '立即刷新',
+    },
     fullscreen: {
       toggleFailed: '切换全屏失败，请检查浏览器权限或手动操作。',
+    },
+    multiTab: {
+      conflictTitle: '其他标签页正在自动保存',
+      conflictDesc:
+        '检测到另一个标签页已持有工作区自动保存权。为避免覆盖彼此的修改，本标签页已暂停自动保存（仍可正常浏览、编辑与手动导出）。\n\n是否接管自动保存？',
+      takeOver: '接管自动保存',
+      pause: '暂停保存（仅浏览）',
+      overwriteTitle: '其他标签页有更新的保存',
+      overwriteDesc:
+        '检测到其他标签页保存了更新的工作区记录，而本标签页在暂停期间也进行了修改。接管将使用本标签页当前内容覆盖之前的自动保存。',
+      confirmOverwrite: '确认覆盖并接管',
+      yielded: '另一标签页已接管自动保存，本标签页自动保存已暂停',
+      takenOver: '已接管自动保存',
+      takenOverReloaded: '已接管自动保存，并同步了最新工作区',
     },
     success: '成功',
     error: '错误',
@@ -919,7 +950,7 @@ export const zhLocale = {
       auto: '跟随系统',
     },
     furnitureTooltip: {
-      label: '家具名称提示',
+      label: '家具提示',
       hint: '悬停时显示名称和图标',
     },
     background: {
@@ -928,13 +959,76 @@ export const zhLocale = {
       simple: '简易',
       real: '真实',
     },
+    homeDecor: {
+      label: '家园装饰',
+      mixed: '混搭',
+      customize: '自由组合',
+      themes: {
+        default: '初始风貌',
+        journey: '奇珍纪行',
+        prismatic: '奇珍纪行・斓晖',
+      },
+      themesShort: {
+        default: '初始',
+        journey: '纪行',
+        prismatic: '斓晖',
+      },
+      zones: {
+        arch: '花藤门',
+        gift: '赠礼区',
+        deck: '甲板',
+        signpost: '路牌',
+        like: '点赞台',
+        ground: '地面',
+      },
+    },
     modelAssets: {
-      label: '材质质量',
+      label: '材质',
     },
     modelGeometry: {
-      label: '模型质量',
+      label: '模型',
     },
-    quality: { low: '轻量', medium: '常规' },
+    quality: {
+      lowVram: '精简',
+      low: '轻量',
+      medium: '常规',
+      short: { lowVram: '精简', low: '轻量', medium: '常规' },
+    },
+    renderBackend: {
+      label: '渲染后端',
+      options: {
+        auto: '自动 (WebGPU 优先，不可用时回退 WebGL2)',
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      short: {
+        auto: '自动',
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      active: {
+        webgpu: 'WebGPU',
+        webgl2: 'WebGL2',
+      },
+      hint: {
+        unsupported: '当前浏览器不支持 WebGPU，已使用 WebGL2',
+        fallback: 'WebGPU 不可用，已自动回退 WebGL2',
+      },
+    },
+    antiAliasing: {
+      label: '抗锯齿',
+      options: {
+        off: '关闭抗锯齿',
+        fxaa: 'FXAA 快速抗锯齿',
+        taa: 'TAA 时域抗锯齿',
+      },
+      short: {
+        off: '关',
+        fxaa: 'FXAA',
+        taa: 'TAA',
+      },
+      webglHint: '抗锯齿切换仅在 WebGPU 后端下可用',
+    },
     renderQuality: {
       label: '画质',
       original: '原画',
@@ -943,26 +1037,76 @@ export const zhLocale = {
     },
     renderResolution: {
       label: '分辨率',
-      fine: '精致',
-      standard: '常规',
-      slightlyBlurry: '微糊',
-      blurry: '糊',
-      veryBlurry: '很糊',
     },
     shadows: '阴影',
+    shadowDistance: {
+      options: {
+        off: '关闭阴影',
+        standard: '标准阴影距离',
+        far: '远距离阴影',
+        ultra: '超远距离阴影',
+      },
+      short: {
+        off: '关',
+        standard: '标准',
+        far: '远',
+        ultra: '超远',
+      },
+      webglHint: '阴影距离调节仅在 WebGPU 后端下可用',
+    },
+    furnitureLighting: {
+      label: '灯光',
+      options: {
+        off: '关闭家具局部光照',
+        standard: '标准家具局部光照',
+        high: '增强家具局部光照',
+      },
+      short: {
+        off: '关',
+        standard: '标准',
+        high: '增强',
+      },
+      webglHint: '家具灯光仅在 WebGPU 后端下可用',
+      homeLightingHint: '需开启仿真光照',
+    },
+    homeGrassDistance: {
+      label: '草地',
+      options: {
+        off: '关闭地形草地植被',
+        standard: '标准草地距离（125m）',
+        far: '远距离草地（220m）',
+        ultra: '超远全岛草地（480m）',
+      },
+      short: {
+        off: '关',
+        standard: '标准',
+        far: '远',
+        ultra: '超远',
+      },
+      webglHint: '草地植被仅在 WebGPU 后端下可用',
+    },
     resources: {
-      label: '资源占用',
+      label: '模型缓存',
       materials: '材质',
       models: '模型',
       shaders: '着色器',
-      clear: '释放缓存',
+      clear: '释放',
+    },
+    offscreenCache: {
+      label: '离屏缓存',
+      hint: 'AI 后台渲染最多保留的离屏方案数，设为 0 则拍完即释放',
+      limitOff: '关',
+      limitCount: '上限 {count}',
+      release: '释放',
+      releaseWithCount: '释放 ({count})',
+      released: '已释放离屏渲染缓存',
     },
     modelDye: {
       label: '模型染色显示',
       hint: '开启染色纹理加载',
     },
     modelGroupColor: {
-      label: '模型组合配色',
+      label: '组合着色',
       hint: '模型模式下用组合配色标记同组家具',
     },
     editAssist: '编辑辅助',
@@ -1166,7 +1310,13 @@ export const zhLocale = {
       limited: '渲染受限',
       limitedTip: '渲染数量超限：当前物品 {total} 个，仅显示前 {max} 个',
     },
+    multiTab: {
+      paused: '自动保存已暂停 - 点击接管',
+      takingOver: '正在接管自动保存...',
+      pausedTip: '其他标签页正在自动保存，点击可将自动保存权切换到本标签页',
+    },
     stats: {
+      load: '负载 {count}',
       total: '总计 {count}',
       selected: '已选 {count}',
       groups: '组 {count}',
@@ -1193,6 +1343,7 @@ export const zhLocale = {
       presetMidnight: '午夜',
       terrain: '真实家园地形',
       terrainError: '真实地形加载失败：{message}',
+      decorError: '家园装饰加载失败：{message}',
     },
     header: {
       expand: '展开顶部工具',
@@ -1221,6 +1372,12 @@ export const zhLocale = {
     itemDefaultName: '物品 {id}',
     slidePathName: '飞花道',
     instanceId: '实例 ID',
+    lampState: {
+      label: '灯光状态',
+      off: '关',
+      on: '开',
+      effect: '动效',
+    },
     group: '成组',
     ungroup: '取消组合',
     groupOrigin: '组合原点',
@@ -1250,9 +1407,10 @@ export const zhLocale = {
     },
     display: {
       label: '显示设置',
-      graphics: '家具渲染',
+      graphics: '画面质量',
       helpers: '显示辅助',
-      iconSize: '图标/方块大小',
+      advanced: '性能与缓存',
+      iconSize: '图标大小',
     },
     desktop: {
       label: '客户端设置',
@@ -1407,5 +1565,23 @@ export const zhLocale = {
     combinationPresets: '组合配色',
     combinationDefault: '默认配色',
     combinationPreset: '组合配色 {id}',
+  },
+
+  // 光照面板
+  lightingPanel: {
+    title: '光照',
+    time: {
+      label: '时间',
+    },
+    lamps: {
+      selectedScope: '已选灯具',
+      sceneScope: '场景灯具',
+      toggleAll: '全部灯具开关',
+      noneInSelection: '当前选中项不含可开关灯具',
+      viewAllInScene: '查看场景全部灯具 ({count})',
+      emptyScene: '当前场景没有可开关灯具',
+      effect: '动效',
+      focus: '定位到此灯具',
+    },
   },
 }

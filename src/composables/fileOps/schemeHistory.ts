@@ -4,6 +4,10 @@ import type { AppItem } from '@/types/editor'
 import type { useEditorStore } from '@/stores/editorStore'
 import type { useSettingsStore } from '@/stores/settingsStore'
 import type { useNotification } from '@/composables/app/useNotification'
+import {
+  isAutoSavePausedByOtherTab,
+  isHydratingWorkspace,
+} from '@/composables/workspace/workspaceTabState'
 import { SCHEME_HISTORY_DIR_NAME, SCHEME_HISTORY_ROOT_DIR_NAME } from '@/types/schemeHistory'
 import type { SchemeHistoryEntry, SchemeHistorySlot } from '@/types/schemeHistory'
 import {
@@ -82,6 +86,7 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
   const summaries = new Map<string, { mtime: number; slot: SchemeHistorySlot }>()
   let flushTimer: number | null = null
   let itemsWatcher: WatchStopHandle | null = null
+  let pausedWatcher: WatchStopHandle | null = null
 
   function getPermissionOptions() {
     return { mode: 'readwrite' as const }
@@ -142,6 +147,7 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
    * 等 30 秒节流没有必要。
    */
   function markDirty(schemeId: string, immediate = false, edited = true) {
+    if (isHydratingWorkspace.value) return
     if (edited) editedIds.add(schemeId)
     dirtySchemeIds.add(schemeId)
     if (!immediate) return
@@ -362,6 +368,7 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
 
   async function flushPending(force: boolean) {
     if (!settingsStore.settings.enableAutoSave) return
+    if (isAutoSavePausedByOtherTab.value) return
     if (dirtySchemeIds.size === 0) return
 
     const now = Date.now()
@@ -374,16 +381,17 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     if (pending.length === 0) return
 
     const historyDirHandle = await getHistoryDirHandle('silent')
-    if (!historyDirHandle) return
+    if (!historyDirHandle || isAutoSavePausedByOtherTab.value) return
 
     // 只有首次写入可能增加方案数；常规覆盖不必反复扫描整个目录。
     let shouldPrune = false
     for (const schemeId of pending) {
+      if (isAutoSavePausedByOtherTab.value) return
       const firstWrite = !writtenState.has(schemeId)
       await writeScheme(schemeId, historyDirHandle, now)
       if (firstWrite && writtenState.has(schemeId)) shouldPrune = true
     }
-    if (shouldPrune) await prune(historyDirHandle)
+    if (shouldPrune && !isAutoSavePausedByOtherTab.value) await prune(historyDirHandle)
   }
 
   /** 列出历史文件，按更新时间倒序。面板打开时调用。 */
@@ -477,7 +485,7 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
   function start() {
     if (flushTimer !== null) return
 
-    // 按 id 比对，避免插入/删除方案时下标错位把无关方案标脏
+    // 按 id 比对，避免插入/删除方案时下标错位把无关方案标脏；同步 flush 确保恢复期 isHydratingWorkspace 生效
     itemsWatcher = watch(
       () =>
         editorStore.schemes.map((scheme) => ({
@@ -489,6 +497,7 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
           filePath: scheme.filePath.value,
         })),
       (current, previous) => {
+        if (isHydratingWorkspace.value) return
         const previousById = new Map((previous ?? []).map((entry) => [entry.id, entry]))
 
         for (const entry of current) {
@@ -507,8 +516,16 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
             markDirty(entry.id, true, false)
           }
         }
-      }
+      },
+      { flush: 'sync' }
     )
+
+    // 从暂停恢复自动保存权后清掉本地槽位缓存，避免复用另一标签页已轮换的旧槽位信息。
+    pausedWatcher = watch(isAutoSavePausedByOtherTab, (paused, prevPaused) => {
+      if (prevPaused && !paused) {
+        writtenState.clear()
+      }
+    })
 
     flushTimer = window.setInterval(() => void flush(false), FLUSH_INTERVAL_MS)
     document.addEventListener('visibilitychange', handleVisibilityChange)
@@ -523,6 +540,10 @@ export function createSchemeHistoryOps(params: CreateSchemeHistoryOpsParams) {
     if (itemsWatcher) {
       itemsWatcher()
       itemsWatcher = null
+    }
+    if (pausedWatcher) {
+      pausedWatcher()
+      pausedWatcher = null
     }
     document.removeEventListener('visibilitychange', handleVisibilityChange)
     window.removeEventListener('pagehide', handlePageHide)

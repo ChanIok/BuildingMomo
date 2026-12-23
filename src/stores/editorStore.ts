@@ -29,6 +29,7 @@ import type { SelectionCategoryId } from '@/types/furniture'
 import type { SharedSchemeSnapshot } from '@/types/cloudScheme'
 import { createGroupState, setSchemeItems } from '@/lib/scheme/groupState'
 import { parseGameDataContent } from '@/lib/scheme/gameDataFormat'
+import { beginPhase, endPhase, markPendingFirstFrame, recordEvent } from '@/lib/perf/renderProfiler'
 import { groupMetadataInput, inheritGroupMetadata } from '@/lib/scheme/groupMetadataInheritance'
 import { useTabStore } from './tabStore'
 import { useI18n } from '@/composables/app/useI18n'
@@ -128,39 +129,273 @@ export const useEditorStore = defineStore('editor', () => {
     )
   }
 
-  // 性能优化：建立 itemId -> item 的索引映射
-  // 由于 items 是 computed，当 items.value 触发更新时，此映射也会重建
-  const itemsMap = computed(() => {
-    const map = new Map<string, AppItem>()
-    const list = activeScheme.value?.items.value ?? []
-    // 使用 for 循环通常比 forEach 略快，适合大数组
-    for (const item of list) {
-      map.set(item.internalId, item)
+  function createMapProxyFactory<K, V>(backing: Map<K, V>) {
+    const boundMethods: Record<PropertyKey, unknown> = {
+      get: backing.get.bind(backing),
+      has: backing.has.bind(backing),
+      forEach: backing.forEach.bind(backing),
+      keys: backing.keys.bind(backing),
+      values: backing.values.bind(backing),
+      entries: backing.entries.bind(backing),
+      [Symbol.iterator]: backing[Symbol.iterator].bind(backing),
     }
-    return map
-  })
 
-  // 性能优化：建立 groupId -> itemIds 的索引映射
-  const groupIndex = computed(() => {
-    const map = new Map<number, Set<string>>()
-    const ungrouped = new Set<string>()
-    const list = activeScheme.value?.items.value ?? []
+    const handler: ProxyHandler<Map<K, V>> = {
+      get(target, prop) {
+        if (prop === 'size') return target.size
+        if (prop in boundMethods) return boundMethods[prop]
+        const value = Reflect.get(target, prop, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }
 
-    for (const item of list) {
-      const gid = item.groupId
-      if (gid > 0) {
-        let group = map.get(gid)
-        if (!group) {
-          group = new Set()
-          map.set(gid, group)
+    return () => new Proxy(backing, handler)
+  }
+
+  // 性能优化：增量维护 itemId -> item 与 itemId -> index 映射。
+  // 变换/染色等小批量更新仅差量改写变动槽位，并通过轻量 Proxy 返回新引用以保持 Vue 3.4+ 响应传播。
+  const backingItemsMap = new Map<string, AppItem>()
+  const backingItemIndexById = new Map<string, number>()
+  const nextItemsMapView = createMapProxyFactory(backingItemsMap)
+  const nextItemIndexView = createMapProxyFactory(backingItemIndexById)
+  let lastItemsSchemeId: string | null = null
+  let lastItemsList: readonly AppItem[] | null = null
+  let lastItemsLength = -1
+
+  function adjustCount(counts: Map<number, number>, gameId: number, delta: 1 | -1) {
+    const count = (counts.get(gameId) ?? 0) + delta
+    if (count === 0) counts.delete(gameId)
+    else counts.set(gameId, count)
+  }
+
+  function rebuildItemsIndex(list: readonly AppItem[]) {
+    const counts = new Map<number, number>()
+    backingItemsMap.clear()
+    backingItemIndexById.clear()
+
+    for (let i = 0, len = list.length; i < len; i++) {
+      const item = list[i]!
+      backingItemsMap.set(item.internalId, item)
+      backingItemIndexById.set(item.internalId, i)
+      adjustCount(counts, item.gameId, 1)
+    }
+    return counts
+  }
+
+  const itemsIndex = computed<{
+    map: Map<string, AppItem>
+    indexById: ReadonlyMap<string, number>
+    counts: ReadonlyMap<number, number>
+  }>((previous) => {
+    const scheme = activeScheme.value
+    const schemeId = scheme?.id ?? null
+    const list = scheme?.items.value ?? []
+
+    if (previous && schemeId === lastItemsSchemeId && lastItemsList !== null) {
+      if (list === lastItemsList) {
+        if (list.length === lastItemsLength && backingItemsMap.size === list.length) {
+          return previous
         }
-        group.add(item.internalId)
-      } else ungrouped.add(item.internalId)
+      } else if (list.length >= lastItemsList.length) {
+        const prevLen = lastItemsList.length
+        const addedCount = list.length - prevLen
+        const maxPatchBudget = list.length >> 1
+        const changedIndices: number[] = []
+        let exceededBudget = addedCount > maxPatchBudget
+
+        if (!exceededBudget) {
+          for (let i = 0; i < prevLen; i++) {
+            if (lastItemsList[i] !== list[i]) {
+              changedIndices.push(i)
+              if (changedIndices.length + addedCount > maxPatchBudget) {
+                exceededBudget = true
+                break
+              }
+            }
+          }
+        }
+
+        if (!exceededBudget) {
+          if (changedIndices.length === 0 && addedCount === 0) {
+            lastItemsList = list
+            return previous
+          }
+
+          // 仅增删或替换家具时复制种类计数，纯变换不触发负载汇总。
+          let counts: Map<number, number> | undefined
+          for (let j = 0; j < changedIndices.length; j++) {
+            const idx = changedIndices[j]!
+            const prevItem = lastItemsList[idx]!
+            const nextItem = list[idx]!
+            if (prevItem.gameId !== nextItem.gameId) {
+              counts ??= new Map(previous.counts)
+              adjustCount(counts, prevItem.gameId, -1)
+              adjustCount(counts, nextItem.gameId, 1)
+            }
+            if (prevItem.internalId !== nextItem.internalId) {
+              backingItemsMap.delete(prevItem.internalId)
+              backingItemIndexById.delete(prevItem.internalId)
+            }
+          }
+
+          for (let j = 0; j < changedIndices.length; j++) {
+            const idx = changedIndices[j]!
+            const nextItem = list[idx]!
+            backingItemsMap.set(nextItem.internalId, nextItem)
+            backingItemIndexById.set(nextItem.internalId, idx)
+          }
+
+          for (let i = prevLen, len = list.length; i < len; i++) {
+            const nextItem = list[i]!
+            counts ??= new Map(previous.counts)
+            adjustCount(counts, nextItem.gameId, 1)
+            backingItemsMap.set(nextItem.internalId, nextItem)
+            backingItemIndexById.set(nextItem.internalId, i)
+          }
+
+          lastItemsList = list
+          lastItemsLength = list.length
+          return {
+            map: nextItemsMapView(),
+            indexById: nextItemIndexView(),
+            counts: counts ?? previous.counts,
+          }
+        }
+      } else {
+        // 仅尾部截断（如撤销粘贴）时直接删除尾部条目，其余情况全量重建以保持 index 一致。
+        let samePrefix = true
+        for (let i = 0, len = list.length; i < len; i++) {
+          if (lastItemsList[i] !== list[i]) {
+            samePrefix = false
+            break
+          }
+        }
+
+        if (samePrefix) {
+          const counts = new Map(previous.counts)
+          for (let i = list.length, prevLen = lastItemsList.length; i < prevLen; i++) {
+            const removed = lastItemsList[i]!
+            adjustCount(counts, removed.gameId, -1)
+            backingItemsMap.delete(removed.internalId)
+            backingItemIndexById.delete(removed.internalId)
+          }
+
+          lastItemsList = list
+          lastItemsLength = list.length
+          return { map: nextItemsMapView(), indexById: nextItemIndexView(), counts }
+        }
+      }
     }
-    return { groups: map, ungrouped }
+
+    const counts = rebuildItemsIndex(list)
+    lastItemsSchemeId = schemeId
+    lastItemsList = list
+    lastItemsLength = list.length
+    return { map: nextItemsMapView(), indexById: nextItemIndexView(), counts }
   })
+
+  const furnitureCounts = computed<ReadonlyMap<number, number>>((previous) => {
+    const counts = itemsIndex.value.counts
+    if (!previous || previous === counts || previous.size !== counts.size) return counts
+    // 大批量变换可能触发全量重建，但不改变家具数量。
+    for (const [id, count] of counts) {
+      if (previous.get(id) !== count) return counts
+    }
+    return previous
+  })
+  const itemsMap = computed<Map<string, AppItem>>(() => itemsIndex.value.map)
+  const itemIndexById = computed<ReadonlyMap<string, number>>(() => itemsIndex.value.indexById)
+
+  // 性能优化：建立 groupId -> itemIds 的索引映射（仅当物品增删或分组关系变化时重建，纯变换/染色保持原引用）
+  let lastGroupIndexSchemeId: string | null = null
+  let lastGroupIndexList: readonly AppItem[] | null = null
+  const groupIndex = computed<{ groups: Map<number, Set<string>>; ungrouped: Set<string> }>(
+    (previous) => {
+      const scheme = activeScheme.value
+      const schemeId = scheme?.id ?? null
+      const list = scheme?.items.value ?? []
+
+      if (
+        previous &&
+        schemeId === lastGroupIndexSchemeId &&
+        lastGroupIndexList !== null &&
+        list.length === lastGroupIndexList.length
+      ) {
+        let sameMembership = true
+        for (let i = 0, len = list.length; i < len; i++) {
+          const prevItem = lastGroupIndexList[i]!
+          const nextItem = list[i]!
+          if (prevItem === nextItem) continue
+          if (
+            prevItem.internalId !== nextItem.internalId ||
+            Math.max(0, prevItem.groupId) !== Math.max(0, nextItem.groupId)
+          ) {
+            sameMembership = false
+            break
+          }
+        }
+        if (sameMembership) {
+          lastGroupIndexList = list
+          return previous
+        }
+      }
+
+      const map = new Map<number, Set<string>>()
+      const ungrouped = new Set<string>()
+      for (const item of list) {
+        const gid = item.groupId
+        if (gid > 0) {
+          let group = map.get(gid)
+          if (!group) {
+            group = new Set()
+            map.set(gid, group)
+          }
+          group.add(item.internalId)
+        } else ungrouped.add(item.internalId)
+      }
+
+      lastGroupIndexSchemeId = schemeId
+      lastGroupIndexList = list
+      return { groups: map, ungrouped }
+    }
+  )
   const groupsMap = computed(() => groupIndex.value.groups)
   const ungroupedItemIds = computed(() => groupIndex.value.ungrouped)
+  const collectionIndices = computed(() => ({
+    itemsMap: itemsMap.value,
+    groupsMap: groupsMap.value,
+    ungroupedItemIds: ungroupedItemIds.value,
+  }))
+
+  const selectedItems = computed<AppItem[]>(() => {
+    const scheme = activeScheme.value
+    if (!scheme) return []
+    const ids = scheme.selectedItemIds.value
+    if (ids.size === 0) return []
+    const map = itemsMap.value
+    const result: AppItem[] = []
+    for (const id of ids) {
+      const item = map.get(id)
+      if (item) result.push(item)
+    }
+    return result
+  })
+
+  const selectedCountByGroup = computed<ReadonlyMap<number, number>>(() => {
+    const counts = new Map<number, number>()
+    const scheme = activeScheme.value
+    if (!scheme) return counts
+    const ids = scheme.selectedItemIds.value
+    if (ids.size === 0) return counts
+    const map = itemsMap.value
+    for (const id of ids) {
+      const item = map.get(id)
+      if (!item) continue
+      const groupId = Math.max(0, item.groupId)
+      counts.set(groupId, (counts.get(groupId) ?? 0) + 1)
+    }
+    return counts
+  })
 
   function effectiveRestrictions(
     kind: 'hidden' | 'locked',
@@ -208,6 +443,19 @@ export const useEditorStore = defineStore('editor', () => {
     triggerSelectionUpdate()
   }
 
+  function getVisibleItems(scheme: HomeScheme): AppItem[] {
+    const hiddenOwn = scheme.hiddenGroupIds.value
+    const hiddenCols = scheme.hiddenCollectionIds.value
+    if (hiddenOwn.size === 0 && hiddenCols.size === 0) return scheme.items.value
+    const allGroups = new Set(scheme.items.value.map((item) => Math.max(0, item.groupId)))
+    const hidden = new Set<number>([
+      ...hiddenOwn,
+      ...restrictedCollectionGroups(scheme.collectionTree.value, hiddenCols, allGroups),
+    ])
+    if (hidden.size === 0) return scheme.items.value
+    return scheme.items.value.filter((item) => !hidden.has(Math.max(0, item.groupId)))
+  }
+
   function getEditableItemIds(scheme: HomeScheme): Set<string> {
     const allGroups = scheme.items.value.map((item) => Math.max(0, item.groupId))
     const excluded = new Set([
@@ -238,28 +486,38 @@ export const useEditorStore = defineStore('editor', () => {
 
   function isItemEditable(itemId: string): boolean {
     const item = itemsMap.value.get(itemId)
+    if (!item) return false
+    const groupId = Math.max(0, item.groupId)
     return (
-      !!item &&
-      isItemVisible(itemId) &&
-      !effectiveLockedGroupIds.value.has(Math.max(0, item.groupId))
+      !effectiveHiddenGroupIds.value.has(groupId) && !effectiveLockedGroupIds.value.has(groupId)
     )
   }
 
-  // 渲染器及其异步任务共用同一份可见范围。
+  // 渲染器及其异步任务共用同一份可见范围（仅依赖分组归属与隐藏集合，纯位移/染色编辑零重算）。
   const renderItemIds = computed<ReadonlySet<string> | null>((previous) => {
     const hidden = effectiveHiddenGroupIds.value
-    if (
-      !hidden?.size ||
-      !activeScheme.value?.items.value.some((item) => hidden.has(Math.max(0, item.groupId)))
-    ) {
-      return null
+    if (!hidden.size) return null
+
+    const groups = groupsMap.value
+    const ungrouped = ungroupedItemIds.value
+    let hasHiddenItem = false
+    for (const id of hidden) {
+      const size = id === 0 ? ungrouped.size : (groups.get(id)?.size ?? 0)
+      if (size > 0) {
+        hasHiddenItem = true
+        break
+      }
     }
-    const next = new Set(
-      (activeScheme.value?.items.value ?? [])
-        .filter((item) => isItemVisible(item.internalId))
-        .map((item) => item.internalId)
-    )
-    // 变换可见成员不改变范围，也不中断正在进行的拖拽或加载。
+    if (!hasHiddenItem) return null
+
+    const next = new Set<string>()
+    if (!hidden.has(0)) {
+      for (const id of ungrouped) next.add(id)
+    }
+    for (const [gid, members] of groups) {
+      if (hidden.has(gid)) continue
+      for (const id of members) next.add(id)
+    }
     return previous && previous.size === next.size && [...next].every((id) => previous.has(id))
       ? previous
       : next
@@ -268,12 +526,16 @@ export const useEditorStore = defineStore('editor', () => {
   const hiddenGroupCount = computed(
     () => [...groupsMap.value.keys()].filter((id) => effectiveHiddenGroupIds.value.has(id)).length
   )
-  const hiddenItemCount = computed(
-    () =>
-      (activeScheme.value?.items.value ?? []).filter((item) =>
-        effectiveHiddenGroupIds.value.has(Math.max(0, item.groupId))
-      ).length
-  )
+  const hiddenItemCount = computed(() => {
+    const hidden = effectiveHiddenGroupIds.value
+    if (hidden.size === 0) return 0
+    const groups = groupsMap.value
+    let total = 0
+    for (const id of hidden) {
+      total += id === 0 ? ungroupedItemIds.value.size : (groups.get(id)?.size ?? 0)
+    }
+    return total
+  })
 
   /** 更新现有个人显隐状态，实现仅显示指定条目。 */
   function showOnly(
@@ -409,6 +671,13 @@ export const useEditorStore = defineStore('editor', () => {
   const sceneVersion = ref(0)
   // 所有方案内容的持久化通知；后台编辑不使当前视口重建或取消加载。
   const workspaceVersion = ref(0)
+  // 按方案独立递增的版本号，使后台并发编辑不受前台或其他方案编辑干扰。
+  const schemeVersions = new WeakMap<HomeScheme, number>()
+
+  function getSchemeVersion(schemeId: string): number {
+    const scheme = getSchemeById(schemeId)
+    return scheme ? (schemeVersions.get(scheme) ?? 0) : 0
+  }
   const renderChanges: Array<{
     from: number
     to: number
@@ -468,6 +737,7 @@ export const useEditorStore = defineStore('editor', () => {
       if (scheme === activeScheme.value && constrainSelectionToEditable()) {
         triggerSelectionUpdate()
       }
+      schemeVersions.set(scheme, (schemeVersions.get(scheme) ?? 0) + 1)
       workspaceVersion.value++
       if (scheme === activeScheme.value) sceneVersion.value++
     }
@@ -531,7 +801,7 @@ export const useEditorStore = defineStore('editor', () => {
   // ========== 方案管理 ==========
 
   // 方案管理：创建新方案
-  function createScheme(name?: string): string {
+  function createScheme(name?: string, options?: { activate?: boolean }): string {
     const newScheme: HomeScheme = {
       id: generateUUID(),
       name: ref(name || t('scheme.unnamed')),
@@ -552,8 +822,8 @@ export const useEditorStore = defineStore('editor', () => {
 
     schemes.value = [...schemes.value, newScheme]
 
-    // 同步到 TabStore
-    tabStore.openSchemeTab(newScheme.id, newScheme.name.value)
+    // 同步到 TabStore；后台创建时传入 { activate: false } 不切换当前激活标签。
+    tabStore.openSchemeTab(newScheme.id, newScheme.name.value, options)
 
     return newScheme.id
   }
@@ -576,7 +846,10 @@ export const useEditorStore = defineStore('editor', () => {
     inheritedGroupCount?: number
   }> {
     try {
+      const importStart = beginPhase('scheme.import')
+      const parseStart = beginPhase('scheme.parse')
       const data = parseGameDataContent(fileContent)
+      endPhase('scheme.parse', parseStart)
 
       // 转换为内部数据格式（允许空数组，创建空白方案）
       const newItems: AppItem[] = data.items.map((gameItem: GameItem) => {
@@ -643,6 +916,9 @@ export const useEditorStore = defineStore('editor', () => {
 
       // 同步到 TabStore
       tabStore.openSchemeTab(newScheme.id, newScheme.name.value)
+      const importMs = endPhase('scheme.import', importStart)
+      recordEvent('scheme.import', importMs, { itemCount: newItems.length, name: schemeName })
+      markPendingFirstFrame('scheme.import')
 
       return {
         success: true,
@@ -860,7 +1136,11 @@ export const useEditorStore = defineStore('editor', () => {
     setSchemeItems(scheme, cloneItems(snapshot.items))
     scheme.selectedItemIds.value = new Set()
     scheme.selectedEntries.value = null
-    scheme.collectionTree.value = reconcileCollectionOrigins(collectionTree, scheme.items.value)
+    scheme.collectionTree.value = reconcileCollectionOrigins(
+      collectionTree,
+      scheme.items.value,
+      scheme === activeScheme.value ? itemsMap.value : undefined
+    )
     scheme.groupOrigins.value = new Map(snapshot.groupOrigins)
 
     if (!options?.preserveViewState) {
@@ -879,6 +1159,7 @@ export const useEditorStore = defineStore('editor', () => {
     triggerRef(scheme.selectedItemIds)
     triggerRef(scheme.groupOrigins)
     workspaceVersion.value++
+    schemeVersions.set(scheme, (schemeVersions.get(scheme) ?? 0) + 1)
     if (scheme === activeScheme.value) sceneVersion.value++
     selectionVersion.value++
     historyVersion.value++
@@ -895,6 +1176,7 @@ export const useEditorStore = defineStore('editor', () => {
     // 📌 新增：导出方案数据并保存到历史
     try {
       const gameData: GameDataFile = {
+        Name: scheme.name.value,
         PlaceInfo: scheme.items.value.map((item) => ({
           ItemID: item.gameId,
           InstanceID: item.instanceId,
@@ -908,6 +1190,26 @@ export const useEditorStore = defineStore('editor', () => {
           ...item.extra, // 其他字段（Scale, AttachID, ColorMap, TempInfo 等）
         })),
       }
+
+      const itemsById =
+        scheme.groupOrigins.value.size > 0
+          ? new Map(scheme.items.value.map((item) => [item.internalId, item]))
+          : null
+      const groupOriginItems = itemsById
+        ? [...scheme.groupOrigins.value.entries()]
+            .map(([originGroupId, originItemId]) => {
+              const item = itemsById.get(originItemId)
+              if (!item) return null
+              return {
+                originGroupId,
+                internalId: item.internalId,
+                instanceId: item.instanceId,
+                gameId: item.gameId,
+                groupId: item.groupId,
+              }
+            })
+            .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+        : []
 
       // 保存到历史记录
       closedSchemesHistory.value.unshift({
@@ -926,6 +1228,7 @@ export const useEditorStore = defineStore('editor', () => {
             gameId,
             groupId,
           })),
+        groupOriginItems,
         collapsedCollectionIds: [...scheme.collapsedCollectionIds.value],
         hiddenCollectionIds: [...scheme.hiddenCollectionIds.value],
         lockedCollectionIds: [...scheme.lockedCollectionIds.value],
@@ -1013,15 +1316,23 @@ export const useEditorStore = defineStore('editor', () => {
 
       if (result.success && result.schemeId) {
         const restored = getSchemeById(result.schemeId)!
+        restored.name.value = history.name
+        tabStore.updateSchemeTabName(result.schemeId, history.name)
+
+        const restoredBySignature = new Map<string, AppItem[]>()
+        for (const item of restored.items.value) {
+          const key = `${item.instanceId}:${item.gameId}:${item.groupId}`
+          const bucket = restoredBySignature.get(key)
+          if (bucket) bucket.push(item)
+          else restoredBySignature.set(key, [item])
+        }
+
         const itemIds = new Map<string, string>()
         for (const origin of history.collectionOriginItems ?? []) {
-          const candidates = restored.items.value.filter(
-            (item) =>
-              item.instanceId === origin.instanceId &&
-              item.gameId === origin.gameId &&
-              item.groupId === origin.groupId
+          const candidates = restoredBySignature.get(
+            `${origin.instanceId}:${origin.gameId}:${origin.groupId}`
           )
-          if (candidates.length === 1) itemIds.set(origin.internalId, candidates[0]!.internalId)
+          if (candidates?.length === 1) itemIds.set(origin.internalId, candidates[0]!.internalId)
         }
         const tree = remapCollectionOrigins(readCollectionTree(history.collectionTree), itemIds)
         Object.assign(
@@ -1031,6 +1342,18 @@ export const useEditorStore = defineStore('editor', () => {
             history
           )
         )
+
+        const restoredGroupOrigins = new Map<number, string>()
+        for (const origin of history.groupOriginItems ?? []) {
+          const candidates = restoredBySignature.get(
+            `${origin.instanceId}:${origin.gameId}:${origin.groupId}`
+          )
+          if (candidates?.length === 1) {
+            restoredGroupOrigins.set(origin.originGroupId, candidates[0]!.internalId)
+          }
+        }
+        restored.groupOrigins.value = restoredGroupOrigins
+
         // 从历史记录中移除（避免重复恢复）
         closedSchemesHistory.value.splice(historyIndex, 1)
       }
@@ -1116,6 +1439,40 @@ export const useEditorStore = defineStore('editor', () => {
     return true
   }
 
+  /**
+   * 批量更新物品的灯具状态机字段（state / X6StateMachineID），保留其余 extra 字段。
+   * 仅修改可编辑（未隐藏、未锁定）的物品。
+   */
+  function setItemsLampState(updates: ReadonlyMap<string, number>): boolean {
+    const scheme = activeScheme.value
+    if (!scheme || updates.size === 0) return false
+
+    let changed = false
+    const nextItems = scheme.items.value.map((item) => {
+      const targetState = updates.get(item.internalId)
+      if (targetState === undefined || !isItemEditable(item.internalId)) return item
+      const clampedState = Math.max(0, Math.trunc(targetState))
+      const nextX6State = clampedState > 0 ? 1 : 0
+      if (item.extra.state === clampedState && item.extra.X6StateMachineID === nextX6State) {
+        return item
+      }
+      changed = true
+      return {
+        ...item,
+        extra: {
+          ...item.extra,
+          state: clampedState,
+          X6StateMachineID: nextX6State,
+        },
+      }
+    })
+
+    if (!changed) return false
+    scheme.items.value = nextItems
+    triggerSceneUpdate()
+    return true
+  }
+
   // Gizmo 模式切换（互斥逻辑）
   function setGizmoMode(mode: GizmoMode) {
     // 如果点击当前激活的模式，则关闭；否则切换到新模式
@@ -1188,9 +1545,15 @@ export const useEditorStore = defineStore('editor', () => {
     activeSchemeId,
     activeScheme,
     itemsMap,
+    itemIndexById,
+    furnitureCounts,
     groupsMap,
     ungroupedItemIds,
+    collectionIndices,
+    selectedItems,
+    selectedCountByGroup,
     isItemEditable,
+    getVisibleItems,
     getEditableItemIds,
     effectiveHiddenGroupIds,
     effectiveLockedGroupIds,
@@ -1238,6 +1601,7 @@ export const useEditorStore = defineStore('editor', () => {
     // 手动触发更新 (Crucial for ShallowRef pattern)
     sceneVersion,
     workspaceVersion,
+    getSchemeVersion,
     recordRenderTransaction,
     getRenderChanges,
     selectionVersion,
@@ -1252,6 +1616,7 @@ export const useEditorStore = defineStore('editor', () => {
     acknowledgePendingTransaction,
     clearPendingTransactions,
     setItemInstanceId,
+    setItemsLampState,
 
     // 云协同状态
     cloudPendingCount,

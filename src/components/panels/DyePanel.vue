@@ -5,6 +5,7 @@ import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
 import { useI18n } from '@/composables/app/useI18n'
+import { Button } from '@/components/ui/button'
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
 import type { AppItem, GameColorMap } from '@/types/editor'
 import type { FurnitureCombinationColorPreset } from '@/types/furniture'
@@ -33,6 +34,11 @@ interface CombinationMatch {
   presets: FurnitureCombinationColorPreset[]
 }
 
+interface IndexedCombinationPreset {
+  orderedMembers: Array<{ index: number; ratio: number }>
+  presets: FurnitureCombinationColorPreset[]
+}
+
 const editorStore = useEditorStore()
 const gameDataStore = useGameDataStore()
 const { recordTransaction } = useEditorHistory()
@@ -41,15 +47,7 @@ const { t } = useI18n()
 // 控制显示
 const isVisible = defineModel<boolean>('open', { default: false })
 
-const selectedItems = computed(() => {
-  const scheme = editorStore.activeScheme
-  if (!scheme) return []
-
-  const selectedIds = scheme.selectedItemIds.value
-  if (selectedIds.size === 0) return []
-
-  return scheme.items.value.filter((item) => selectedIds.has(item.internalId))
-})
+const selectedItems = computed(() => editorStore.selectedItems)
 
 const selectedTypeIds = computed(() => {
   return Array.from(new Set(selectedItems.value.map((item) => item.gameId)))
@@ -62,6 +60,74 @@ const currentTypeId = computed(() => {
   return selectedTypeIds.value[0] ?? null
 })
 
+function normalizeMemberDistances<T>(
+  entries: readonly T[],
+  getPosition: (entry: T) => readonly [number, number, number]
+): number[] {
+  let sumX = 0
+  let sumY = 0
+  let sumZ = 0
+  for (const entry of entries) {
+    const [x, y, z] = getPosition(entry)
+    sumX += x
+    sumY += y
+    sumZ += z
+  }
+
+  const cx = sumX / entries.length
+  const cy = sumY / entries.length
+  const cz = sumZ / entries.length
+  const distances = new Array<number>(entries.length)
+  let maxDistance = 0
+
+  for (let i = 0; i < entries.length; i++) {
+    const [x, y, z] = getPosition(entries[i]!)
+    const dx = x - cx
+    const dy = y - cy
+    const dz = z - cz
+    const dist = dx * dx + dy * dy + dz * dz
+    distances[i] = dist
+    if (dist > maxDistance) maxDistance = dist
+  }
+
+  if (maxDistance === 0) return distances.fill(0)
+  return distances.map((dist) => dist / maxDistance)
+}
+
+// 预索引套装预设：按排序后的成员 itemId 签名分桶，选区切换时 O(1) 定位候选套装。
+const combinationPresetsBySignature = computed(() => {
+  const index = new Map<string, IndexedCombinationPreset[]>()
+  for (const furniture of Object.values(gameDataStore.furnitureData)) {
+    const members = furniture.combination
+    const presets = furniture.combinationColorPresets
+    if (!members || members.length < 2 || !presets?.length) continue
+
+    const ratios = normalizeMemberDistances(members, (member) => member.position)
+    const ordered = members
+      .map((member, memberIndex) => ({
+        itemId: member.itemId,
+        index: memberIndex,
+        ratio: ratios[memberIndex]!,
+      }))
+      .sort((a, b) => a.itemId - b.itemId || a.ratio - b.ratio || a.index - b.index)
+
+    const signature = ordered.map((entry) => entry.itemId).join(',')
+    let bucket = index.get(signature)
+    if (!bucket) {
+      bucket = []
+      index.set(signature, bucket)
+    }
+    bucket.push({
+      orderedMembers: ordered.map(({ index: memberIndex, ratio }) => ({
+        index: memberIndex,
+        ratio,
+      })),
+      presets,
+    })
+  }
+  return index
+})
+
 const combinationMatch = computed<CombinationMatch | null>(() => {
   const scheme = editorStore.activeScheme
   const selected = selectedItems.value
@@ -69,76 +135,37 @@ const combinationMatch = computed<CombinationMatch | null>(() => {
 
   const groupId = selected[0]?.groupId ?? 0
   if (groupId <= 0 || selected.some((item) => item.groupId !== groupId)) return null
-  const groupItems = scheme.items.value.filter((item) => item.groupId === groupId)
-  if (groupItems.length !== selected.length) return null
+  const groupMemberIds = editorStore.groupsMap.get(groupId)
+  if (!groupMemberIds || groupMemberIds.size !== selected.length) return null
 
-  const itemCenter = groupItems.reduce<[number, number, number]>(
-    (center, item) => [center[0] + item.x, center[1] + item.y, center[2] + item.z],
-    [0, 0, 0]
-  )
-  itemCenter[0] /= groupItems.length
-  itemCenter[1] /= groupItems.length
-  itemCenter[2] /= groupItems.length
-  const itemDistance = (item: AppItem) =>
-    (item.x - itemCenter[0]) ** 2 + (item.y - itemCenter[1]) ** 2 + (item.z - itemCenter[2]) ** 2
-  const orderedItems = [...groupItems].sort(
-    (a, b) =>
-      a.gameId - b.gameId || itemDistance(a) - itemDistance(b) || a.instanceId - b.instanceId
-  )
-
-  const matches: CombinationMatch[] = []
-  for (const furniture of Object.values(gameDataStore.furnitureData)) {
-    const members = furniture.combination
-    const presets = furniture.combinationColorPresets
-    if (!members || members.length !== orderedItems.length || !presets?.length) continue
-
-    const memberCenter = members.reduce<[number, number, number]>(
-      (center, member) => [
-        center[0] + member.position[0],
-        center[1] + member.position[1],
-        center[2] + member.position[2],
-      ],
-      [0, 0, 0]
+  const ratios = normalizeMemberDistances(selected, (item) => [item.x, item.y, item.z])
+  const ordered = selected
+    .map((item, idx) => ({ item, ratio: ratios[idx]! }))
+    .sort(
+      (a, b) =>
+        a.item.gameId - b.item.gameId || a.ratio - b.ratio || a.item.instanceId - b.item.instanceId
     )
-    memberCenter[0] /= members.length
-    memberCenter[1] /= members.length
-    memberCenter[2] /= members.length
-    const memberDistance = (index: number) => {
-      const position = members[index]!.position
-      return (
-        (position[0] - memberCenter[0]) ** 2 +
-        (position[1] - memberCenter[1]) ** 2 +
-        (position[2] - memberCenter[2]) ** 2
-      )
-    }
-    const orderedMembers = members
-      .map((member, index) => ({ member, index }))
-      .sort(
-        (a, b) =>
-          a.member.itemId - b.member.itemId ||
-          memberDistance(a.index) - memberDistance(b.index) ||
-          a.index - b.index
-      )
-    if (orderedMembers.some(({ member }, index) => member.itemId !== orderedItems[index]?.gameId)) {
-      continue
-    }
-    const maxItemDistance = Math.max(...orderedItems.map(itemDistance))
-    const maxMemberDistance = Math.max(...orderedMembers.map(({ index }) => memberDistance(index)))
+
+  const candidates = combinationPresetsBySignature.value.get(
+    ordered.map((entry) => entry.item.gameId).join(',')
+  )
+  if (!candidates?.length) return null
+
+  const orderedItems = ordered.map((entry) => entry.item)
+  const matches: CombinationMatch[] = []
+  for (const candidate of candidates) {
     if (
-      orderedMembers.some(({ index }, orderIndex) => {
-        const itemRatio = maxItemDistance
-          ? itemDistance(orderedItems[orderIndex]!) / maxItemDistance
-          : 0
-        const memberRatio = maxMemberDistance ? memberDistance(index) / maxMemberDistance : 0
-        return Math.abs(itemRatio - memberRatio) > 1e-4
-      })
+      candidate.orderedMembers.some(
+        ({ ratio: memberRatio }, orderIndex) =>
+          Math.abs(ordered[orderIndex]!.ratio - memberRatio) > 1e-4
+      )
     ) {
       continue
     }
     matches.push({
       items: orderedItems,
-      memberIndexes: orderedMembers.map(({ index }) => index),
-      presets,
+      memberIndexes: candidate.orderedMembers.map(({ index }) => index),
+      presets: candidate.presets,
     })
   }
 
@@ -491,22 +518,17 @@ function handleIconError(event: Event) {
     v-if="isVisible"
     class="dye-panel-container absolute top-4 left-4 z-50 flex max-h-[calc(100%-32px)] w-auto max-w-[calc(100%-2rem)] flex-col overflow-hidden rounded-md border border-border bg-background/90 shadow-2xl backdrop-blur-md"
   >
-    <div class="flex items-center justify-between gap-4 p-3 pr-2">
-      <h3 class="text-sm">{{ t('dyePanel.title') }}</h3>
-      <div class="flex items-center gap-1">
-        <button
-          type="button"
-          class="group flex h-8 w-8 shrink-0 cursor-default items-center justify-center bg-transparent focus-visible:outline-none"
-          :aria-label="t('common.close')"
-          @click="close"
-        >
-          <div
-            class="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-all duration-200 group-hover:bg-accent group-hover:text-foreground"
-          >
-            <X class="h-4 w-4" />
-          </div>
-        </button>
-      </div>
+    <div class="flex h-10 shrink-0 items-center justify-between gap-4 px-3">
+      <h3 class="text-sm font-medium text-foreground">{{ t('dyePanel.title') }}</h3>
+      <Button
+        variant="ghost"
+        size="icon"
+        class="-mr-1 size-7 shrink-0 text-muted-foreground hover:text-foreground"
+        :aria-label="t('common.close')"
+        @click="close"
+      >
+        <X class="size-4" />
+      </Button>
     </div>
 
     <ScrollArea class="min-h-0 flex-1">

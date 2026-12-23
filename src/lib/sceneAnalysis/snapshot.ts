@@ -102,6 +102,9 @@ export function createAnalysisSnapshot(input: AnalysisSnapshotInput): AnalysisSn
       category: info?.category ? { ...info.category } : null,
       sizeCm: info?.sizeCm ? ([...info.sizeCm] as [number, number, number]) : null,
       iconUrl: info?.iconUrl ?? null,
+      load: typeof info?.load === 'number' && Number.isFinite(info.load) ? info.load : 0,
+      localLoad:
+        typeof info?.localLoad === 'number' && Number.isFinite(info.localLoad) ? info.localLoad : 0,
     }
   })
   return freezeAnalysisValue({

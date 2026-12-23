@@ -1,13 +1,22 @@
-import { computed, ref, markRaw, watch, type Ref } from 'vue'
+import {
+  computed,
+  getCurrentScope,
+  markRaw,
+  onScopeDispose,
+  ref,
+  shallowRef,
+  watch,
+  type Ref,
+} from 'vue'
 import { Raycaster, Vector2, type Camera } from 'three'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/composables/app/useI18n'
 import type { InteractionAdapter, RaycastHit } from '@/composables/renderer/types'
-import { RAYCAST_SKIP_ITEM_THRESHOLD } from '@/types/constants'
 import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import { useSelectionFilter } from '@/composables/editor/useSelectionFilter'
+import { beginPhase, endPhase, incrementCounter } from '@/lib/perf/renderProfiler'
 
 export interface ThreeTooltipData {
   name: string
@@ -50,30 +59,67 @@ export function useThreeTooltip(
   )
 
   const tooltipVisible = ref(false)
-  const tooltipData = ref<ThreeTooltipData | null>(null)
+  const tooltipData = shallowRef<ThreeTooltipData | null>(null)
+  const tooltipPosition = shallowRef<{ x: number; y: number }>({ x: 0, y: 0 })
 
-  // 异步检测状态
+  // 异步检测与每帧合并状态（避免 500–1000Hz 高回报率鼠标在一帧内重复执行多次射线检测）
   let isRaycasting = false
-  // 待处理的检测请求（记录最新位置）
   let pendingRaycast: PendingRaycast | null = null
+  let queuedMove: PendingRaycast | null = null
+  let rafId: number | null = null
   let raycastRevision = 0
+  let hasActiveHover = false
+  let lastHoveredKey: string | null = null
+
+  function cancelScheduledMove() {
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId)
+    }
+    rafId = null
+    queuedMove = null
+  }
 
   watch([() => editorStore.selectionCategoryIds, isReferencePicking], hideTooltip, {
     flush: 'sync',
   })
 
+  if (isCameraMoving) {
+    watch(
+      isCameraMoving,
+      (moving) => {
+        if (moving) hideTooltip()
+      },
+      { flush: 'sync' }
+    )
+  }
+
   function hideTooltip() {
+    if (
+      rafId === null &&
+      queuedMove === null &&
+      !isRaycasting &&
+      pendingRaycast === null &&
+      !tooltipVisible.value &&
+      !tooltipData.value &&
+      !hasActiveHover &&
+      lastHoveredKey === null
+    ) {
+      return
+    }
     raycastRevision++
+    cancelScheduledMove()
     // 取消进行中的异步检测
     interactionAdapter.value.cancelPick()
     // 清空待处理请求
     pendingRaycast = null
+    lastHoveredKey = null
 
     if (tooltipVisible.value || tooltipData.value) {
       tooltipVisible.value = false
       tooltipData.value = null
     }
-    if (setHoveredItemId) {
+    if (hasActiveHover && setHoveredItemId) {
+      hasActiveHover = false
       setHoveredItemId(null, null)
     }
   }
@@ -96,27 +142,24 @@ export function useThreeTooltip(
 
     isRaycasting = true
     const revision = raycastRevision
-    // 清空待处理请求（开始执行时）
-    // 注意：在 await 期间，pendingRaycast 可能会被重新赋值
     pendingRaycast = null
+    incrementCounter('hover.pick.executed')
 
     pointerNdc.x = ndcX
     pointerNdc.y = ndcY
 
     raycaster.setFromCamera(pointerNdc, camera)
 
-    // ✨ 使用异步时间切片拾取接口（不阻塞主线程）
+    const pickStart = beginPhase('hover.pick')
     const hit = await interactionAdapter.value.pickAsync(raycaster)
+    endPhase('hover.pick', pickStart)
 
     isRaycasting = false
 
-    // ✨ 关键：检测完成后，如果有待处理请求，递归执行它
-    // 注：在 await 期间，handlePointerMove 可能会被调用并设置 pendingRaycast
-    // TypeScript 静态分析无法感知这一点，所以需要类型断言
     const pending = pendingRaycast as PendingRaycast | null
     if (pending !== null) {
       pendingRaycast = null
-      await executeRaycast(pending.ndcX, pending.ndcY, pending.screenX, pending.screenY)
+      scheduleMove(pending)
       return
     }
 
@@ -129,10 +172,23 @@ export function useThreeTooltip(
       return
     }
 
+    const updateStart = beginPhase('hover.stateUpdate')
+    const nextKey = `${locale.value}:${hit.internalId}:${hit.kind ?? ''}:${hit.pointIndex ?? ''}`
+    if (lastHoveredKey === nextKey && tooltipVisible.value && tooltipData.value) {
+      tooltipData.value.position.x = screenX
+      tooltipData.value.position.y = screenY
+      if (tooltipPosition.value.x !== screenX || tooltipPosition.value.y !== screenY) {
+        tooltipPosition.value = { x: screenX, y: screenY }
+      }
+      endPhase('hover.stateUpdate', updateStart)
+      return
+    }
+
     // 性能优化：使用 Map O(1) 查找替代数组 find O(N)
     const item = editorStore.itemsMap.get(hit.internalId)
 
     if (!item) {
+      endPhase('hover.stateUpdate', updateStart)
       hideTooltip()
       return
     }
@@ -158,15 +214,58 @@ export function useThreeTooltip(
       gameId: item.gameId,
       instanceId: item.instanceId,
     }
+    tooltipPosition.value = { x: screenX, y: screenY }
 
     tooltipVisible.value = true
+    lastHoveredKey = nextKey
 
     if (setHoveredItemId) {
+      hasActiveHover = true
       setHoveredItemId(hit.internalId, hit)
+    }
+    endPhase('hover.stateUpdate', updateStart)
+  }
+
+  function flushQueuedMove() {
+    rafId = null
+    const next = queuedMove
+    queuedMove = null
+    if (!next) return
+
+    // Publish GPU-composited tooltip position at most once per animation frame.
+    if (
+      tooltipVisible.value &&
+      (tooltipPosition.value.x !== next.screenX || tooltipPosition.value.y !== next.screenY)
+    ) {
+      tooltipPosition.value = { x: next.screenX, y: next.screenY }
+    }
+
+    if (isRaycasting) {
+      pendingRaycast = next
+      return
+    }
+
+    void executeRaycast(next.ndcX, next.ndcY, next.screenX, next.screenY)
+  }
+
+  function scheduleMove(move: PendingRaycast) {
+    if (typeof requestAnimationFrame !== 'function') {
+      if (isRaycasting) {
+        pendingRaycast = move
+        return
+      }
+      void executeRaycast(move.ndcX, move.ndcY, move.screenX, move.screenY)
+      return
+    }
+
+    queuedMove = move
+    if (rafId === null) {
+      rafId = requestAnimationFrame(flushQueuedMove)
     }
   }
 
-  async function handlePointerMove(evt: PointerEvent, isSelecting: boolean) {
+  function handlePointerMove(evt: PointerEvent, isSelecting: boolean) {
+    incrementCounter('pointer.move.events')
     const camera = cameraRef.value
     const container = containerRef.value
 
@@ -181,9 +280,8 @@ export function useThreeTooltip(
       return
     }
 
-    // 性能优化：物品数超过阈值且相机正在移动时，跳过射线检测以避免卡顿
-    const itemCount = editorStore.activeScheme?.items.value.length ?? 0
-    if (itemCount > RAYCAST_SKIP_ITEM_THRESHOLD && isCameraMoving?.value) {
+    // 相机旋转或飞行移动中跳过悬停射线检测，避免模型 BVH 同步拾取与描边重绘造成操作卡顿
+    if (isCameraMoving?.value) {
       hideTooltip()
       return
     }
@@ -193,9 +291,10 @@ export function useThreeTooltip(
     const x = evt.clientX - rect.left
     const y = evt.clientY - rect.top
 
-    // 1. 优先更新位置：如果 Tooltip 当前可见，必须实时更新位置以保证视觉流畅（跟随鼠标）
+    // 1. 优先更新位置：如果 Tooltip 当前可见，保持跟随流畅且避免重建对象
     if (tooltipData.value) {
-      tooltipData.value.position = { x, y }
+      tooltipData.value.position.x = x
+      tooltipData.value.position.y = y
     }
 
     // 防御：指针不在容器内
@@ -204,23 +303,20 @@ export function useThreeTooltip(
       return
     }
 
-    // 计算 NDC 坐标
+    // 计算 NDC 坐标并合并到下一帧执行射线检测
     const ndcX = (x / rect.width) * 2 - 1
     const ndcY = -(y / rect.height) * 2 + 1
+    scheduleMove({ ndcX, ndcY, screenX: x, screenY: y })
+  }
 
-    // ✨ 关键改动：如果已有检测在进行中，记录为待处理请求（确保最后位置被检测）
-    if (isRaycasting) {
-      pendingRaycast = { ndcX, ndcY, screenX: x, screenY: y }
-      return
-    }
-
-    // 执行射线检测
-    await executeRaycast(ndcX, ndcY, x, y)
+  if (getCurrentScope()) {
+    onScopeDispose(cancelScheduledMove)
   }
 
   return {
     tooltipVisible,
     tooltipData,
+    tooltipPosition,
     handlePointerMove,
     hideTooltip,
   }

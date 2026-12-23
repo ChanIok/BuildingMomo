@@ -7,6 +7,7 @@ import { createStore } from 'idb-keyval'
 import { vi } from 'vitest'
 import { createConversationRepository } from '@/lib/ai/repository'
 import { AiError, type ConversationRecords, type EditorHost } from '@/lib/ai/types'
+import { analyzeHomeLoad } from '@/lib/scheme/homeLoad'
 import { analysisSnapshot } from './sceneAnalysis'
 
 export async function workbenchFixture() {
@@ -70,6 +71,8 @@ export async function workbenchFixture() {
         scaleRange: [0.7, 1.3],
         rotationAllowed: { x: true, y: true, z: true },
         colors: { '1': [1, 2], '2': [1, 3] },
+        load: 50,
+        localLoad: 3,
         combination: false,
         combinationColorPresets: null,
       },
@@ -85,6 +88,8 @@ export async function workbenchFixture() {
         scaleRange: [0.5, 2],
         rotationAllowed: { x: false, y: false, z: true },
         colors: null,
+        load: 120,
+        localLoad: 6,
         combination: false,
         combinationColorPresets: null,
       },
@@ -126,6 +131,35 @@ export async function workbenchFixture() {
       conflictingColor: [],
       duplicates: [],
     })),
+    load: vi.fn((options = {}, language = 'zh') => {
+      const catalogById = new Map([
+        [1, { name: language === 'en' ? 'Chair' : '椅子', load: 50, localLoad: 3 }],
+        [2, { name: language === 'en' ? 'Eave' : '飞檐', load: 120, localLoad: 6 }],
+        [
+          1170000010,
+          { name: language === 'en' ? 'Pastoral Floor' : '田园地板', load: 65, localLoad: 2 },
+        ],
+      ])
+      const entries = options.items
+        ? options.items.map((item) => ({
+            gameId: item.gameId,
+            count: item.count,
+            dataPosition: item.position
+              ? { x: item.position.x, y: -item.position.y, z: item.position.z }
+              : null,
+          }))
+        : analysisSnapshot().items.map((item) => ({
+            gameId: item.gameId,
+            dataPosition: { x: item.position.x, y: -item.position.y, z: item.position.z },
+          }))
+      return analyzeHomeLoad(entries, (gameId) => catalogById.get(gameId) ?? null, {
+        mode: options.mode,
+        scope: options.items ? 'items' : 'scheme',
+        maxTotalLoad: options.maxTotalLoad,
+        topCells: options.topCells,
+        topSpecies: options.topSpecies,
+      })
+    }),
     camera: vi.fn(() => ({
       projection: 'perspective' as const,
       position: { x: 1000, y: 0, z: 500 },

@@ -2,12 +2,18 @@ import { useRenderItems } from '@/composables/renderer/shared/renderItems'
 import { retainInstances } from '@/composables/renderer/shared/retainInstances'
 import { ref, watch, onUnmounted, computed, type Ref } from 'vue'
 import {
-  Matrix4,
-  Vector3,
+  BoxGeometry,
+  Frustum,
   InstancedBufferAttribute,
+  InstancedMesh,
+  Matrix4,
+  MeshBasicMaterial,
+  Sphere,
+  Vector3,
+  WebGLRenderTarget,
   type Camera,
   type Raycaster,
-  type InstancedMesh,
+  type WebGLRenderer,
 } from 'three'
 import { ObjectBVH } from 'three-mesh-bvh'
 import { useEditorStore } from '@/stores/editorStore'
@@ -19,7 +25,8 @@ import type { ViewPreset } from '@/types/editor'
 import { useBoxMode } from '@/composables/renderer/modes/useBoxMode'
 import { useIconMode } from '@/composables/renderer/modes/useIconMode'
 import { useSimpleBoxMode } from '@/composables/renderer/modes/useSimpleBoxMode'
-import { useModelMode } from '@/composables/renderer/modes/useModelMode'
+import { useModelMode, type ModelStreamCameraPose } from '@/composables/renderer/modes/useModelMode'
+import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import { useInstanceColor } from '@/composables/renderer/shared/useInstanceColor'
 import { useInstanceMatrix } from '@/composables/renderer/shared/useInstanceMatrix'
 import { useSelectionOutline } from '@/composables/renderer/shared/useSelectionOutline'
@@ -36,16 +43,27 @@ import type {
   RegionCenterCandidate,
 } from './types'
 import { initBVH } from './bvh'
-import { initEulerMatrixCache } from '@nuan5-pro/render'
+import { initEulerMatrixCache, type FurnitureLayer } from '@nuan5-pro/render'
 import { requiredInstanceCount } from '@/lib/viewport/renderInstanceBudget'
-import { invalidateScene } from '@/composables/viewport/useSceneInvalidate'
+import { invalidateOverlay, invalidateScene } from '@/composables/viewport/useSceneInvalidate'
+import { beginPhase, endPhase } from '@/lib/perf/renderProfiler'
+import { SLIDE_PATH_GAME_ID } from '@/lib/geometry/slidePath'
 import type { ScreenPoint } from '@/lib/geometry/screenGeometry'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
+import { waitForCaptureReady, type CaptureWaitBudget } from '@/lib/sceneAnalysis/images'
 
 // 全局 BVH 初始化标志（确保只初始化一次）
 let bvhInitialized = false
 
-export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
+type InteractiveDragLayer = FurnitureLayer & {
+  setVfxSuspended?: (suspended: boolean) => void
+  setDraggedIds?: (ids: Iterable<string> | null) => void
+}
+
+export function useThreeInstancedRenderer(
+  isTransformDragging?: Ref<boolean>,
+  getCameraPose?: () => ModelStreamCameraPose | null
+) {
   const editorStore = useEditorStore()
   const gameDataStore = useGameDataStore()
   const settingsStore = useSettingsStore()
@@ -90,6 +108,47 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   let modelPickBVH: ObjectBVH | null = null
   let modelPickMeshMap: Map<string, InstancedMesh> | null = null
   let modelPickBoundsDirty = false
+  let idlePickWarmHandle: number | null = null
+  let idlePickWarmUsesRic = false
+  let outlinePrewarmed = false
+  let lastPaintedSelection: Set<string> | null = null
+
+  function cancelIdlePickIndexWarm() {
+    if (idlePickWarmHandle === null) return
+    if (idlePickWarmUsesRic && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(idlePickWarmHandle)
+    } else {
+      clearTimeout(idlePickWarmHandle)
+    }
+    idlePickWarmHandle = null
+    idlePickWarmUsesRic = false
+  }
+
+  function invalidateModelPickIndex(scheduleIdleWarm = false) {
+    cancelIdlePickIndexWarm()
+    modelPickBVH = null
+    modelPickMeshMap = null
+    modelPickBoundsDirty = false
+    if (!scheduleIdleWarm || isDisposed) return
+    // When nuan5-render provides its own TLAS pick(), avoid building a redundant Three ObjectBVH over model batches.
+    if (typeof furnitureRender.value?.pick === 'function') return
+    const run = () => {
+      idlePickWarmHandle = null
+      idlePickWarmUsesRic = false
+      if (
+        isDisposed ||
+        !interactionReady.value ||
+        settingsStore.settings.threeDisplayMode !== 'model'
+      ) {
+        return
+      }
+      if (!modelPickBVH) rebuildModelPickIndex()
+    }
+    if (typeof requestIdleCallback === 'function') {
+      idlePickWarmUsesRic = true
+      idlePickWarmHandle = requestIdleCallback(run, { timeout: 600 })
+    }
+  }
 
   function isViewportCaptureReady() {
     const mode = settingsStore.settings.threeDisplayMode
@@ -143,6 +202,62 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     return null
   }
 
+  function resolveDraggedItemIds(): ReadonlySet<string> | readonly string[] {
+    const activePoint = uiStore.activeSlidePathPoint
+    if (activePoint) return [activePoint.itemId]
+    return editorStore.activeScheme?.selectedItemIds.value ?? []
+  }
+
+  function syncLayerInteractiveDrag(dragging: boolean) {
+    const layer = modelMode.getLayer?.() as InteractiveDragLayer | null
+    layer?.setVfxSuspended?.(dragging)
+    layer?.setDraggedIds?.(dragging ? resolveDraggedItemIds() : null)
+  }
+
+  function syncModelSelectionOutline(
+    selectedIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set<string>(),
+    hoveredIds = getEffectiveHoveredIds()
+  ) {
+    const fallbackMesh = modelMode.fallbackMesh.value
+    selectionOutline.reconcileMaskMeshes(modelMode.meshMap.value, fallbackMesh)
+    selectionOutline.updateMasks(
+      selectedIds,
+      hoveredIds,
+      modelMode.meshMap.value,
+      modelMode.internalIdToMeshInfo.value,
+      fallbackMesh
+    )
+  }
+
+  function updateHoverOutlineOnly() {
+    const hoveredIds = getEffectiveHoveredIds()
+    const outlineWithHover = selectionOutline as typeof selectionOutline & {
+      updateHover?: (
+        hoveredIds: Set<string> | null,
+        meshMap: Map<string, InstancedMesh>,
+        internalIdToMeshInfo: Map<string, { meshKey: string; localIndex: number }>,
+        fallbackMesh: InstancedMesh | null
+      ) => void
+    }
+    if (typeof outlineWithHover.updateHover === 'function') {
+      outlineWithHover.updateHover(
+        hoveredIds,
+        modelMode.meshMap.value,
+        modelMode.internalIdToMeshInfo.value,
+        modelMode.fallbackMesh.value
+      )
+      return
+    }
+    const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set<string>()
+    selectionOutline.updateMasks(
+      selectedItemIds,
+      hoveredIds,
+      modelMode.meshMap.value,
+      modelMode.internalIdToMeshInfo.value,
+      modelMode.fallbackMesh.value
+    )
+  }
+
   async function rebuildLoop() {
     while (rebuildPending && !isDisposed) {
       rebuildPending = false
@@ -175,26 +290,23 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   async function waitUntilCaptureReady(
     mode: 'model' | 'viewport',
     signal: AbortSignal,
-    timeoutMs = 10_000
+    budget?: CaptureWaitBudget,
+    environmentReady: () => boolean = () => true
   ) {
-    const deadline = performance.now() + timeoutMs
-    const isReady = () => (mode === 'model' ? isModelCaptureReady() : isViewportCaptureReady())
-    while (!isReady()) {
-      if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')
-      if (mode === 'model' && settingsStore.settings.threeDisplayMode !== 'model')
-        throw new SceneAnalysisError('unavailable', 'Switch to model view before scene rendering')
-      if (performance.now() >= deadline)
-        throw new SceneAnalysisError(
-          'unavailable',
-          mode === 'model'
-            ? 'Model viewport did not finish rebuilding before capture timed out'
-            : 'The model viewport did not become ready before capture timed out'
-        )
-
-      const runner = rebuildRunner
-      if (runner) await Promise.race([runner, new Promise((resolve) => setTimeout(resolve, 16))])
-      else await new Promise((resolve) => setTimeout(resolve, 16))
-    }
+    const projectionReady = mode === 'model' ? isModelCaptureReady : isViewportCaptureReady
+    await waitForCaptureReady(
+      signal,
+      () => {
+        if (mode === 'model' && settingsStore.settings.threeDisplayMode !== 'model')
+          throw new SceneAnalysisError('unavailable', 'Switch to model view before scene rendering')
+        return projectionReady() && environmentReady()
+      },
+      mode === 'model'
+        ? 'Model viewport did not finish rebuilding before capture timed out'
+        : 'The model viewport did not become ready before capture timed out',
+      budget,
+      () => rebuildRunner
+    )
   }
 
   /**
@@ -231,6 +343,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       modelMode.setVisible(false)
       if (modelMode.fallbackMesh.value) {
         modelMode.fallbackMesh.value.count = 0
+        modelMode.fallbackMesh.value.visible = false
       }
       selectionOutline.reconcileMaskMeshes(new Map<string, InstancedMesh>(), null)
     }
@@ -251,11 +364,22 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
         const committed = await modelMode.rebuild({
           items,
           isStale,
+          getCameraPose,
+          onProgressiveCommit: () => {
+            if (isDisposed || isStale()) return
+            invalidateModelPickIndex(false)
+            const selectedIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set<string>()
+            const hoveredIds = getEffectiveHoveredIds()
+            if (selectedIds.size > 0 || (hoveredIds && hoveredIds.size > 0)) {
+              syncModelSelectionOutline(selectedIds, hoveredIds)
+            }
+          },
         })
         if (!committed || isStale()) {
           return
         }
 
+        syncLayerInteractiveDrag(Boolean(isTransformDragging?.value))
         committedScheme = currentScheme
         committedSceneVersion = version
         interactionReady.value = true
@@ -266,28 +390,25 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
             modelMode.internalIdToMeshInfo.value,
             modelMode.fallbackMesh.value
           )
-          modelPickBoundsDirty = true
-          selectionOutline.updateMatrices(modelMode.meshMap.value, modelMode.fallbackMesh.value)
+          if (modelMode.splineChanged) {
+            invalidateModelPickIndex(true)
+            syncModelSelectionOutline()
+            invalidateScene({ shadows: true })
+            return
+          }
+          if (modelMode.matricesChanged) {
+            modelPickBoundsDirty = true
+            if (modelMode.matricesApplied) {
+              selectionOutline.updateMatrices(modelMode.meshMap.value, modelMode.fallbackMesh.value)
+            }
+          }
           invalidateScene()
           return
         }
 
-        rebuildModelPickIndex()
-
-        const fallbackMesh = modelMode.fallbackMesh.value
-
-        // 先对齐 mask mesh 集合，确保不会累积 stale mask
-        selectionOutline.reconcileMaskMeshes(modelMode.meshMap.value, fallbackMesh)
-
-        // 更新 mask 状态
-        const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
-        selectionOutline.updateMasks(
-          selectedItemIds,
-          getEffectiveHoveredIds(),
-          modelMode.meshMap.value,
-          modelMode.internalIdToMeshInfo.value,
-          fallbackMesh
-        )
+        // Defer ObjectBVH construction until first hover/click or idle slice to keep load/commit unblocked.
+        invalidateModelPickIndex(true)
+        syncModelSelectionOutline()
 
         // Model 模式使用独立的索引映射，直接返回不更新全局映射
         colorManager.updateInstancesColor(
@@ -339,6 +460,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       simpleBoxMode.mesh.value,
       map
     )
+    lastPaintedSelection = new Set(editorStore.activeScheme?.selectedItemIds.value ?? [])
 
     invalidateScene()
   }
@@ -363,30 +485,40 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
 
     if (mode === 'model') modelMode.updateMatrices(idToWorldMatrixMap)
 
-    const directMatrices =
-      mode === 'model'
-        ? new Map(
-            [...idToWorldMatrixMap].filter(
-              ([id]) => modelMode.internalIdToMeshInfo.value.get(id)?.meshKey === '-1'
-            )
-          )
-        : idToWorldMatrixMap
-    matrixUpdater.updateSelectedInstancesMatrix(
-      directMatrices,
-      mode,
-      meshTarget,
-      iconMeshTarget,
-      simpleBoxMeshTarget,
-      currentIdToIndexMap,
-      iconMode.currentIconNormal.value,
-      iconMode.currentIconUp.value,
-      // Model 模式额外参数
-      modelMode.meshMap.value,
-      modelMode.internalIdToMeshInfo.value,
-      modelMode.fallbackMesh.value,
-      // 性能优化参数
-      skipBVHRefit
-    )
+    const fallbackMesh = modelMode.fallbackMesh.value
+    const hasFallback = Boolean(fallbackMesh && fallbackMesh.count > 0)
+    if (mode !== 'model' || hasFallback) {
+      let directMatrices: Map<string, Matrix4> | null = idToWorldMatrixMap
+      if (mode === 'model') {
+        directMatrices = null
+        const meshInfoMap = modelMode.internalIdToMeshInfo.value
+        for (const [id, matrix] of idToWorldMatrixMap) {
+          if (meshInfoMap.get(id)?.meshKey === '-1') {
+            if (!directMatrices) directMatrices = new Map()
+            directMatrices.set(id, matrix)
+          }
+        }
+      }
+
+      if (directMatrices && directMatrices.size > 0) {
+        matrixUpdater.updateSelectedInstancesMatrix(
+          directMatrices,
+          mode,
+          meshTarget,
+          iconMeshTarget,
+          simpleBoxMeshTarget,
+          currentIdToIndexMap,
+          iconMode.currentIconNormal.value,
+          iconMode.currentIconUp.value,
+          // Model 模式额外参数
+          modelMode.meshMap.value,
+          modelMode.internalIdToMeshInfo.value,
+          fallbackMesh,
+          // 性能优化参数
+          skipBVHRefit
+        )
+      }
+    }
 
     // Packed masks have their own matrices, so preview transforms must also
     // update their highlighted subset. Refit picking bounds on the next pick.
@@ -408,6 +540,37 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
 
     invalidateScene()
   }
+
+  function refreshOutlineForSplinePreview(itemId: string) {
+    modelPickBoundsDirty = true
+    const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set<string>()
+    const hoveredIds = getEffectiveHoveredIds()
+    if (!selectedItemIds.has(itemId) && !hoveredIds?.has(itemId)) return
+
+    syncModelSelectionOutline(selectedItemIds, hoveredIds)
+  }
+
+  function previewSlidePathPoint(itemId: string, pointIndex: number, worldPoint: Vector3) {
+    if (!interactionReady.value || settingsStore.settings.threeDisplayMode !== 'model') return
+    if (!modelMode.previewSlidePathPoint?.(itemId, pointIndex, worldPoint)) return
+    refreshOutlineForSplinePreview(itemId)
+  }
+
+  function clearSlidePathPreview() {
+    const clearedId = modelMode.clearSlidePathPreview?.()
+    if (!clearedId) return
+    if (settingsStore.settings.threeDisplayMode === 'model') {
+      refreshOutlineForSplinePreview(clearedId)
+    }
+  }
+
+  const isNativeSlidePathActive = computed(
+    () =>
+      settingsStore.settings.threeDisplayMode === 'model' &&
+      (Boolean(modelMode.getLayer?.()?.getConfig(SLIDE_PATH_GAME_ID)) ||
+        Boolean(gameDataStore.getFurnitureModelConfig?.(SLIDE_PATH_GAME_ID))) &&
+      !(modelMode.isSlidePathAssetFailed?.value ?? false)
+  )
 
   /**
    * 设置 hover 物品 ID（用于高亮显示）
@@ -435,29 +598,27 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       // 如果鼠标移到了其他物体或空处，解除抑制
       if (colorManager.suppressedHoverId.value && id !== colorManager.suppressedHoverId.value) {
         colorManager.suppressedHoverId.value = null
+        if (colorManager.hoveredItemId.value === id) return
       }
 
       colorManager.hoveredItemId.value = id
 
-      const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
-      selectionOutline.updateMasks(
-        selectedItemIds,
-        getEffectiveHoveredIds(),
-        modelMode.meshMap.value,
-        modelMode.internalIdToMeshInfo.value,
-        modelMode.fallbackMesh.value
-      )
-    } else {
-      // Box/Icon/SimpleBox 模式：使用颜色系统处理 hover 高亮
-      colorManager.setHoveredItemId(
-        id,
-        mode,
-        meshTarget,
-        iconMeshTarget,
-        simpleBoxMeshTarget,
-        currentIdToIndexMap
-      )
+      const outlineStart = beginPhase('hover.outlineUpdate')
+      updateHoverOutlineOnly()
+      endPhase('hover.outlineUpdate', outlineStart)
+      invalidateOverlay()
+      return
     }
+
+    // Box/Icon/SimpleBox 模式：使用颜色系统处理 hover 高亮
+    colorManager.setHoveredItemId(
+      id,
+      mode,
+      meshTarget,
+      iconMeshTarget,
+      simpleBoxMeshTarget,
+      currentIdToIndexMap
+    )
 
     invalidateScene()
   }
@@ -561,12 +722,11 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   // 当前活动的异步射线检测任务（用于取消）
   let activeRaycastTask: RaycastTask | null = null
   const geometryCenterCache = new WeakMap<object, Vector3>()
-  const scratchRegionInstanceMatrix = new Matrix4()
-  const scratchRegionWorldMatrix = new Matrix4()
-  const scratchRegionWorldPoint = new Vector3()
-  const scratchRegionCameraPoint = new Vector3()
-  /** projectionMatrix * matrixWorldInverse，每轮 mesh 遍历前更新 */
+  /** projectionMatrix * matrixWorldInverse，每轮区域选择开始时更新 */
   const scratchRegionProjView = new Matrix4()
+  /** 每轮区域选择开始时更新的视锥，用于按 batch 包围球整批剔除 */
+  const scratchRegionFrustum = new Frustum()
+  const scratchRegionSphere = new Sphere()
   /** 相机注视方向（世界空间），与 matrixWorldInverse 第三行约定一致，用于等价于「视图 z>=0」的前方剔除 */
   const scratchCameraForward = new Vector3()
   /** 区域选择 visitor 的 center：仅在 visitor 同步回调执行期间有效 */
@@ -597,84 +757,123 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     return cachedCenter
   }
 
-  /**
-   * 将实例几何中心投影到屏幕像素；成功时写入 scratchRegionCenterScreen。
-   * 依赖调用方已写入 scratchRegionProjView = P * V 及 scratchCameraForward（每轮 mesh 遍历前）。
-   * 与分步「V * world → z 剔除 → P * view」等价：对 world 只做一次 applyMatrix4(P*V)；
-   * 前方剔除用 (world - camera.position)·forward <= 0，与默认相机下「视图 z >= 0」同侧。
-   */
-  function projectMeshInstanceCenter(
-    mesh: InstancedMesh,
-    instanceId: number,
-    camera: Camera,
-    viewport: RegionViewport
-  ): boolean {
-    const localCenter = getGeometryLocalCenter(mesh)
-    if (!localCenter) return false
-
-    mesh.getMatrixAt(instanceId, scratchRegionInstanceMatrix)
-    scratchRegionWorldMatrix.multiplyMatrices(mesh.matrixWorld, scratchRegionInstanceMatrix)
-
-    scratchRegionWorldPoint.copy(localCenter).applyMatrix4(scratchRegionWorldMatrix)
-
-    scratchRegionCameraPoint.subVectors(scratchRegionWorldPoint, camera.position)
-    if (scratchRegionCameraPoint.dot(scratchCameraForward) <= 0) {
-      return false
-    }
-
-    scratchRegionWorldPoint.applyMatrix4(scratchRegionProjView)
-    if (
-      !Number.isFinite(scratchRegionWorldPoint.x) ||
-      !Number.isFinite(scratchRegionWorldPoint.y)
-    ) {
-      return false
-    }
-
-    // NDC [-1,1] 转换为像素坐标
-    scratchRegionCenterScreen.x = (scratchRegionWorldPoint.x + 1) * 0.5 * viewport.width
-    scratchRegionCenterScreen.y = (-scratchRegionWorldPoint.y + 1) * 0.5 * viewport.height
-    return true
-  }
-
   function forEachMeshRegionCenterCandidate(
     mesh: InstancedMesh | null,
     idMap: ReadonlyMap<number, string>,
     camera: Camera,
     viewport: RegionViewport,
-    seenIds: Set<string>,
     visitor: (candidate: RegionCenterCandidate) => void
   ) {
     if (!mesh || mesh.count === 0 || idMap.size === 0) return
 
     mesh.updateWorldMatrix(true, false)
 
-    scratchRegionProjView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-    camera.getWorldDirection(scratchCameraForward)
+    if (
+      mesh.frustumCulled &&
+      mesh.boundingSphere &&
+      !mesh.boundingSphere.isEmpty() &&
+      Number.isFinite(mesh.boundingSphere.radius)
+    ) {
+      scratchRegionSphere.copy(mesh.boundingSphere).applyMatrix4(mesh.matrixWorld)
+      if (!scratchRegionFrustum.intersectsSphere(scratchRegionSphere)) return
+    }
+
+    const localCenter = getGeometryLocalCenter(mesh)
+    if (!localCenter) return
+
+    const lx = localCenter.x
+    const ly = localCenter.y
+    const lz = localCenter.z
+
+    const matArr = mesh.instanceMatrix.array
+    const mw = mesh.matrixWorld.elements
+    const mw0 = mw[0]!
+    const mw1 = mw[1]!
+    const mw2 = mw[2]!
+    const mw4 = mw[4]!
+    const mw5 = mw[5]!
+    const mw6 = mw[6]!
+    const mw8 = mw[8]!
+    const mw9 = mw[9]!
+    const mw10 = mw[10]!
+    const mw12 = mw[12]!
+    const mw13 = mw[13]!
+    const mw14 = mw[14]!
+
+    const pv = scratchRegionProjView.elements
+    const pv0 = pv[0]!
+    const pv1 = pv[1]!
+    const pv3 = pv[3]!
+    const pv4 = pv[4]!
+    const pv5 = pv[5]!
+    const pv7 = pv[7]!
+    const pv8 = pv[8]!
+    const pv9 = pv[9]!
+    const pv11 = pv[11]!
+    const pv12 = pv[12]!
+    const pv13 = pv[13]!
+    const pv15 = pv[15]!
+
+    const camX = camera.position.x
+    const camY = camera.position.y
+    const camZ = camera.position.z
+    const fwdX = scratchCameraForward.x
+    const fwdY = scratchCameraForward.y
+    const fwdZ = scratchCameraForward.z
+    const halfW = viewport.width * 0.5
+    const halfH = viewport.height * 0.5
 
     for (let instanceId = 0; instanceId < mesh.count; instanceId++) {
       const internalId = idMap.get(instanceId)
       if (!internalId) continue
-      // seenIds 用于 model 模式：防止同一物品出现在多个 mesh 中时被重复计入
-      if (seenIds.has(internalId)) continue
 
-      if (!projectMeshInstanceCenter(mesh, instanceId, camera, viewport)) continue
+      const base = instanceId * 16
+      const ix =
+        matArr[base]! * lx + matArr[base + 4]! * ly + matArr[base + 8]! * lz + matArr[base + 12]!
+      const iy =
+        matArr[base + 1]! * lx +
+        matArr[base + 5]! * ly +
+        matArr[base + 9]! * lz +
+        matArr[base + 13]!
+      const iz =
+        matArr[base + 2]! * lx +
+        matArr[base + 6]! * ly +
+        matArr[base + 10]! * lz +
+        matArr[base + 14]!
 
-      seenIds.add(internalId)
+      const wx = mw0 * ix + mw4 * iy + mw8 * iz + mw12
+      const wy = mw1 * ix + mw5 * iy + mw9 * iz + mw13
+      const wz = mw2 * ix + mw6 * iy + mw10 * iz + mw14
+
+      if ((wx - camX) * fwdX + (wy - camY) * fwdY + (wz - camZ) * fwdZ <= 0) {
+        continue
+      }
+
+      const invW = 1 / (pv3 * wx + pv7 * wy + pv11 * wz + pv15)
+      const ndcX = (pv0 * wx + pv4 * wy + pv8 * wz + pv12) * invW
+      const ndcY = (pv1 * wx + pv5 * wy + pv9 * wz + pv13) * invW
+      if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY)) {
+        continue
+      }
+
+      scratchRegionCenterScreen.x = (ndcX + 1) * halfW
+      scratchRegionCenterScreen.y = (-ndcY + 1) * halfH
       visitor({ internalId, center: scratchRegionCenterScreen })
     }
   }
 
   /**
    * 返回 model 模式下所有可遍历的 mesh 及其局部索引映射（含 fallbackMesh）。
-   * 拾取索引和区域选择共用这份模型 / fallback 遍历。
+   * 拾取索引和区域选择共用这份模型 / fallback 遍历；区域选择会跳过 spline 键以改由飞花道渲染器做逐节点投影。
    */
-  function getModelMeshesWithIndexMap(): Array<{
+  function getModelMeshesWithIndexMap(includeSplines = true): Array<{
     mesh: InstancedMesh
     indexMap: ReadonlyMap<number, string>
   }> {
     const result: Array<{ mesh: InstancedMesh; indexMap: ReadonlyMap<number, string> }> = []
 
-    for (const mesh of modelMode.meshMap.value.values()) {
+    for (const [meshKey, mesh] of modelMode.meshMap.value.entries()) {
+      if (!includeSplines && meshKey.startsWith('spline:')) continue
       const indexMap = modelMode.meshToLocalIndexMap.value.get(mesh)
       if (mesh && indexMap) result.push({ mesh, indexMap })
     }
@@ -689,6 +888,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   }
 
   function rebuildModelPickIndex() {
+    const start = beginPhase('hover.pickBvhBuild')
     const meshes = getModelMeshesWithIndexMap()
       .filter(({ mesh }) => mesh.count > 0)
       .map(({ mesh }) => mesh)
@@ -696,21 +896,55 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     modelPickBVH = meshes.length > 0 ? new ObjectBVH(meshes) : null
     modelPickMeshMap = modelMode.meshMap.value
     modelPickBoundsDirty = false
+    endPhase('hover.pickBvhBuild', start)
   }
 
   function pickModel(raycaster: Raycaster): RaycastHit | null {
-    // Progressive loading also commits new mesh-map snapshots before the
-    // final rebuild completes; never pick against an older instance topology.
-    if (!modelPickBVH || modelPickMeshMap !== modelMode.meshMap.value) rebuildModelPickIndex()
-    if (!modelPickBVH) return null
-    if (modelPickBoundsDirty) {
-      modelPickBVH.refit()
-      modelPickBoundsDirty = false
-    }
-
+    const pickStart = beginPhase('hover.pickModel')
     const firstHitOnly = raycaster.firstHitOnly
     raycaster.firstHitOnly = true
     try {
+      const layer = furnitureRender.value
+      if (layer && typeof layer.pick === 'function') {
+        let best: RaycastHit | null = null
+        const layerHit = layer.pick(raycaster)[0]
+        if (layerHit && layerHit.instanceId !== undefined && layerHit.id) {
+          best = {
+            instanceId: layerHit.instanceId,
+            internalId: layerHit.id,
+            distance: layerHit.distance,
+          }
+        }
+        const fallbackMesh = modelMode.fallbackMesh.value
+        if (fallbackMesh && fallbackMesh.visible && fallbackMesh.count > 0) {
+          fallbackMesh.updateWorldMatrix(true, false)
+          const fbHit = raycaster.intersectObject(fallbackMesh, false)[0]
+          if (
+            fbHit &&
+            fbHit.instanceId !== undefined &&
+            (!best || fbHit.distance < best.distance)
+          ) {
+            const internalId = modelMode.meshToLocalIndexMap.value
+              .get(fallbackMesh)
+              ?.get(fbHit.instanceId)
+            if (internalId) {
+              best = { instanceId: fbHit.instanceId, internalId, distance: fbHit.distance }
+            }
+          }
+        }
+        return best
+      }
+
+      // Fallback when layer.pick is unavailable (e.g. mocked unit tests).
+      if (!modelPickBVH || modelPickMeshMap !== modelMode.meshMap.value) rebuildModelPickIndex()
+      if (!modelPickBVH) return null
+      if (modelPickBoundsDirty) {
+        const refitStart = beginPhase('hover.pickBvhRefit')
+        modelPickBVH.refit()
+        modelPickBoundsDirty = false
+        endPhase('hover.pickBvhRefit', refitStart)
+      }
+
       const hit = modelPickBVH.raycast(raycaster)[0]
       if (!hit || hit.instanceId === undefined) return null
       const internalId = modelMode.meshToLocalIndexMap.value
@@ -719,6 +953,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       return internalId ? { instanceId: hit.instanceId, internalId, distance: hit.distance } : null
     } finally {
       raycaster.firstHitOnly = firstHitOnly
+      endPhase('hover.pickModel', pickStart)
     }
   }
 
@@ -760,6 +995,52 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
         activeRaycastTask = task
 
         if (mode === 'model') {
+          const layer = furnitureRender.value
+          const fallbackMesh = modelMode.fallbackMesh.value
+          if (
+            layer &&
+            typeof layer.pick === 'function' &&
+            fallbackMesh &&
+            fallbackMesh.visible &&
+            fallbackMesh.count > 256
+          ) {
+            const firstHitOnly = raycaster.firstHitOnly
+            raycaster.firstHitOnly = true
+            let best: RaycastHit | null = null
+            try {
+              const layerHit = layer.pick(raycaster)[0]
+              if (layerHit && layerHit.instanceId !== undefined && layerHit.id) {
+                best = {
+                  instanceId: layerHit.instanceId,
+                  internalId: layerHit.id,
+                  distance: layerHit.distance,
+                }
+              }
+            } finally {
+              raycaster.firstHitOnly = firstHitOnly
+            }
+
+            const fallbackIndexMap = modelMode.meshToLocalIndexMap.value.get(fallbackMesh)
+            if (fallbackIndexMap) {
+              fallbackMesh.updateWorldMatrix(true, false)
+              const fbHit = await raycastInstancedMeshAsync(
+                fallbackMesh,
+                raycaster,
+                task,
+                fallbackIndexMap,
+                256
+              )
+              if (task.cancelled) return null
+              if (fbHit && (!best || fbHit.distance < best.distance)) {
+                best = fbHit
+              }
+            } else {
+              await Promise.resolve()
+              if (task.cancelled) return null
+            }
+            return best
+          }
+
           const hit = pickModel(raycaster)
           // Preserve cancellation across the async adapter boundary.
           await Promise.resolve()
@@ -788,12 +1069,14 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       // 枚举当前模式下可参与区域选择的中心点候选（框选 / 套索的核心数据来源）
       forEachRegionCenterCandidate: (camera, viewport, visitor) => {
         if (!interactionReady.value) return
-        // seenIds 防止 model 模式下同一物品出现在多个 mesh 时被重复访问
-        const seenIds = new Set<string>()
+
+        scratchRegionProjView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+        scratchRegionFrustum.setFromProjectionMatrix(scratchRegionProjView)
+        camera.getWorldDirection(scratchCameraForward)
 
         if (mode === 'model') {
-          for (const { mesh, indexMap } of getModelMeshesWithIndexMap()) {
-            forEachMeshRegionCenterCandidate(mesh, indexMap, camera, viewport, seenIds, visitor)
+          for (const { mesh, indexMap } of getModelMeshesWithIndexMap(false)) {
+            forEachMeshRegionCenterCandidate(mesh, indexMap, camera, viewport, visitor)
           }
           return
         }
@@ -803,7 +1086,6 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
           indexToIdMap.value,
           camera,
           viewport,
-          seenIds,
           visitor
         )
       },
@@ -815,8 +1097,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     interactionReady.value = false
     cancelTask(activeRaycastTask)
     activeRaycastTask = null
-    modelPickBVH = null
-    modelPickMeshMap = null
+    invalidateModelPickIndex(false)
     colorManager.hoveredItemId.value = null
     colorManager.suppressedHoverId.value = null
     colorManager.setSidebarHoveredItemIds(null)
@@ -827,6 +1108,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     suspendInteraction()
     committedScheme = null
     committedSceneVersion = -1
+    lastPaintedSelection = null
     for (const mesh of [
       boxMode.mesh.value,
       iconMode.mesh.value,
@@ -835,6 +1117,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     ]) {
       if (mesh) mesh.count = 0
     }
+    syncLayerInteractiveDrag(false)
     modelMode.hideInstances()
     indexToIdMap.value = new Map()
     idToIndexMap.value = new Map()
@@ -843,6 +1126,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
 
   function retainVisibleInstances() {
     suspendInteraction()
+    lastPaintedSelection = null
     const items = getRenderItems()
     const mode = settingsStore.settings.threeDisplayMode
     if (mode === 'model') {
@@ -905,12 +1189,18 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
   )
 
   if (isTransformDragging) {
-    watch(isTransformDragging, (dragging) => {
-      if (!dragging && deferredRebuildAfterDrag) {
-        deferredRebuildAfterDrag = false
-        scheduleRebuild()
-      }
-    })
+    watch(
+      isTransformDragging,
+      (dragging) => {
+        syncLayerInteractiveDrag(Boolean(dragging))
+        invalidateScene()
+        if (!dragging && deferredRebuildAfterDrag) {
+          deferredRebuildAfterDrag = false
+          scheduleRebuild()
+        }
+      },
+      { flush: 'sync' }
+    )
   }
 
   // 监听显示模式变化，立即重建实例
@@ -989,19 +1279,14 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
 
       syncSidebarHoveredIds()
 
-      const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
       const mode = settingsStore.settings.threeDisplayMode
 
       if (mode === 'model') {
-        selectionOutline.updateMasks(
-          selectedItemIds,
-          getEffectiveHoveredIds(),
-          modelMode.meshMap.value,
-          modelMode.internalIdToMeshInfo.value,
-          modelMode.fallbackMesh.value
-        )
+        const outlineStart = beginPhase('hover.outlineUpdate')
+        updateHoverOutlineOnly()
+        endPhase('hover.outlineUpdate', outlineStart)
         // 模型模式的悬停反馈仅使用轮廓，不修改实例颜色。
-        invalidateScene()
+        invalidateOverlay()
         return
       }
 
@@ -1012,6 +1297,7 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
         simpleBoxMode.mesh.value,
         indexToIdMap.value
       )
+      lastPaintedSelection = new Set(editorStore.activeScheme?.selectedItemIds.value ?? [])
 
       invalidateScene()
     }
@@ -1029,36 +1315,25 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
       }
 
       const selectedItemIds = editorStore.activeScheme?.selectedItemIds.value ?? new Set()
+      const prevHoveredId = colorManager.hoveredItemId.value
+      const prevSuppressedId = colorManager.suppressedHoverId.value
+      const prevSidebarHovered = colorManager.sidebarHoveredItemIds.value
 
       // 1. 处理刚刚被选中的情况：抑制 Hover，使其显示选中色
-      if (
-        colorManager.hoveredItemId.value &&
-        selectedItemIds.has(colorManager.hoveredItemId.value)
-      ) {
-        colorManager.suppressedHoverId.value = colorManager.hoveredItemId.value
+      if (prevHoveredId && selectedItemIds.has(prevHoveredId)) {
+        colorManager.suppressedHoverId.value = prevHoveredId
         colorManager.hoveredItemId.value = null
       }
 
       // 2. 处理被抑制的物品不再被选中的情况：解除抑制
-      if (
-        colorManager.suppressedHoverId.value &&
-        !selectedItemIds.has(colorManager.suppressedHoverId.value)
-      ) {
+      if (prevSuppressedId && !selectedItemIds.has(prevSuppressedId)) {
         colorManager.suppressedHoverId.value = null
       }
       syncSidebarHoveredIds()
 
       const mode = settingsStore.settings.threeDisplayMode
-      const meshTarget = boxMode.mesh.value
-      const iconMeshTarget = iconMode.mesh.value
-      const simpleBoxMeshTarget = simpleBoxMode.mesh.value
-
-      // Model 模式使用独立的索引映射
-      const currentIndexToIdMap =
-        mode === 'model' ? modelMode.indexToIdMap.value : indexToIdMap.value
-
       if (mode === 'model') {
-        // Model 模式：更新 mask
+        // Model 模式：选中只改变屏幕空间轮廓，不改变任何实例颜色或 3D 世界缓冲
         selectionOutline.updateMasks(
           selectedItemIds,
           getEffectiveHoveredIds(),
@@ -1066,6 +1341,52 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
           modelMode.internalIdToMeshInfo.value,
           modelMode.fallbackMesh.value
         )
+        invalidateOverlay()
+        return
+      }
+
+      const meshTarget = boxMode.mesh.value
+      const iconMeshTarget = iconMode.mesh.value
+      const simpleBoxMeshTarget = simpleBoxMode.mesh.value
+      const totalInstances = indexToIdMap.value.size
+
+      if (lastPaintedSelection !== null && totalInstances > 0) {
+        const delta = new Set<string>()
+        for (const id of selectedItemIds) {
+          if (!lastPaintedSelection.has(id)) delta.add(id)
+        }
+        for (const id of lastPaintedSelection) {
+          if (!selectedItemIds.has(id)) delta.add(id)
+        }
+        if (prevHoveredId && colorManager.hoveredItemId.value !== prevHoveredId) {
+          delta.add(prevHoveredId)
+        }
+        if (prevSuppressedId && colorManager.suppressedHoverId.value !== prevSuppressedId) {
+          delta.add(prevSuppressedId)
+        }
+        const nextSidebarHovered = colorManager.sidebarHoveredItemIds.value
+        if (prevSidebarHovered) {
+          for (const id of prevSidebarHovered) delta.add(id)
+        }
+        if (nextSidebarHovered) {
+          for (const id of nextSidebarHovered) delta.add(id)
+        }
+
+        if (delta.size <= Math.floor(totalInstances / 4)) {
+          if (delta.size > 0) {
+            colorManager.updateInstancesColorByIds(
+              delta,
+              mode,
+              meshTarget,
+              iconMeshTarget,
+              simpleBoxMeshTarget,
+              idToIndexMap.value
+            )
+            lastPaintedSelection = new Set(selectedItemIds)
+            invalidateScene()
+          }
+          return
+        }
       }
 
       colorManager.updateInstancesColor(
@@ -1073,11 +1394,9 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
         meshTarget,
         iconMeshTarget,
         simpleBoxMeshTarget,
-        currentIndexToIdMap,
-        mode === 'model' ? modelMode.meshMap.value : undefined,
-        mode === 'model' ? modelMode.internalIdToMeshInfo.value : undefined,
-        mode === 'model' ? modelMode.fallbackMesh.value : undefined
+        indexToIdMap.value
       )
+      lastPaintedSelection = new Set(selectedItemIds)
 
       invalidateScene()
     }
@@ -1155,21 +1474,74 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     }
   )
 
+  function prewarmSelectionOutline(renderer: WebGLRenderer, camera: Camera) {
+    if (isDisposed || outlinePrewarmed) return
+    outlinePrewarmed = true
+
+    const optionalPrewarm = (
+      selectionOutline as { prewarm?: (renderer: WebGLRenderer, camera?: Camera) => void }
+    ).prewarm
+    if (typeof optionalPrewarm === 'function') {
+      optionalPrewarm(renderer, camera)
+      return
+    }
+
+    // Fallback prewarm when nuan5-render does not yet expose selectionOutline.prewarm():
+    // compile maskMaterial, horizShader, and outlineShader into a tiny 2x2 offscreen RT during idle.
+    const selectedCount = editorStore.activeScheme?.selectedItemIds.value.size ?? 0
+    if (selectedCount > 0 || getEffectiveHoveredIds()) return
+
+    const dummyGeo = new BoxGeometry(1, 1, 1)
+    const dummyMat = new MeshBasicMaterial()
+    const dummyMesh = new InstancedMesh(dummyGeo, dummyMat, 1)
+    dummyMesh.setMatrixAt(0, new Matrix4())
+    dummyMesh.count = 1
+    const dummyRT = new WebGLRenderTarget(2, 2)
+    const prevRT = renderer.getRenderTarget()
+    try {
+      const dummyId = '__bm_outline_prewarm__'
+      const tempMeshes = new Map<string, InstancedMesh>([[dummyId, dummyMesh]])
+      const tempInfo = new Map<string, { meshKey: string; localIndex: number }>([
+        [dummyId, { meshKey: dummyId, localIndex: 0 }],
+      ])
+      selectionOutline.updateMasks(new Set([dummyId]), null, tempMeshes, tempInfo, null)
+      selectionOutline.renderMaskPass(renderer, camera, 2, 2)
+      renderer.setRenderTarget(dummyRT)
+      selectionOutline.renderOverlay(renderer)
+    } catch {
+      // Ignore headless/mock renderer limitations during opportunistic prewarm.
+    } finally {
+      renderer.setRenderTarget(prevRT)
+      selectionOutline.updateMasks(
+        new Set(),
+        null,
+        modelMode.meshMap.value,
+        modelMode.internalIdToMeshInfo.value,
+        modelMode.fallbackMesh.value
+      )
+      selectionOutline.reconcileMaskMeshes(modelMode.meshMap.value, modelMode.fallbackMesh.value)
+      dummyRT.dispose()
+      dummyMesh.dispose()
+      dummyGeo.dispose()
+      dummyMat.dispose()
+    }
+  }
+
   // 资源清理
   onUnmounted(() => {
     isDisposed = true
+    cancelIdlePickIndexWarm()
     rebuildPending = false
     committedScheme = null
     committedSceneVersion = -1
     deferredRebuildAfterDrag = false
     modelPickBVH = null
     modelPickMeshMap = null
-    console.log('[ThreeInstancedRenderer] Disposing resources')
+    syncLayerInteractiveDrag(false)
     boxMode.dispose()
     iconMode.dispose()
     simpleBoxMode.dispose()
     modelMode.dispose()
-    selectionOutline.dispose()
   })
 
   // 返回统一接口
@@ -1183,11 +1555,15 @@ export function useThreeInstancedRenderer(isTransformDragging?: Ref<boolean>) {
     simpleBoxInstancedMesh: simpleBoxMode.mesh,
     modelMeshMap: modelMode.meshMap,
     modelFallbackMesh: modelMode.fallbackMesh,
+    isNativeSlidePathActive,
     updateSelectedInstancesMatrix,
+    previewSlidePathPoint,
+    clearSlidePathPreview,
     setHoveredItemId,
     updateIconFacing,
     setupIconFacing,
     interactionAdapter,
+    prewarmSelectionOutline,
     renderSelectionOutlineMaskPass: selectionOutline.renderMaskPass,
     renderSelectionOutlineOverlay: selectionOutline.renderOverlay,
     syncOutlineSceneTransform: selectionOutline.syncSceneTransform,

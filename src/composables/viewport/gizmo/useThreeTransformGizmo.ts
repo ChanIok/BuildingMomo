@@ -1,4 +1,4 @@
-import { computed, ref, watchEffect, markRaw, watch, onUnmounted, type Ref } from 'vue'
+import { computed, ref, shallowRef, watchEffect, markRaw, watch, onUnmounted, type Ref } from 'vue'
 import { useInputStore } from '@/stores/inputStore'
 import {
   Object3D,
@@ -23,9 +23,12 @@ import {
   resolveDisplayGeometryInfo,
 } from '@/lib/transform/scaleRenderCompensation'
 import {
+  areSlidePathPointsEqual,
+  getSlidePathPoints,
   getSlidePathWorldPoint,
   isSlidePathItem,
   withSlidePathWorldPoint,
+  type SlidePathPoint,
 } from '@/lib/geometry/slidePath'
 import { useEditorManipulation } from '@/composables/editor/useEditorManipulation'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
@@ -88,18 +91,57 @@ export function useThreeTransformGizmo(
   const dragCopyPending = ref(false)
   const dragCopyExecuted = ref(false)
   const gizmoStartPosition = markRaw(new Vector3())
+  let activeGizmoMode: 'translate' | 'rotate' | 'scale' | null = null
+  let isDragSessionActive = false
+  let dragSessionGeneration = 0
+  let activeDragSchemeId: string | null = null
   // 拖拽开始时记录的节点世界坐标，用于判断是否有实际移动
   const slidePathPointStartPosition = markRaw(new Vector3())
-  // mouseDown 时缓存当前编辑的节点信息，整个拖拽周期内复用，避免 mouseMove 高频查询
-  let cachedSlidePathPoint: {
+  interface CachedSlidePathDrag {
     item: AppItem
     itemId: string
     pointIndex: number
     worldPoint: Vector3
-  } | null = null
+    committedPoints: SlidePathPoint[]
+  }
+  // mouseDown 时缓存当前编辑的节点信息，整个拖拽周期内复用，避免 mouseMove 高频查询
+  const cachedSlidePathPoint = shallowRef<CachedSlidePathDrag | null>(null)
 
   const scratchDeltaMatrix = markRaw(new Matrix4())
   const scratchInverseStartMatrix = markRaw(new Matrix4())
+  const scratchMouseNdc = markRaw(new Vector2())
+  const scratchPlaneNormal = markRaw(new Vector3())
+  const scratchRotationEuler = markRaw(new Euler())
+  const scratchRotationMatrix = markRaw(new Matrix4())
+  const scratchPlane = markRaw(new Plane())
+  const scratchRaycaster = markRaw(new Raycaster())
+  const scratchIntersection = markRaw(new Vector3())
+  const scratchLocalPos = markRaw(new Vector3())
+  const scratchGizmoPos = markRaw(new Vector3())
+  const scratchLocalRotationMatrix = markRaw(new Matrix4())
+  const scratchGizmoRotationMatrix = markRaw(new Matrix4())
+  const scratchGizmoRotationInverse = markRaw(new Matrix4())
+  const scratchWorldRotationMatrix = markRaw(new Matrix4())
+  const scratchItemStartPos = markRaw(new Vector3())
+  const scratchItemRelativePos = markRaw(new Vector3())
+  const scratchItemNewPos = markRaw(new Vector3())
+  const scratchPivotDelta = markRaw(new Vector3())
+  const scratchStartPivotItemPos = markRaw(new Vector3())
+
+  // Leading+trailing rAF gate so 250–1000Hz pointermove bursts execute at most once per frame
+  // while preserving immediate first-event latency and synchronous mouseUp commit accuracy.
+  let changeRafId: number | null = null
+  let hasQueuedChange = false
+  let queuedChangeEvent: any = undefined
+
+  function cancelQueuedChange() {
+    if (changeRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(changeRafId)
+    }
+    changeRafId = null
+    hasQueuedChange = false
+    queuedChangeEvent = undefined
+  }
 
   const editorStore = useEditorStore()
   const uiStore = useUIStore()
@@ -113,8 +155,15 @@ export function useThreeTransformGizmo(
   const isSnapTemporarilyDisabled = () => input.active('transform.disableSnap')
 
   function getEffectiveGizmoRotation(): { x: number; y: number; z: number } {
-    // 飞花道节点编辑强制使用 local 空间，不应用工作坐标系旋转
-    if (isSlidePathPointTransformActive()) return { x: 0, y: 0, z: 0 }
+    // 飞花道节点编辑强制使用飞花道自身 local 空间，不应用工作坐标系旋转
+    const activePointTarget = cachedSlidePathPoint.value ?? getActiveSlidePathPointTarget()
+    if (activePointTarget) {
+      return matrixTransform.dataRotationToVisual({
+        x: activePointTarget.item.rotation.x,
+        y: activePointTarget.item.rotation.y,
+        z: activePointTarget.item.rotation.z,
+      })
+    }
 
     const scheme = editorStore.activeScheme
     if (!scheme) return { x: 0, y: 0, z: 0 }
@@ -136,6 +185,7 @@ export function useThreeTransformGizmo(
     pivotRef,
     transformRef,
     isSnapTemporarilyDisabled,
+    getActiveGizmoMode: () => activeGizmoMode ?? editorStore.gizmoMode,
   })
 
   const touchTranslateController = createGizmoTouchTranslateController({
@@ -148,6 +198,7 @@ export function useThreeTransformGizmo(
     itemStartWorldMatrices,
     isTransformDragging,
     isSnapTemporarilyDisabled,
+    getActiveGizmoMode: () => activeGizmoMode ?? editorStore.gizmoMode,
     onTranslate: previewTranslation,
   })
 
@@ -182,7 +233,40 @@ export function useThreeTransformGizmo(
   }
 
   function isSlidePathPointTransformActive(): boolean {
-    return cachedSlidePathPoint !== null || getActiveSlidePathPointTarget() !== null
+    return cachedSlidePathPoint.value !== null || getActiveSlidePathPointTarget() !== null
+  }
+
+  function isActiveSplineDragValid(drag: CachedSlidePathDrag): boolean {
+    if (editorStore.activeSchemeId !== activeDragSchemeId) return false
+    const activePoint = uiStore.activeSlidePathPoint
+    if (
+      !activePoint ||
+      activePoint.itemId !== drag.itemId ||
+      activePoint.pointIndex !== drag.pointIndex
+    ) {
+      return false
+    }
+    const selectedIds = editorStore.activeScheme?.selectedItemIds.value
+    if (!selectedIds?.has(drag.itemId)) return false
+    if (!editorStore.isItemEditable(drag.itemId)) return false
+
+    const currentItem = editorStore.itemsMap.get(drag.itemId)
+    if (!currentItem || !isSlidePathItem(currentItem)) return false
+    if (!getSlidePathWorldPoint(currentItem, drag.pointIndex)) return false
+    if (
+      currentItem.x !== drag.item.x ||
+      currentItem.y !== drag.item.y ||
+      currentItem.z !== drag.item.z ||
+      currentItem.rotation.x !== drag.item.rotation.x ||
+      currentItem.rotation.y !== drag.item.rotation.y ||
+      currentItem.rotation.z !== drag.item.rotation.z ||
+      currentItem.extra.Scale?.X !== drag.item.extra.Scale?.X ||
+      currentItem.extra.Scale?.Y !== drag.item.extra.Scale?.Y ||
+      currentItem.extra.Scale?.Z !== drag.item.extra.Scale?.Z
+    ) {
+      return false
+    }
+    return areSlidePathPointsEqual(drag.committedPoints, getSlidePathPoints(currentItem))
   }
 
   /**
@@ -203,65 +287,56 @@ export function useThreeTransformGizmo(
     axis: 'X' | 'Y' | 'Z',
     containerRect: { left: number; top: number; width: number; height: number }
   ): number | null {
-    const mouseNDC = new Vector2(
+    scratchMouseNdc.set(
       ((mouseClientX - containerRect.left) / containerRect.width) * 2 - 1,
       -((mouseClientY - containerRect.top) / containerRect.height) * 2 + 1
     )
 
-    let planeNormal: Vector3
     if (axis === 'X') {
-      planeNormal = new Vector3(1, 0, 0)
+      scratchPlaneNormal.set(1, 0, 0)
     } else if (axis === 'Y') {
-      planeNormal = new Vector3(0, 1, 0)
+      scratchPlaneNormal.set(0, 1, 0)
     } else {
-      planeNormal = new Vector3(0, 0, 1)
+      scratchPlaneNormal.set(0, 0, 1)
     }
 
     const effectiveRotation = getEffectiveGizmoRotation()
     const hasRotation =
       effectiveRotation.x !== 0 || effectiveRotation.y !== 0 || effectiveRotation.z !== 0
-    if (hasRotation && pivotRef.value) {
-      const euler = new Euler(
+    if (hasRotation) {
+      scratchRotationEuler.set(
         (effectiveRotation.x * Math.PI) / 180,
         (effectiveRotation.y * Math.PI) / 180,
         -(effectiveRotation.z * Math.PI) / 180,
         'ZYX'
       )
-      const rotationMatrix = new Matrix4().makeRotationFromEuler(euler)
-      planeNormal.applyMatrix4(rotationMatrix)
+      scratchRotationMatrix.makeRotationFromEuler(scratchRotationEuler)
+      if (pivotRef.value) {
+        scratchPlaneNormal.applyMatrix4(scratchRotationMatrix)
+      }
     }
 
-    const plane = new Plane().setFromNormalAndCoplanarPoint(planeNormal, gizmoWorldPos)
-
-    const raycaster = new Raycaster()
-    raycaster.setFromCamera(mouseNDC, camera)
-    const intersection = new Vector3()
-    const hit = raycaster.ray.intersectPlane(plane, intersection)
+    scratchPlane.setFromNormalAndCoplanarPoint(scratchPlaneNormal, gizmoWorldPos)
+    scratchRaycaster.setFromCamera(scratchMouseNdc, camera)
+    const hit = scratchRaycaster.ray.intersectPlane(scratchPlane, scratchIntersection)
 
     if (!hit) {
       return null
     }
 
-    const localPos = intersection.clone().sub(gizmoWorldPos)
+    scratchLocalPos.subVectors(scratchIntersection, gizmoWorldPos)
     if (hasRotation) {
-      const euler = new Euler(
-        (effectiveRotation.x * Math.PI) / 180,
-        (effectiveRotation.y * Math.PI) / 180,
-        -(effectiveRotation.z * Math.PI) / 180,
-        'ZYX'
-      )
-      const rotationMatrix = new Matrix4().makeRotationFromEuler(euler)
-      rotationMatrix.invert()
-      localPos.applyMatrix4(rotationMatrix)
+      scratchRotationMatrix.invert()
+      scratchLocalPos.applyMatrix4(scratchRotationMatrix)
     }
 
     if (axis === 'X') {
-      return Math.atan2(localPos.z, localPos.y)
+      return Math.atan2(scratchLocalPos.z, scratchLocalPos.y)
     }
     if (axis === 'Y') {
-      return Math.atan2(localPos.x, localPos.z)
+      return Math.atan2(scratchLocalPos.x, scratchLocalPos.z)
     }
-    return Math.atan2(localPos.y, localPos.x)
+    return Math.atan2(scratchLocalPos.y, scratchLocalPos.x)
   }
 
   const shouldShowGizmo = computed(
@@ -274,8 +349,8 @@ export function useThreeTransformGizmo(
 
   const transformSpace = computed<'local' | 'world'>(() => 'local')
 
-  // 选区变化或方案切换时，如果当前编辑的节点不再有效则自动清除
-  // 飞花道节点只支持 translate，切换到其他模式时强制回退
+  // 选区变化或方案切换时，如果当前编辑的节点不再有效则自动清除；
+  // 激活新节点时若不在 translate 模式则自动切回 translate。
   watch(
     [
       () => uiStore.activeSlidePathPoint,
@@ -283,8 +358,7 @@ export function useThreeTransformGizmo(
       () => editorStore.activeSchemeId,
       () => editorStore.sceneVersion,
     ],
-    () => {
-      const activePoint = uiStore.activeSlidePathPoint
+    ([activePoint], prev) => {
       if (!activePoint) return
 
       const selectedIds = editorStore.activeScheme?.selectedItemIds.value
@@ -292,48 +366,59 @@ export function useThreeTransformGizmo(
 
       if (!isActiveItemSelected || !getActiveSlidePathPointTarget()) {
         uiStore.setActiveSlidePathPoint(null)
-      } else if (editorStore.gizmoMode !== 'translate') {
+      } else if (activePoint !== prev?.[0] && editorStore.gizmoMode !== 'translate') {
         editorStore.gizmoMode = 'translate'
       }
     },
     { immediate: true }
   )
 
-  // 非拖拽状态下，将 Gizmo pivot 定位到当前编辑的节点世界坐标
+  // 节点编辑期间切换到 rotate/scale/null 时退出单节点编辑，改为操作整条飞花道
+  watch(
+    [() => editorStore.gizmoMode, isTransformDragging],
+    ([mode, dragging]) => {
+      if (mode === 'translate') return
+      if (cachedSlidePathPoint.value !== null) {
+        cancelTransform()
+        uiStore.setActiveSlidePathPoint(null)
+      } else if (!dragging && uiStore.activeSlidePathPoint) {
+        uiStore.setActiveSlidePathPoint(null)
+      }
+    },
+    { flush: 'sync' }
+  )
+
+  // 非拖拽状态下，将 Gizmo pivot 定位到当前编辑的节点或选中物品旋转中心
   watchEffect(() => {
     if (isTransformDragging.value) {
       return
     }
 
-    const activeSlidePathPoint = getActiveSlidePathPointTarget()
     const pivot = pivotRef.value
-    if (activeSlidePathPoint && pivot) {
-      // 节点编辑只支持 translate，阻止切换到其他模式
-      if (editorStore.gizmoMode !== 'translate') {
-        editorStore.gizmoMode = 'translate'
-      }
-      pivot.position.copy(activeSlidePathPoint.worldPoint)
-      pivot.quaternion.identity()
+    if (!pivot) {
       return
     }
 
-    const center = getRotationCenter()
-
-    if (!center || !pivot) {
-      return
+    const activeSlidePathPoint = getActiveSlidePathPointTarget()
+    if (activeSlidePathPoint) {
+      pivot.position.copy(activeSlidePathPoint.worldPoint)
+    } else {
+      const center = getRotationCenter()
+      if (!center) {
+        return
+      }
+      pivot.position.set(center.x, -center.y, center.z)
     }
 
     pivot.scale.set(1, 1, 1)
-    pivot.position.set(center.x, -center.y, center.z)
-
     const effectiveRotation = getEffectiveGizmoRotation()
-    const euler = new Euler(
+    scratchRotationEuler.set(
       (effectiveRotation.x * Math.PI) / 180,
       (effectiveRotation.y * Math.PI) / 180,
       -(effectiveRotation.z * Math.PI) / 180,
       'ZYX'
     )
-    pivot.setRotationFromEuler(euler)
+    pivot.setRotationFromEuler(scratchRotationEuler)
   })
 
   function setOrbitControlsEnabled(enabled: boolean) {
@@ -369,12 +454,22 @@ export function useThreeTransformGizmo(
     const pivot = pivotRef.value
     if (!pivot) return
 
+    dragSessionGeneration++
+    isDragSessionActive = true
     isTransformDragging.value = true
     hasStartedTransform.value = false
+    activeDragSchemeId = editorStore.activeSchemeId
 
-    // 飞花道节点拖拽：只记录起始位置，不走常规物品的矩阵快照流程
-    cachedSlidePathPoint = getActiveSlidePathPointTarget()
-    if (cachedSlidePathPoint) {
+    // 飞花道节点拖拽：只记录起始位置和已提交点位快照，不走常规物品的矩阵快照流程
+    const targetSlidePathPoint = getActiveSlidePathPointTarget()
+    cachedSlidePathPoint.value = targetSlidePathPoint
+      ? {
+          ...targetSlidePathPoint,
+          committedPoints: getSlidePathPoints(targetSlidePathPoint.item),
+        }
+      : null
+    if (cachedSlidePathPoint.value) {
+      activeGizmoMode = 'translate'
       dragCopyPending.value = false
       dragCopyExecuted.value = false
       isRotateMode.value = false
@@ -383,14 +478,16 @@ export function useThreeTransformGizmo(
       pivot.updateMatrixWorld(true)
       gizmoStartMatrix.copy(pivot.matrixWorld)
       gizmoStartPosition.setFromMatrixPosition(pivot.matrixWorld)
-      slidePathPointStartPosition.copy(cachedSlidePathPoint.worldPoint)
+      slidePathPointStartPosition.copy(cachedSlidePathPoint.value.worldPoint)
       setOrbitControlsEnabled(false)
       return
     }
 
+    activeGizmoMode = editorStore.gizmoMode
+
     const scheme = editorStore.activeScheme
     if (
-      editorStore.gizmoMode === 'translate' &&
+      activeGizmoMode === 'translate' &&
       input.active('transform.duplicate') &&
       scheme &&
       scheme.selectedItemIds.value.size > 0
@@ -413,7 +510,7 @@ export function useThreeTransformGizmo(
 
     touchTranslateController.beginSession(startEvent, gizmoStartPosition)
 
-    if (editorStore.gizmoMode === 'rotate' && transformRef?.value) {
+    if (activeGizmoMode === 'rotate' && transformRef?.value) {
       const controls = transformRef.value.instance || transformRef.value.value
       if (controls && controls.axis) {
         const axis = controls.axis.toUpperCase()
@@ -431,13 +528,21 @@ export function useThreeTransformGizmo(
 
     if (scheme) {
       // 第三步：保存选中物品的世界矩阵，供原有移动/旋转预览使用。
-      itemStartWorldMatrices.value = buildItemWorldMatricesMap(scheme, scheme.selectedItemIds.value)
-      // 第四步：保存不可变物品快照，所有缩放帧都从相同起点重新计算。
-      scaleStartItems.value = scheme.items.value.filter((item: AppItem) =>
-        scheme.selectedItemIds.value.has(item.internalId)
-      )
+      itemStartWorldMatrices.value = buildItemWorldMatricesMap(scheme.selectedItemIds.value)
+      // 第四步：仅在缩放模式下保存不可变物品快照，所有缩放帧都从相同起点重新计算。
+      if (activeGizmoMode === 'scale') {
+        const startItems: AppItem[] = []
+        const itemsMap = editorStore.itemsMap
+        for (const id of scheme.selectedItemIds.value) {
+          const item = itemsMap.get(id)
+          if (item) startItems.push(item)
+        }
+        scaleStartItems.value = startItems
+      } else {
+        scaleStartItems.value = []
+      }
       // 碰撞吸附只属于平移，缩放和旋转无需准备静态碰撞数据。
-      if (editorStore.gizmoMode === 'translate') {
+      if (activeGizmoMode === 'translate') {
         snapEngine.prepareCollisionData(scheme, itemStartWorldMatrices.value)
       }
     }
@@ -446,6 +551,11 @@ export function useThreeTransformGizmo(
   }
 
   function endTransform() {
+    dragSessionGeneration++
+    isDragSessionActive = false
+    activeGizmoMode = null
+    activeDragSchemeId = null
+    cancelQueuedChange()
     touchTranslateController.resetSession()
 
     isTransformDragging.value = false
@@ -461,13 +571,39 @@ export function useThreeTransformGizmo(
     // 清除缩放快照和预览，防止下一次拖拽复用旧选区。
     scaleStartItems.value = []
     lastScalePreviewItems.value = null
-    cachedSlidePathPoint = null
+    cachedSlidePathPoint.value = null
     // TransformControls 会直接改写 Pivot.scale，结束时必须恢复单位缩放。
     pivotRef.value?.scale.set(1, 1, 1)
 
     slidePathBridge?.clearPreview()
     snapEngine.clearCollisionData()
     setOrbitControlsEnabled(true)
+  }
+
+  function cancelTransform() {
+    if (!isDragSessionActive && !isTransformDragging.value) return
+    if (itemStartWorldMatrices.value.size > 0) {
+      updateSelectedInstancesMatrix(
+        buildDisplayWorldMatricesMap(itemStartWorldMatrices.value),
+        true
+      )
+    }
+    endTransform()
+    const controls =
+      transformRef?.value?.instance || transformRef?.value?.value || transformRef?.value
+    if (controls?.dragging && typeof controls.pointerUp === 'function') {
+      controls.pointerUp({ x: 0, y: 0, button: 0 } as never)
+    }
+  }
+
+  function handleWindowDragInterrupt() {
+    if (!isDragSessionActive && !isTransformDragging.value) return
+    cancelTransform()
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('blur', handleWindowDragInterrupt)
+    window.addEventListener('pointercancel', handleWindowDragInterrupt)
   }
 
   watch(
@@ -479,6 +615,41 @@ export function useThreeTransformGizmo(
         true
       )
       endTransform()
+    },
+    { flush: 'sync' }
+  )
+
+  watch(
+    [shouldShowGizmo, () => editorStore.activeSchemeId],
+    ([visible, schemeId], [, prevSchemeId]) => {
+      if (!isTransformDragging.value) return
+      if (visible && schemeId === prevSchemeId) return
+      if (schemeId === prevSchemeId && itemStartWorldMatrices.value.size > 0) {
+        updateSelectedInstancesMatrix(
+          buildDisplayWorldMatricesMap(itemStartWorldMatrices.value),
+          true
+        )
+      }
+      endTransform()
+    },
+    { flush: 'sync' }
+  )
+
+  // 节点拖拽中若撤销、取消选中或编辑目标变化，立即中止拖拽并恢复预览，避免松手提交过期坐标。
+  watch(
+    [
+      () => uiStore.activeSlidePathPoint,
+      () => editorStore.selectionVersion,
+      () => editorStore.activeScheme?.selectedItemIds.value,
+      () => editorStore.sceneVersion,
+      () => editorStore.activeSchemeId,
+    ],
+    () => {
+      const drag = cachedSlidePathPoint.value
+      if (!isTransformDragging.value || !drag) return
+      if (!isActiveSplineDragValid(drag)) {
+        cancelTransform()
+      }
     },
     { flush: 'sync' }
   )
@@ -527,10 +698,10 @@ export function useThreeTransformGizmo(
     const [id, startMatrix] = firstEntry.value
     const matrix = matrices.get(id)
     if (!matrix) return
-    const delta = new Vector3()
+    scratchPivotDelta
       .setFromMatrixPosition(matrix)
-      .sub(new Vector3().setFromMatrixPosition(startMatrix))
-    pivot.position.copy(gizmoStartPosition).add(delta)
+      .sub(scratchStartPivotItemPos.setFromMatrixPosition(startMatrix))
+    pivot.position.copy(gizmoStartPosition).add(scratchPivotDelta)
     pivot.updateMatrixWorld(true)
   }
 
@@ -584,13 +755,18 @@ export function useThreeTransformGizmo(
     return displayMatrices
   }
 
-  async function handleGizmoChange(event?: any) {
+  async function applyGizmoChange(event?: any) {
     if (!isTransformDragging.value) return
 
     const pivot = pivotRef.value
     if (!pivot) return
 
-    if (cachedSlidePathPoint) {
+    const activeSlidePathDrag = cachedSlidePathPoint.value
+    if (activeSlidePathDrag) {
+      if (!isActiveSplineDragValid(activeSlidePathDrag)) {
+        cancelTransform()
+        return
+      }
       // 飞花道节点拖拽：直接从 pivot 位置取世界坐标，通知 renderer 实时预览
       pivot.updateMatrixWorld(true)
       const worldPoint = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
@@ -598,14 +774,14 @@ export function useThreeTransformGizmo(
         hasStartedTransform.value = true
       }
       slidePathBridge?.previewPoint(
-        cachedSlidePathPoint.itemId,
-        cachedSlidePathPoint.pointIndex,
+        activeSlidePathDrag.itemId,
+        activeSlidePathDrag.pointIndex,
         worldPoint
       )
       return
     }
 
-    if (editorStore.gizmoMode === 'scale') {
+    if (activeGizmoMode === 'scale') {
       // 第一步：只接受极简 Gizmo 保留的 X/Y/Z 单轴手柄。
       const controls =
         transformRef?.value?.instance || transformRef?.value?.value || transformRef?.value
@@ -687,10 +863,10 @@ export function useThreeTransformGizmo(
       if (mouseEvent && mouseEvent.clientX !== undefined && mouseEvent.clientY !== undefined) {
         const cameraComponent = activeCameraRef.value
         const camera = cameraComponent?.value || cameraComponent?.instance || cameraComponent
-        const gizmoPos = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
+        scratchGizmoPos.setFromMatrixPosition(pivot.matrixWorld)
 
         const currentAngle = calculateRotationAngle(
-          gizmoPos,
+          scratchGizmoPos,
           mouseEvent.clientX,
           mouseEvent.clientY,
           camera,
@@ -721,32 +897,34 @@ export function useThreeTransformGizmo(
             deltaAngle = Math.round(deltaAngle / snapRad) * snapRad
           }
 
-          const localRotationMatrix = new Matrix4()
           if (rotateAxis.value === 'X') {
-            localRotationMatrix.makeRotationX(deltaAngle)
+            scratchLocalRotationMatrix.makeRotationX(deltaAngle)
           } else if (rotateAxis.value === 'Y') {
-            localRotationMatrix.makeRotationY(deltaAngle)
+            scratchLocalRotationMatrix.makeRotationY(deltaAngle)
           } else {
-            localRotationMatrix.makeRotationZ(deltaAngle)
+            scratchLocalRotationMatrix.makeRotationZ(deltaAngle)
           }
 
-          const gizmoRotationMatrix = new Matrix4().makeRotationFromEuler(pivot.rotation)
-          const gizmoRotationInverse = gizmoRotationMatrix.clone().invert()
-          const worldRotationMatrix = new Matrix4()
-            .multiplyMatrices(gizmoRotationMatrix, localRotationMatrix)
-            .multiply(gizmoRotationInverse)
+          scratchGizmoRotationMatrix.makeRotationFromEuler(pivot.rotation)
+          scratchGizmoRotationInverse.copy(scratchGizmoRotationMatrix).invert()
+          scratchWorldRotationMatrix
+            .multiplyMatrices(scratchGizmoRotationMatrix, scratchLocalRotationMatrix)
+            .multiply(scratchGizmoRotationInverse)
 
           const newWorldMatrices = new Map<string, Matrix4>()
-          const gizmoWorldPos = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
 
           for (const [id, startMatrix] of itemStartWorldMatrices.value.entries()) {
-            const startPos = new Vector3().setFromMatrixPosition(startMatrix)
-            const relativePos = startPos.clone().sub(gizmoWorldPos)
-            relativePos.applyMatrix4(worldRotationMatrix)
-            const newPos = gizmoWorldPos.clone().add(relativePos)
+            scratchItemStartPos.setFromMatrixPosition(startMatrix)
+            scratchItemRelativePos
+              .subVectors(scratchItemStartPos, scratchGizmoPos)
+              .applyMatrix4(scratchWorldRotationMatrix)
+            scratchItemNewPos.addVectors(scratchGizmoPos, scratchItemRelativePos)
 
-            const newMatrix = worldRotationMatrix.clone().multiply(startMatrix)
-            newMatrix.setPosition(newPos)
+            const newMatrix = new Matrix4().multiplyMatrices(
+              scratchWorldRotationMatrix,
+              startMatrix
+            )
+            newMatrix.setPosition(scratchItemNewPos)
             newWorldMatrices.set(id, newMatrix)
           }
 
@@ -779,17 +957,25 @@ export function useThreeTransformGizmo(
           const clipboardData = buildClipboardDataFromSelection()
 
           if (clipboardData.items.length > 0) {
+            const sessionGen = dragSessionGeneration
+            const startSchemeId = activeDragSchemeId
             isTransformDragging.value = false
             pasteItems(clipboardData, 0, 0)
             dragCopyExecuted.value = true
 
             await new Promise((resolve) => requestAnimationFrame(resolve))
 
+            if (
+              sessionGen !== dragSessionGeneration ||
+              !isDragSessionActive ||
+              editorStore.activeSchemeId !== startSchemeId ||
+              editorStore.activeScheme !== scheme
+            ) {
+              return
+            }
+
             isTransformDragging.value = true
-            itemStartWorldMatrices.value = buildItemWorldMatricesMap(
-              scheme,
-              scheme.selectedItemIds.value
-            )
+            itemStartWorldMatrices.value = buildItemWorldMatricesMap(scheme.selectedItemIds.value)
             // 复制后选择 ID 已改变，吸附会话必须以副本为移动对象、原件为静态目标。
             snapEngine.prepareCollisionData(scheme, itemStartWorldMatrices.value)
           }
@@ -802,7 +988,7 @@ export function useThreeTransformGizmo(
     const newWorldMatrices = calculateCurrentTransforms()
     if (!newWorldMatrices) return
 
-    if (editorStore.gizmoMode === 'translate') {
+    if (activeGizmoMode === 'translate') {
       previewTranslation(newWorldMatrices)
       return
     }
@@ -815,32 +1001,89 @@ export function useThreeTransformGizmo(
     slidePathBridge?.updateItemWorldMatrices(newWorldMatrices)
   }
 
+  function scheduleChangeCooldown() {
+    changeRafId = requestAnimationFrame(() => {
+      changeRafId = null
+      if (!hasQueuedChange) return
+      const nextEvent = queuedChangeEvent
+      hasQueuedChange = false
+      queuedChangeEvent = undefined
+      if (isTransformDragging.value) {
+        // Re-arm cooldown before running so pointermove bursts in this frame defer to the next frame.
+        scheduleChangeCooldown()
+        void applyGizmoChange(nextEvent)
+      }
+    })
+  }
+
+  function handleGizmoChange(event?: any): Promise<void> | void {
+    if (!isTransformDragging.value) return
+    if (typeof requestAnimationFrame !== 'function') {
+      return applyGizmoChange(event)
+    }
+    if (changeRafId !== null) {
+      hasQueuedChange = true
+      queuedChangeEvent = event
+      return
+    }
+    scheduleChangeCooldown()
+    return applyGizmoChange(event)
+  }
+
   function handleGizmoMouseUp() {
-    if (cachedSlidePathPoint) {
+    if (!isDragSessionActive) {
+      cancelQueuedChange()
+      return
+    }
+    if (!isTransformDragging.value) {
+      endTransform()
+      return
+    }
+    const pendingSlidePathDrag = cachedSlidePathPoint.value
+    if (pendingSlidePathDrag && !isActiveSplineDragValid(pendingSlidePathDrag)) {
+      cancelTransform()
+      return
+    }
+    if (hasQueuedChange) {
+      const nextEvent = queuedChangeEvent
+      cancelQueuedChange()
+      void applyGizmoChange(nextEvent)
+    } else {
+      cancelQueuedChange()
+    }
+    const activeSlidePathDrag = cachedSlidePathPoint.value
+    if (activeSlidePathDrag) {
+      if (!isActiveSplineDragValid(activeSlidePathDrag)) {
+        cancelTransform()
+        return
+      }
       // 无实际移动则直接结束，不记录 transaction
       if (!hasStartedTransform.value) {
         endTransform()
         return
       }
 
+      // 先清除拖拽缓存，避免本次提交触发 sync watcher 误判为外部撤销而调用 cancelTransform
+      cachedSlidePathPoint.value = null
+
       const pivot = pivotRef.value
       if (pivot) {
         pivot.updateMatrixWorld(true)
         const worldPoint = new Vector3().setFromMatrixPosition(pivot.matrixWorld)
         slidePathBridge?.previewPoint(
-          cachedSlidePathPoint.itemId,
-          cachedSlidePathPoint.pointIndex,
+          activeSlidePathDrag.itemId,
+          activeSlidePathDrag.pointIndex,
           worldPoint
         )
 
         const scheme = editorStore.activeScheme
-        if (scheme && editorStore.isItemEditable(cachedSlidePathPoint.itemId)) {
+        if (scheme && editorStore.isItemEditable(activeSlidePathDrag.itemId)) {
           const targetIndex = scheme.items.value.findIndex(
-            (item) => item.internalId === cachedSlidePathPoint!.itemId
+            (item) => item.internalId === activeSlidePathDrag.itemId
           )
           const currentItem = targetIndex === -1 ? null : scheme.items.value[targetIndex]!
           const nextItem = currentItem
-            ? withSlidePathWorldPoint(currentItem, cachedSlidePathPoint.pointIndex, worldPoint)
+            ? withSlidePathWorldPoint(currentItem, activeSlidePathDrag.pointIndex, worldPoint)
             : null
 
           // 取整后节点坐标未变化时跳过提交，避免产生空撤销事务
@@ -860,7 +1103,7 @@ export function useThreeTransformGizmo(
       return
     }
 
-    if (editorStore.gizmoMode === 'scale' && lastScalePreviewItems.value) {
+    if (activeGizmoMode === 'scale' && lastScalePreviewItems.value) {
       // 第一步：比较起始快照和最终预览，拖回原位时不产生空的撤销事务。
       const previewItems = lastScalePreviewItems.value
       const startItemsMap = new Map(scaleStartItems.value.map((item) => [item.internalId, item]))
@@ -914,7 +1157,7 @@ export function useThreeTransformGizmo(
     let newWorldMatrices: Map<string, Matrix4> | null = null
     if (isRotateMode.value && lastRotationMatrices.value) {
       newWorldMatrices = lastRotationMatrices.value
-    } else if (editorStore.gizmoMode === 'translate') {
+    } else if (activeGizmoMode === 'translate') {
       newWorldMatrices = lastTranslateMatrices.value
     } else {
       newWorldMatrices = calculateCurrentTransforms()
@@ -927,7 +1170,7 @@ export function useThreeTransformGizmo(
 
       const updates: Parameters<typeof commitBatchedTransform>[0] = []
       for (const [id, worldMatrix] of newWorldMatrices.entries()) {
-        if (editorStore.gizmoMode === 'translate') {
+        if (activeGizmoMode === 'translate') {
           // 平移只提交位置，避免矩阵分解改写未变化的旋转；拖回起点不产生空事务。
           const position = matrixTransform.worldPositionToData(
             new Vector3().setFromMatrixPosition(worldMatrix)
@@ -955,32 +1198,14 @@ export function useThreeTransformGizmo(
     endTransform()
   }
 
-  function buildItemWorldMatricesMap(scheme: any, selectedIds: Set<string>): Map<string, Matrix4> {
-    const map = new Map<string, Matrix4>()
-    const itemMap = new Map<string, AppItem>()
-
-    scheme.items.value.forEach((item: AppItem) => {
-      if (selectedIds.has(item.internalId)) {
-        itemMap.set(item.internalId, item)
-      }
-    })
-
+  function buildItemWorldMatricesMap(selectedIds: Set<string>): Map<string, Matrix4> {
+    const itemsMap = editorStore.itemsMap
+    const items: AppItem[] = []
     for (const id of selectedIds) {
-      const item = itemMap.get(id)
-      if (item) {
-        const currentMode = settingsStore.settings.threeDisplayMode
-        const modelConfig = gameDataStore.getFurnitureModelConfig(item.gameId)
-        const hasValidModel = modelConfig && modelConfig.meshes && modelConfig.meshes.length > 0
-        const useModelScale = !!(currentMode === 'model' && hasValidModel)
-        const furnitureSize = useModelScale
-          ? undefined
-          : (gameDataStore.getFurnitureSize(item.gameId) ?? undefined)
-        const matrix = matrixTransform.buildWorldMatrixFromItem(item, useModelScale, furnitureSize)
-        map.set(id, matrix)
-      }
+      const item = itemsMap.get(id)
+      if (item) items.push(item)
     }
-
-    return map
+    return buildWorldMatricesFromItems(items)
   }
 
   function buildWorldMatricesFromItems(items: AppItem[]): Map<string, Matrix4> {
@@ -1005,8 +1230,15 @@ export function useThreeTransformGizmo(
   }
 
   onUnmounted(() => {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('blur', handleWindowDragInterrupt)
+      window.removeEventListener('pointercancel', handleWindowDragInterrupt)
+    }
+    if (isDragSessionActive || isTransformDragging.value) {
+      endTransform()
+    }
     touchTranslateController.cleanup()
-    snapEngine.clearCollisionData()
+    snapEngine.dispose()
   })
 
   return {

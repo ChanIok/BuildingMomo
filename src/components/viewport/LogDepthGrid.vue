@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { markRaw, onBeforeUnmount, ref, watch, watchEffect } from 'vue'
-import { useLoop } from '@tresjs/core'
 import {
   Color,
   DoubleSide,
@@ -8,6 +7,7 @@ import {
   Plane,
   ShaderMaterial,
   Vector3,
+  type Camera,
   type ColorRepresentation,
   type Side,
 } from 'three'
@@ -202,22 +202,45 @@ watch(
   { immediate: true }
 )
 
-const { onBeforeRender } = useLoop()
-onBeforeRender(({ camera }) => {
-  const mesh = getMeshInstance(meshRef.value)
-  const activeCamera = camera.value
-  if (!mesh || !activeCamera) return
+let attachedMesh: Mesh | null = null
+let prevMeshOnBeforeRender: Mesh['onBeforeRender'] | null = null
 
+function syncGridCameraUniforms(mesh: Mesh, activeCamera: Camera) {
   plane.setFromNormalAndCoplanarPoint(upVector, zeroVector).applyMatrix4(mesh.matrixWorld)
   plane.projectPoint(activeCamera.position, scratchProjectedCamera)
   scratchPlanePosition.set(0, 0, 0).applyMatrix4(mesh.matrixWorld)
 
-  const uniforms = material.uniforms
-  uniforms.worldCamProjPosition.value.copy(scratchProjectedCamera)
-  uniforms.worldPlanePosition.value.copy(scratchPlanePosition)
-})
+  const nextUniforms = material.uniforms
+  nextUniforms.worldCamProjPosition.value.copy(scratchProjectedCamera)
+  nextUniforms.worldPlanePosition.value.copy(scratchPlanePosition)
+}
+
+function detachMeshHook() {
+  if (attachedMesh && prevMeshOnBeforeRender) {
+    attachedMesh.onBeforeRender = prevMeshOnBeforeRender
+  }
+  attachedMesh = null
+  prevMeshOnBeforeRender = null
+}
+
+watch(
+  meshRef,
+  (raw) => {
+    const mesh = getMeshInstance(raw)
+    if (mesh === attachedMesh) return
+    detachMeshHook()
+    if (!mesh) return
+    attachedMesh = mesh
+    prevMeshOnBeforeRender = mesh.onBeforeRender
+    mesh.onBeforeRender = (_renderer, _scene, activeCamera) => {
+      syncGridCameraUniforms(mesh, activeCamera)
+    }
+  },
+  { immediate: true, flush: 'post' }
+)
 
 onBeforeUnmount(() => {
+  detachMeshHook()
   material.dispose()
 })
 </script>

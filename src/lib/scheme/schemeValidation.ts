@@ -18,6 +18,28 @@ export interface FurnitureValidationConstraint {
   colorSchemes: number[]
 }
 
+export interface SchemeValidationConfig {
+  enableDuplicateDetection: boolean
+  enableLimitDetection: boolean
+}
+
+export interface SchemeValidationOptions {
+  buildableAreas?: Record<string, number[][]> | null
+  furnitureConstraints?: ReadonlyMap<string, FurnitureValidationConstraint> | null
+  schemeFilePath?: string
+  checkGroupSize?: boolean
+  checkRotation?: boolean
+}
+
+const DEFAULT_SCALE = { X: 1, Y: 1, Z: 1 } as const
+
+function getDuplicateItemKey(item: AppItem): string {
+  // AppItem 旋转：x=Roll, y=Pitch, z=Yaw
+  const rot = item.rotation
+  const scale = item.extra?.Scale ?? DEFAULT_SCALE
+  return `${item.gameId},${item.x},${item.y},${item.z},${rot.y},${rot.z},${rot.x},${scale.X},${scale.Y},${scale.Z}`
+}
+
 export function isWorldBuildFilePath(filePath?: string): boolean {
   return typeof filePath === 'string' && filePath.startsWith('WORLDBUILD_')
 }
@@ -94,11 +116,7 @@ export function detectDuplicateItems(items: readonly AppItem[]): string[][] {
   const itemMap = new Map<string, string[]>()
 
   for (const item of items) {
-    // AppItem 旋转：x=Roll, y=Pitch, z=Yaw
-    const rot = item.rotation
-    const scale = item.extra?.Scale ?? { X: 1, Y: 1, Z: 1 }
-
-    const key = `${item.gameId},${item.x},${item.y},${item.z},${rot.y},${rot.z},${rot.x},${scale.X},${scale.Y},${scale.Z}`
+    const key = getDuplicateItemKey(item)
 
     let list = itemMap.get(key)
     if (!list) {
@@ -180,7 +198,7 @@ export function checkSchemeLimits(
 
       // 与编辑、导出共用 float32 舍入后的合法区间。
       if (constraints.scaleRange) {
-        const scale = item.extra?.Scale ?? { X: 1, Y: 1, Z: 1 }
+        const scale = item.extra?.Scale ?? DEFAULT_SCALE
         const [min, max] = getSafeScaleRange(constraints.scaleRange)
 
         if ([scale.X, scale.Y, scale.Z].some((value) => value < min || value > max)) {
@@ -209,14 +227,8 @@ export function checkSchemeLimits(
 
 export function validateSchemeItems(
   items: readonly AppItem[],
-  config: { enableDuplicateDetection: boolean; enableLimitDetection: boolean },
-  options: {
-    buildableAreas?: Record<string, number[][]> | null
-    furnitureConstraints?: ReadonlyMap<string, FurnitureValidationConstraint> | null
-    schemeFilePath?: string
-    checkGroupSize?: boolean
-    checkRotation?: boolean
-  } = {}
+  config: SchemeValidationConfig,
+  options: SchemeValidationOptions = {}
 ): ValidationResult {
   return {
     duplicateGroups: config.enableDuplicateDetection ? detectDuplicateItems(items) : [],
@@ -229,5 +241,364 @@ export function validateSchemeItems(
           checkRotation: options.checkRotation,
         })
       : emptyLimitIssues(),
+  }
+}
+
+/**
+ * 增量方案校验器：在全量初始化后，支持 O(|patch|) 应用增删改补丁并产出与 validateSchemeItems 等价的结果。
+ */
+export class IncrementalSchemeValidator {
+  private readonly enableDuplicateDetection: boolean
+  private readonly enableLimitDetection: boolean
+  private readonly skipCoordinateChecks: boolean
+  private readonly checkGroupSize: boolean
+  private readonly checkRotation: boolean
+  private readonly polygons: readonly number[][][]
+  private readonly furnitureConstraints: ReadonlyMap<string, FurnitureValidationConstraint> | null
+  private readonly safeScaleRanges = new Map<string, [number, number]>()
+
+  private readonly dupKeyById = new Map<string, string>()
+  private readonly dupBuckets = new Map<string, Set<string>>()
+  private readonly multiDupKeys = new Set<string>()
+  private readonly itemOrderById = new Map<string, number>()
+  private nextOrderSeq = 0
+
+  private readonly groupIdById = new Map<string, number>()
+  private readonly groupCounts = new Map<number, number>()
+  private readonly oversizedGroupSet = new Set<number>()
+
+  private readonly outOfBoundsSet = new Set<string>()
+  private readonly invalidScaleSet = new Set<string>()
+  private readonly invalidRotationSet = new Set<string>()
+  private readonly invalidColorSet = new Set<string>()
+  private readonly conflictingColorSet = new Set<string>()
+  private revision = 0
+
+  constructor(config: SchemeValidationConfig, options: SchemeValidationOptions = {}) {
+    this.enableDuplicateDetection = config.enableDuplicateDetection
+    this.enableLimitDetection = config.enableLimitDetection
+    this.skipCoordinateChecks = isWorldBuildFilePath(options.schemeFilePath)
+    this.checkGroupSize = options.checkGroupSize ?? true
+    this.checkRotation = options.checkRotation ?? true
+    this.polygons = options.buildableAreas ? Object.values(options.buildableAreas) : []
+    this.furnitureConstraints = options.furnitureConstraints ?? null
+  }
+
+  getRevision(): number {
+    return this.revision
+  }
+
+  reset(items: readonly AppItem[]): void {
+    this.dupKeyById.clear()
+    this.dupBuckets.clear()
+    this.multiDupKeys.clear()
+    this.itemOrderById.clear()
+    this.nextOrderSeq = 0
+    this.groupIdById.clear()
+    this.groupCounts.clear()
+    this.oversizedGroupSet.clear()
+    this.outOfBoundsSet.clear()
+    this.invalidScaleSet.clear()
+    this.invalidRotationSet.clear()
+    this.invalidColorSet.clear()
+    this.conflictingColorSet.clear()
+    this.revision += 1
+
+    if (!this.enableDuplicateDetection && !this.enableLimitDetection) return
+
+    for (let i = 0, len = items.length; i < len; i++) {
+      this.addFreshItem(items[i]!, i)
+    }
+    this.nextOrderSeq = items.length
+  }
+
+  applyPatch(upserts: readonly AppItem[], removals: readonly string[]): void {
+    if (!this.enableDuplicateDetection && !this.enableLimitDetection) return
+
+    let changed = false
+    let removedKnownItem = false
+
+    for (let i = 0, len = removals.length; i < len; i++) {
+      const removed = this.removeItem(removals[i]!)
+      if (removed.changed) changed = true
+      if (removed.existed) removedKnownItem = true
+    }
+
+    // 删除家具可能改变后续重排或再追加家具在 duplicateGroups 中的相对顺序。
+    if (this.enableDuplicateDetection && removedKnownItem && this.multiDupKeys.size > 0) {
+      changed = true
+    }
+
+    for (let i = 0, len = upserts.length; i < len; i++) {
+      if (this.upsertItem(upserts[i]!)) changed = true
+    }
+
+    if (changed) {
+      this.revision += 1
+    }
+  }
+
+  getResult(itemOrder?: ReadonlyMap<string, number>): ValidationResult {
+    const order = itemOrder ?? this.itemOrderById
+    const duplicateGroups = this.enableDuplicateDetection
+      ? Array.from(this.multiDupKeys, (key) => {
+          const ids = Array.from(this.dupBuckets.get(key)!)
+          if (ids.length > 1) {
+            ids.sort((a, b) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity))
+          }
+          return ids
+        }).sort((a, b) => (order.get(a[0]!) ?? Infinity) - (order.get(b[0]!) ?? Infinity))
+      : []
+
+    if (!this.enableLimitDetection) {
+      return { duplicateGroups, limitIssues: emptyLimitIssues() }
+    }
+
+    return {
+      duplicateGroups,
+      limitIssues: {
+        outOfBoundsItemIds: Array.from(this.outOfBoundsSet),
+        oversizedGroups: Array.from(this.oversizedGroupSet),
+        invalidScaleItemIds: Array.from(this.invalidScaleSet),
+        invalidRotationItemIds: Array.from(this.invalidRotationSet),
+        invalidColorItemIds: Array.from(this.invalidColorSet),
+        conflictingColorItemIds: Array.from(this.conflictingColorSet),
+      },
+    }
+  }
+
+  private addFreshItem(item: AppItem, orderIndex: number): void {
+    const id = item.internalId
+
+    if (this.enableDuplicateDetection) {
+      this.itemOrderById.set(id, orderIndex)
+      this.addDuplicateEntry(id, getDuplicateItemKey(item))
+    }
+
+    if (!this.enableLimitDetection) return
+
+    if (this.checkGroupSize && item.groupId > 0) {
+      this.incrementGroup(id, item.groupId)
+    }
+
+    if (this.isItemOutOfBounds(item)) {
+      this.outOfBoundsSet.add(id)
+    }
+
+    this.evaluateConstraints(item, false)
+  }
+
+  private upsertItem(item: AppItem): boolean {
+    const id = item.internalId
+    let changed = false
+
+    if (this.enableDuplicateDetection) {
+      if (!this.itemOrderById.has(id)) {
+        this.itemOrderById.set(id, this.nextOrderSeq++)
+      }
+
+      const nextKey = getDuplicateItemKey(item)
+      const prevKey = this.dupKeyById.get(id)
+      if (prevKey !== nextKey) {
+        if (prevKey !== undefined && this.removeDuplicateEntry(id, prevKey)) {
+          changed = true
+        }
+        if (this.addDuplicateEntry(id, nextKey)) {
+          changed = true
+        }
+      }
+    }
+
+    if (!this.enableLimitDetection) return changed
+
+    if (this.checkGroupSize) {
+      const prevGid = this.groupIdById.get(id) ?? 0
+      const nextGid = item.groupId > 0 ? item.groupId : 0
+      if (prevGid !== nextGid) {
+        if (prevGid > 0 && this.decrementGroup(id, prevGid)) changed = true
+        if (nextGid > 0 && this.incrementGroup(id, nextGid)) changed = true
+      }
+    }
+
+    if (this.setFlag(this.outOfBoundsSet, id, this.isItemOutOfBounds(item))) {
+      changed = true
+    }
+
+    if (this.evaluateConstraints(item, true)) {
+      changed = true
+    }
+
+    return changed
+  }
+
+  private removeItem(id: string): { changed: boolean; existed: boolean } {
+    let changed = false
+    const existed = this.itemOrderById.has(id)
+
+    if (this.enableDuplicateDetection) {
+      this.itemOrderById.delete(id)
+      const prevKey = this.dupKeyById.get(id)
+      if (prevKey !== undefined && this.removeDuplicateEntry(id, prevKey)) {
+        changed = true
+      }
+    }
+
+    if (!this.enableLimitDetection) return { changed, existed }
+
+    if (this.checkGroupSize) {
+      const prevGid = this.groupIdById.get(id)
+      if (prevGid !== undefined && this.decrementGroup(id, prevGid)) {
+        changed = true
+      }
+    }
+
+    if (this.outOfBoundsSet.delete(id)) changed = true
+    if (this.invalidScaleSet.delete(id)) changed = true
+    if (this.invalidRotationSet.delete(id)) changed = true
+    if (this.invalidColorSet.delete(id)) changed = true
+    if (this.conflictingColorSet.delete(id)) changed = true
+
+    return { changed, existed }
+  }
+
+  private addDuplicateEntry(id: string, key: string): boolean {
+    this.dupKeyById.set(id, key)
+    let bucket = this.dupBuckets.get(key)
+    if (!bucket) {
+      bucket = new Set()
+      this.dupBuckets.set(key, bucket)
+    }
+    bucket.add(id)
+    if (bucket.size > 1) {
+      this.multiDupKeys.add(key)
+      return true
+    }
+    return false
+  }
+
+  private removeDuplicateEntry(id: string, key: string): boolean {
+    this.dupKeyById.delete(id)
+    const bucket = this.dupBuckets.get(key)
+    if (!bucket) return false
+    const wasMulti = bucket.size > 1
+    bucket.delete(id)
+    if (bucket.size <= 1) {
+      this.multiDupKeys.delete(key)
+    }
+    if (bucket.size === 0) {
+      this.dupBuckets.delete(key)
+    }
+    return wasMulti
+  }
+
+  private incrementGroup(id: string, gid: number): boolean {
+    this.groupIdById.set(id, gid)
+    const nextCount = (this.groupCounts.get(gid) ?? 0) + 1
+    this.groupCounts.set(gid, nextCount)
+    if (nextCount > MAX_GROUP_SIZE) {
+      this.oversizedGroupSet.add(gid)
+      return true
+    }
+    return false
+  }
+
+  private decrementGroup(id: string, gid: number): boolean {
+    this.groupIdById.delete(id)
+    const count = this.groupCounts.get(gid)
+    if (count === undefined) return false
+    const wasOversized = count > MAX_GROUP_SIZE
+    const nextCount = count - 1
+    if (nextCount <= MAX_GROUP_SIZE) {
+      this.oversizedGroupSet.delete(gid)
+    }
+    if (nextCount <= 0) {
+      this.groupCounts.delete(gid)
+    } else {
+      this.groupCounts.set(gid, nextCount)
+    }
+    return wasOversized
+  }
+
+  private setFlag(set: Set<string>, id: string, active: boolean): boolean {
+    if (active) {
+      if (set.has(id)) return false
+      set.add(id)
+      return true
+    }
+    return set.delete(id)
+  }
+
+  private isItemOutOfBounds(item: AppItem): boolean {
+    if (this.skipCoordinateChecks) return false
+    if (item.z < BUILD_Z_RANGE.min || item.z > BUILD_Z_RANGE.max) return true
+    if (this.polygons.length === 0) return false
+    const point = { x: item.x, y: item.y }
+    return !this.polygons.some((polygon) => isPointInPolygon2D(point, polygon))
+  }
+
+  private getCachedSafeScaleRange(
+    gameIdKey: string,
+    scaleRange: [number, number]
+  ): [number, number] {
+    let cached = this.safeScaleRanges.get(gameIdKey)
+    if (!cached) {
+      cached = getSafeScaleRange(scaleRange)
+      this.safeScaleRanges.set(gameIdKey, cached)
+    }
+    return cached
+  }
+
+  private evaluateConstraints(item: AppItem, clearExisting: boolean): boolean {
+    const id = item.internalId
+    let invalidColor = false
+    let conflictingColor = false
+    let invalidScale = false
+    let invalidRotation = false
+
+    if (this.furnitureConstraints) {
+      const gameIdKey = item.gameId.toString()
+      const constraints = this.furnitureConstraints.get(gameIdKey)
+      if (constraints) {
+        const colors = checkFurnitureColors(item.extra?.ColorMap, constraints.colorSchemes)
+        invalidColor = colors.invalidColor
+        conflictingColor = colors.conflictingColor
+
+        if (constraints.scaleRange) {
+          const scale = item.extra?.Scale ?? DEFAULT_SCALE
+          const [min, max] = this.getCachedSafeScaleRange(gameIdKey, constraints.scaleRange)
+          invalidScale =
+            scale.X < min ||
+            scale.X > max ||
+            scale.Y < min ||
+            scale.Y > max ||
+            scale.Z < min ||
+            scale.Z > max
+        }
+
+        if (this.checkRotation && constraints.rotationAllowed) {
+          const rot = item.rotation
+          const allowed = constraints.rotationAllowed
+          invalidRotation =
+            (!allowed.x && Math.abs(rot.x) > ROTATION_LIMIT_EPSILON) ||
+            (!allowed.y && Math.abs(rot.y) > ROTATION_LIMIT_EPSILON) ||
+            (!allowed.z && Math.abs(rot.z) > ROTATION_LIMIT_EPSILON)
+        }
+      }
+    }
+
+    if (!clearExisting) {
+      if (invalidColor) this.invalidColorSet.add(id)
+      if (conflictingColor) this.conflictingColorSet.add(id)
+      if (invalidScale) this.invalidScaleSet.add(id)
+      if (invalidRotation) this.invalidRotationSet.add(id)
+      return invalidColor || conflictingColor || invalidScale || invalidRotation
+    }
+
+    let changed = false
+    if (this.setFlag(this.invalidColorSet, id, invalidColor)) changed = true
+    if (this.setFlag(this.conflictingColorSet, id, conflictingColor)) changed = true
+    if (this.setFlag(this.invalidScaleSet, id, invalidScale)) changed = true
+    if (this.setFlag(this.invalidRotationSet, id, invalidRotation)) changed = true
+    return changed
   }
 }

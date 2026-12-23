@@ -69,24 +69,30 @@ async function downloadFile(url, dest, retries = 3) {
 
 async function main() {
   try {
-    console.log('Fetching furniture data...')
-
-    // Fetch JSON data with retry mechanism
-    const jsonData = await retryWithBackoff(
-      async () => {
-        const dataResponse = await fetch(DATA_URL)
-        if (!dataResponse.ok)
-          throw new Error(`HTTP ${dataResponse.status} ${dataResponse.statusText}`)
-        return await dataResponse.json()
-      },
-      3,
-      [3000, 6000, 10000],
-      'Fetching JSON data'
-    )
-
     const dataDest = path.join(DATA_DIR, 'building-momo-furniture.json')
-    fs.writeFileSync(dataDest, JSON.stringify(jsonData, null, 2))
-    console.log(`✅ Data saved to ${dataDest}`)
+    let jsonData
+    if (fs.existsSync(dataDest) && fs.lstatSync(dataDest).isSymbolicLink()) {
+      jsonData = JSON.parse(fs.readFileSync(dataDest, 'utf8'))
+      console.log(`✅ Using linked local furniture data from ${fs.realpathSync(dataDest)}`)
+    } else {
+      console.log('Fetching furniture data...')
+
+      // Fetch JSON data with retry mechanism
+      jsonData = await retryWithBackoff(
+        async () => {
+          const dataResponse = await fetch(DATA_URL)
+          if (!dataResponse.ok)
+            throw new Error(`HTTP ${dataResponse.status} ${dataResponse.statusText}`)
+          return await dataResponse.json()
+        },
+        3,
+        [3000, 6000, 10000],
+        'Fetching JSON data'
+      )
+
+      fs.writeFileSync(dataDest, JSON.stringify(jsonData, null, 2))
+      console.log(`✅ Data saved to ${dataDest}`)
+    }
 
     // Fetch Buildable Area Data
     console.log('Fetching buildable area data...')
@@ -96,7 +102,7 @@ async function main() {
     )
 
     // Extract icon IDs
-    // Structure: { v, c, d: [[id, [name_zh, name_en, icon_id, dim, scale, rot, category_id, colors, combination, combination_colors]] ...] }
+    // Structure: { v, c, d: [[id, [name_zh, name_en, icon_id, dim, scale, rot, category_id, colors, combination, combination_colors, load, local_load]] ...] }
     const items = jsonData.d || []
     const iconIds = new Set()
 

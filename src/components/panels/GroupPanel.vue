@@ -731,11 +731,8 @@ watch(
   async () => {
     if (!uiStore.groupPanelOpen || store.selectionVersion === panelSelectionVersion) return
     dismissMenu()
-    const selected = [...groups.value, ...(ungrouped.value ? [ungrouped.value] : [])].filter(
-      (group) => group.selectedCount > 0
-    )
-    if (selected.length !== 1) return
-    const id = selected[0]!.id
+    if (store.selectedCountByGroup.size !== 1) return
+    const id = store.selectedCountByGroup.keys().next().value!
     // 折叠分支只定位到最近可见的祖先，画布选择不自动展开集合。
     if (!visibleEntryForGroup(id)) return
     if (store.activeScheme) {
@@ -770,8 +767,8 @@ watch(
       @pointerdown.capture="dismissOnPointer"
       @keydown.esc.stop.prevent="close"
     >
-      <header class="flex h-10 shrink-0 items-center gap-1.5 px-2">
-        <h2 class="text-sm">{{ t('groups.title') }}</h2>
+      <header class="flex h-10 shrink-0 items-center gap-1.5 px-3">
+        <h2 class="text-sm font-medium text-foreground">{{ t('groups.title') }}</h2>
         <span class="text-xs text-muted-foreground tabular-nums">{{ groups.length }}</span>
         <div class="ml-auto flex">
           <Tooltip :delay-duration="300">
@@ -839,21 +836,14 @@ watch(
             @click="collapseAll"
             ><ListChevronsDownUp class="h-4 w-4"
           /></Button>
-          <Tooltip :delay-duration="300">
-            <TooltipTrigger as-child>
-              <Button
-                variant="ghost"
-                size="icon"
-                class="h-7 w-7"
-                :aria-label="t('groups.close')"
-                @click="close"
-                ><X class="h-4 w-4"
-              /></Button>
-            </TooltipTrigger>
-            <TooltipContent side="bottom" class="text-xs" :side-offset="-8">{{
-              t('groups.close')
-            }}</TooltipContent>
-          </Tooltip>
+          <Button
+            variant="ghost"
+            size="icon"
+            class="-mr-1 size-7 shrink-0 text-muted-foreground hover:text-foreground"
+            :aria-label="t('groups.close')"
+            @click="close"
+            ><X class="size-4"
+          /></Button>
         </div>
       </header>
 

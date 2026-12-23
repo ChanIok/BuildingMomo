@@ -42,7 +42,7 @@ function getUploadConfig() {
 
 // 这些文件会让客户端引用新资源，必须等资源上传成功后再发布。
 const ENTRY_FILES = [
-  'assets/furniture-v2/manifest.json',
+  'assets/furniture-v3/manifest.json',
   'assets/data/building-momo-furniture.json',
   'assets/data/home-buildable-area.json',
   'manifest.webmanifest',

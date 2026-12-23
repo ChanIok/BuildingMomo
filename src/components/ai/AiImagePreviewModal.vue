@@ -236,9 +236,10 @@ function onMouseUp() {
 
 function saveImage() {
   if (!currentBlob.value || !displayedImage.value) return
+  const extension = currentBlob.value.type.split('/')[1]
   downloadBlob(
     currentBlob.value,
-    `momo-ai-preview-${displayedImage.value.id.replace(/[:.]/g, '-')}.png`
+    `momo-ai-preview-${displayedImage.value.id.replace(/[:.]/g, '-')}.${extension}`
   )
 }
 
