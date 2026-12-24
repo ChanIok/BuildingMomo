@@ -307,8 +307,8 @@ function applyPatch(item: AppItem, patch: SceneItemPatch, furniture: FurnitureIt
     ? matrixTransform.visualRotationToData(patch.rotation)
     : item.rotation
   const currentScale = item.extra.Scale ?? { X: 1, Y: 1, Z: 1 }
-  const scale = patch.scale ? visualScaleToDataScale(patch.scale) : currentScale
   const gameId = patch.gameId ?? item.gameId
+  const scale = patch.scale ? visualScaleToDataScale(patch.scale, gameId) : currentScale
   const groupId = patch.groupId ?? item.groupId
   const currentColors = decodeColorMapToRecord(item.extra.ColorMap)
   const colorPatchEffective =
@@ -411,7 +411,7 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
   function validateItem(item: AppItem) {
     furnitureRule(item.gameId)
     if (!enforceLimits()) return
-    validateScale(item.gameId, dataScaleToVisualScale(item.extra.Scale), rules)
+    validateScale(item.gameId, dataScaleToVisualScale(item.extra.Scale, item.gameId), rules)
   }
 
   function worldDeltaToData(delta: AnalysisVector3) {
@@ -562,7 +562,7 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
               rotation: spec.rotation
                 ? matrixTransform.visualRotationToData(spec.rotation)
                 : undefined,
-              scale: spec.scale ? visualScaleToDataScale(spec.scale) : undefined,
+              scale: spec.scale ? visualScaleToDataScale(spec.scale, spec.gameId) : undefined,
               groupId: spec.groupId,
               colorMap:
                 spec.colors !== undefined
@@ -651,7 +651,11 @@ export function useEditorSceneEdit(rules: SceneEditRules) {
         if (furniture.combination?.length && patch.gameId !== undefined)
           invalidInput(`Cannot edit an item into combination furniture ${gameId}; place it instead`)
         if (enforceLimits()) {
-          validateScale(gameId, patch.scale ?? dataScaleToVisualScale(current.extra.Scale), rules)
+          validateScale(
+            gameId,
+            patch.scale ?? dataScaleToVisualScale(current.extra.Scale, gameId),
+            rules
+          )
         }
         if (
           patch.colors !== undefined &&

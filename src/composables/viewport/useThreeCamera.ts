@@ -242,13 +242,13 @@ export function useThreeCamera(
       currentMode: settingsStore.settings.threeDisplayMode,
       getFurnitureSize: (gameId) => gameDataStore.getFurnitureSize(gameId),
       getModelConfig: (gameId) => gameDataStore.getFurnitureModelConfig(gameId),
-      getModelBoundingBox: (gameId) => {
+      getModelBoundingBox: (gameId, instanceId) => {
         const modelConfig = gameDataStore.getFurnitureModelConfig(gameId)
         if (!modelConfig || modelConfig.meshes.length === 0) {
           return null
         }
         modelManager ??= getThreeModelManager()
-        return modelManager.getModelBoundingBox(gameId)
+        return modelManager.getModelBoundingBox(gameId, instanceId)
       },
     }
   }

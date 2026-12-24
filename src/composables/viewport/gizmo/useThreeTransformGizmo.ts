@@ -17,11 +17,8 @@ import { useClipboard } from '@/composables/editor/useClipboard'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
-import {
-  applyScaleRenderCompensationToWorldMatrix,
-  hasScaleRenderCompensation,
-  resolveDisplayGeometryInfo,
-} from '@/lib/transform/scaleRenderCompensation'
+import { getScalePivot } from '@/lib/transform/furnitureScale'
+import { applyModelRootOffset, usesModelOrigin } from '@/lib/transform/scaleRenderCompensation'
 import {
   areSlidePathPointsEqual,
   getSlidePathPoints,
@@ -39,10 +36,11 @@ import {
   createGizmoTouchTranslateController,
   type PatchedTransformControls,
 } from './gizmoTouchTranslate'
-import { getThreeModelManager } from '@/composables/renderer/useThreeModelManager'
 import {
   constrainSelectionScaleFactors,
+  getSelectionScaleWeights,
   scaleItemsAroundPivot,
+  type ScaleWeights,
   type SelectionScaleAxis,
 } from '@/lib/transform/selectionScaleTransform'
 
@@ -117,6 +115,7 @@ export function useThreeTransformGizmo(
   const lastTranslateMatrices = shallowRef<Map<string, Matrix4> | null>(null)
   // 缩放拖拽始终基于 mouseDown 时的数据快照计算，避免逐帧累乘产生精度漂移。
   const scaleStartItems = shallowRef<AppItem[]>([])
+  let scaleWeights: ScaleWeights[] = []
   // 保存最后一次合法预览，mouseUp 时直接提交同一份结果，保证预览与落盘一致。
   const lastScalePreviewItems = shallowRef<AppItem[] | null>(null)
   // Pivot 的起始缩放用于把 TransformControls 的绝对 scale 还原为本次相对倍率。
@@ -136,7 +135,7 @@ export function useThreeTransformGizmo(
   let rotateHasBasisRotation = false
   let rotateTangentRadius = 1
   let lastAppliedRotateAngle: number | null = null
-  let selectionHasScaleCompensation = false
+  const offsetItems: AppItem[] = []
   let rotatePointerMoveHandler: ((evt: PointerEvent) => void) | null = null
   let rotatePointerId: number | null = null
   // 拖拽开始时记录的节点世界坐标，用于判断是否有实际移动
@@ -695,20 +694,7 @@ export function useThreeTransformGizmo(
     }
 
     if (scheme) {
-      // 第三步：保存选中物品的世界矩阵，供原有移动/旋转预览使用。
-      itemStartWorldMatrices.value = buildItemWorldMatricesMap(scheme.selectedItemIds.value)
-      // 第四步：仅在缩放模式下保存不可变物品快照，所有缩放帧都从相同起点重新计算。
-      if (activeGizmoMode === 'scale') {
-        const startItems: AppItem[] = []
-        const itemsMap = editorStore.itemsMap
-        for (const id of scheme.selectedItemIds.value) {
-          const item = itemsMap.get(id)
-          if (item) startItems.push(item)
-        }
-        scaleStartItems.value = startItems
-      } else {
-        scaleStartItems.value = []
-      }
+      captureStartMatrices(scheme.selectedItemIds.value)
       // 碰撞吸附只属于平移，缩放和旋转无需准备静态碰撞数据。
       if (activeGizmoMode === 'translate') {
         snapEngine.prepareCollisionData(scheme, itemStartWorldMatrices.value)
@@ -738,11 +724,12 @@ export function useThreeTransformGizmo(
     rotateDragMode = 'plane'
     rotateHasBasisRotation = false
     lastAppliedRotateAngle = null
-    selectionHasScaleCompensation = false
+    offsetItems.length = 0
     lastRotationMatrices.value = null
     lastTranslateMatrices.value = null
     // 清除缩放快照和预览，防止下一次拖拽复用旧选区。
     scaleStartItems.value = []
+    scaleWeights = []
     lastScalePreviewItems.value = null
     cachedSlidePathPoint.value = null
     // TransformControls 会直接改写 Pivot.scale，结束时必须恢复单位缩放。
@@ -878,59 +865,16 @@ export function useThreeTransformGizmo(
     pivot.updateMatrixWorld(true)
   }
 
-  function buildDisplayWorldMatricesMap(
-    rawWorldMatrices: Map<string, Matrix4>,
-    previewItems?: Map<string, AppItem>
-  ): Map<string, Matrix4> {
-    if (!previewItems && !selectionHasScaleCompensation) {
-      return rawWorldMatrices
+  function buildDisplayWorldMatricesMap(raw: Map<string, Matrix4>) {
+    // 平移和旋转提交仍需原始坐标，只复制实际有根偏移的矩阵。
+    if (!offsetItems.length || !usesModelOrigin(settingsStore.settings.threeDisplayMode)) return raw
+
+    const display = new Map(raw)
+    for (const item of offsetItems) {
+      const matrix = raw.get(item.internalId)
+      if (matrix) display.set(item.internalId, applyModelRootOffset(matrix.clone(), item))
     }
-
-    // Gizmo 拖拽时，画面要和“静止渲染”看到的一样，
-    // 但 mouseUp 提交仍然要写 raw matrix，所以这里单独生成一份 display matrix。
-    const displayMatrices = new Map<string, Matrix4>()
-    const currentMode = settingsStore.settings.threeDisplayMode
-    const itemsMap = previewItems ? null : editorStore.itemsMap
-    // 只有白名单物品才需要 sizeX / modelBox；懒加载避免全选大量非白名单时白跑一遍几何查询。
-    let modelManager: ReturnType<typeof getThreeModelManager> | null = null
-
-    for (const [id, worldMatrix] of rawWorldMatrices.entries()) {
-      // 缩放预览优先读取临时物品，否则补偿逻辑会错误使用 Store 中的旧 Scale。
-      const item = previewItems ? previewItems.get(id) : itemsMap!.get(id)
-      if (!item) {
-        displayMatrices.set(id, worldMatrix)
-        continue
-      }
-
-      if (!hasScaleRenderCompensation(item.gameId)) {
-        displayMatrices.set(id, worldMatrix)
-        continue
-      }
-
-      if (currentMode === 'model' && !modelManager) {
-        modelManager = getThreeModelManager()
-      }
-
-      const mgrForModelBox = modelManager
-      const geometry = resolveDisplayGeometryInfo(item, {
-        currentMode,
-        getFurnitureSize: (gameId) => gameDataStore.getFurnitureSize(gameId),
-        getModelConfig: (gameId) => gameDataStore.getFurnitureModelConfig(gameId),
-        getModelBoundingBox: mgrForModelBox
-          ? (gameId) => mgrForModelBox.getModelBoundingBox(gameId)
-          : undefined,
-      })
-
-      displayMatrices.set(
-        id,
-        applyScaleRenderCompensationToWorldMatrix(worldMatrix, item, {
-          sizeX: geometry.sizeX,
-          sizeY: geometry.sizeY,
-        })
-      )
-    }
-
-    return displayMatrices
+    return display
   }
 
   async function applyGizmoChange(event?: any, clientPointOverride?: ClientPoint | null) {
@@ -987,7 +931,8 @@ export function useThreeTransformGizmo(
         (item) =>
           settingsStore.settings.enableLimitDetection
             ? gameDataStore.getFurnitureScaleRange(item.gameId)
-            : [DEFAULT_GIZMO_MIN_SCALE, Infinity]
+            : [DEFAULT_GIZMO_MIN_SCALE, Infinity],
+        scaleWeights
       )
 
       // 第五步：把裁剪后的倍率同步回 Pivot，确保手柄位置与真实预览一致。
@@ -1002,11 +947,11 @@ export function useThreeTransformGizmo(
         scaleStartItems.value,
         scalePivotPosition,
         scalePivotQuaternion,
-        factors
+        factors,
+        scaleWeights
       )
-      // 第七步：使用临时物品构建原始矩阵和补偿矩阵，保持各显示模式预览一致。
-      const previewItemsMap = new Map(previewItems.map((item) => [item.internalId, item]))
-      const previewMatrices = buildWorldMatricesFromItems(previewItems)
+      // 第七步：缩放提交直接使用临时物品，渲染只需要一份显示矩阵。
+      const previewMatrices = buildWorldMatricesFromItems(previewItems, 'display')
       lastScalePreviewItems.value = previewItems
 
       // 第八步：只有倍率实际偏离 1 时才标记为发生过变换。
@@ -1019,10 +964,7 @@ export function useThreeTransformGizmo(
       }
 
       // 第九步：拖拽中跳过 BVH 全量重建，mouseUp 时再进行最终更新。
-      updateSelectedInstancesMatrix(
-        buildDisplayWorldMatricesMap(previewMatrices, previewItemsMap),
-        true
-      )
+      updateSelectedInstancesMatrix(previewMatrices, true)
       slidePathBridge?.updateItemWorldMatrices(previewMatrices)
       return
     }
@@ -1153,7 +1095,7 @@ export function useThreeTransformGizmo(
             }
 
             isTransformDragging.value = true
-            itemStartWorldMatrices.value = buildItemWorldMatricesMap(scheme.selectedItemIds.value)
+            captureStartMatrices(scheme.selectedItemIds.value)
             // 复制后选择 ID 已改变，吸附会话必须以副本为移动对象、原件为静态目标。
             snapEngine.prepareCollisionData(scheme, itemStartWorldMatrices.value)
           }
@@ -1325,13 +1267,8 @@ export function useThreeTransformGizmo(
       }
 
       // 第二步：用最终临时物品完成一次正式矩阵更新，确保 BVH 与画面同步。
-      const previewItemsMap = new Map(previewItems.map((item) => [item.internalId, item]))
-      const previewMatrices = buildWorldMatricesFromItems(previewItems)
-
-      updateSelectedInstancesMatrix(
-        buildDisplayWorldMatricesMap(previewMatrices, previewItemsMap),
-        false
-      )
+      const previewMatrices = buildWorldMatricesFromItems(previewItems, 'display')
+      updateSelectedInstancesMatrix(previewMatrices, false)
       slidePathBridge?.updateItemWorldMatrices(previewMatrices)
       // 第三步：一次性提交位置和 extra.Scale；整个拖拽只形成一个历史事务。
       commitBatchedTransform(
@@ -1412,38 +1349,38 @@ export function useThreeTransformGizmo(
     endTransform()
   }
 
-  function buildItemWorldMatricesMap(selectedIds: Set<string>): Map<string, Matrix4> {
+  function captureStartMatrices(selectedIds: Set<string>) {
     const itemsMap = editorStore.itemsMap
     const items: AppItem[] = []
-    let hasComp = false
+    offsetItems.length = 0
     for (const id of selectedIds) {
       const item = itemsMap.get(id)
       if (!item) continue
       items.push(item)
-      if (!hasComp && hasScaleRenderCompensation(item.gameId)) {
-        hasComp = true
-      }
+      const scale = item.extra.Scale
+      if (scale?.X !== scale?.Y && getScalePivot(item.gameId)) offsetItems.push(item)
     }
-    selectionHasScaleCompensation = hasComp
-    return buildWorldMatricesFromItems(items)
+    scaleStartItems.value = activeGizmoMode === 'scale' ? items : []
+    if (activeGizmoMode === 'scale')
+      scaleWeights = getSelectionScaleWeights(items, scalePivotQuaternion)
+    itemStartWorldMatrices.value = buildWorldMatricesFromItems(items, 'raw')
   }
 
-  function buildWorldMatricesFromItems(items: AppItem[]): Map<string, Matrix4> {
+  function buildWorldMatricesFromItems(items: AppItem[], origin: 'raw' | 'display') {
     const map = new Map<string, Matrix4>()
     const currentMode = settingsStore.settings.threeDisplayMode
+    const useOffset = origin === 'display' && usesModelOrigin(currentMode)
 
     for (const item of items) {
-      // Model 模式使用模型自身尺寸，其他模式显式传入家具基础尺寸。
-      const modelConfig = gameDataStore.getFurnitureModelConfig(item.gameId)
-      const hasValidModel = modelConfig && modelConfig.meshes && modelConfig.meshes.length > 0
-      const useModelScale = !!(currentMode === 'model' && hasValidModel)
+      const useModelScale =
+        currentMode === 'model' &&
+        !!gameDataStore.getFurnitureModelConfig(item.gameId)?.meshes?.length
       const furnitureSize = useModelScale
         ? undefined
         : (gameDataStore.getFurnitureSize(item.gameId) ?? undefined)
-      map.set(
-        item.internalId,
-        matrixTransform.buildWorldMatrixFromItem(item, useModelScale, furnitureSize)
-      )
+      const matrix = matrixTransform.buildWorldMatrixFromItem(item, useModelScale, furnitureSize)
+      if (useOffset) applyModelRootOffset(matrix, item)
+      map.set(item.internalId, matrix)
     }
 
     return map
