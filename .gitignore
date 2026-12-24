@@ -33,7 +33,6 @@ public/assets/furniture-*
 public/assets/terrain/
 # Auto-copied decoder files
 public/draco/
-functions/
 deno.lock
 scripts/manage-cloud-schemes.js
 
@@ -41,8 +40,7 @@ temp/
 
 # Cloudflare
 .wrangler/
-# Workers
-cloud-sync-worker/
+/server/pages/wrangler.jsonc
 
 # AI
 .workbuddy

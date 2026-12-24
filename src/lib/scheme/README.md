@@ -10,4 +10,4 @@
 - `colorMap.ts` / `furnitureColorValidation.ts`：染色映射克隆、重映射与合法性校验。
 - `schemeSnapshot.ts` / `schemeHistory.ts` / `cloudPresence.ts`：共享快照、磁盘历史摘要与云协同在线元数据。
 
-边界：禁止依赖 `stores/` 和 `composables/`。注意 `collectionTree.ts`、`collectionTargets.ts`、`selectionReference.ts` 被 `functions/` 与 `cloud-sync-worker/` 直接加载，三者之间的互导必须保留同目录 `.ts` 相对路径。
+边界：禁止依赖 `stores/` 和 `composables/`。修改云方案事务或分类树语义时，同步检查 Go 后端的 `server/internal/document/` 和 `server/internal/room/`。

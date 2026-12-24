@@ -119,7 +119,7 @@ UI、编辑操作 API 和高级粘贴统一使用视觉 `x/y/z`：
 - 文件、持久化与云协同：
   - `src/composables/fileOps/`（导入导出、监听、存档、磁盘历史；主入口为 `src/composables/fileOps/useFileOperations.ts`）
   - `src/composables/workspace/`（`useWorkspaceWorker.ts`、`useCloudSchemeSync.ts`）
-  - `src/workers/workspace.worker.ts`、`functions/api/cloud-schemes/`、`cloud-sync-worker/src/index.js`
+  - `src/workers/workspace.worker.ts`、`server/internal/`（Go 云协同与 SQLite）、`server/pages/functions/`（海外鉴权与转发）
 - AI 宿主：`src/composables/ai/`、`src/workers/aiScript.worker.ts`
 - 桌面桥接：`src/stores/desktopStore.ts`、`src/types/desktop.ts`、`desktop/src/desktop_bridge.cpp`；协议变更须检查两端
 - 类型与文案：`src/types/`、`src/locales/zh.ts`、`src/locales/en.ts`

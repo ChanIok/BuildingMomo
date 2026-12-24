@@ -10,6 +10,7 @@
     "build:cpp": "node scripts/build-cpp.js",
     "preview": "vite preview",
     "upload:server": "node scripts/upload-server.js",
+    "upload:cloudflare": "node scripts/upload-cloudflare.js",
     "test": "vitest run",
     "fetch-data": "node scripts/fetch-data.js",
     "prepare": "husky"

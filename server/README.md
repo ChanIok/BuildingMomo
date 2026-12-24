@@ -2,6 +2,8 @@
 
 secure 版本的云协同后端，使用 Go + SQLite，监听 `127.0.0.1:8788`。前端、API 和 WebSocket 通过 Caddy 同域部署。
 
+海外静态资源可由 [Pages 鉴权站](pages/README.md) 分发，登录与云协同仍使用同一套 Go 服务。
+
 ## 本地开发
 
 需要 Go（版本见 [go.mod](go.mod)）、Node.js 24 和 pnpm。在 `server/` 目录运行：

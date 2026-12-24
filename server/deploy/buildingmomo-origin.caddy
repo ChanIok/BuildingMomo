@@ -1,0 +1,16 @@
+# The private import contains one header matcher for the lab Pages secret.
+origin.example.com {
+	@authorized {
+		path /api/login /api/cloud-schemes /api/cloud-schemes/join /api/cloud-schemes/ws /internal/auth
+		import /etc/caddy/buildingmomo-origin.matcher
+	}
+	handle @authorized {
+		reverse_proxy 127.0.0.1:8788 {
+			header_up -X-Momo-Origin-Token
+			header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
+		}
+	}
+	handle {
+		respond 403
+	}
+}
