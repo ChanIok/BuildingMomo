@@ -7,6 +7,7 @@ import { analysisInput } from '../../fixtures/sceneAnalysis'
 import { makeAppItem } from '../../fixtures/item'
 import { createAnalysisRenderSnapshot } from '@/lib/sceneAnalysis/renderSnapshot'
 import { buildDisplayWorldMatrixFromItem } from '@/lib/transform/scaleRenderCompensation'
+import { setFurnitureScaleFrames } from '@/lib/transform/furnitureScale'
 
 describe('analysis snapshot', () => {
   it('captures a detached explicit scope, deduplicated catalog and only relevant metadata', () => {
@@ -103,14 +104,15 @@ describe('analysis geometry', () => {
     ).toBeNull()
   })
 
-  it('includes the existing floor XY anchor compensation for nonuniform scale', () => {
+  it('uses the exported floor XY offset for nonuniform scale', ({ onTestFinished }) => {
     const floor = makeAppItem({
       x: 10,
       y: 20,
       z: 30,
       extra: { AttachID: 0, Scale: { X: 2, Y: 3, Z: 4 } },
     })
-    // Floor 1170000010 belongs to SCALE_RENDER_COMPENSATION_XY_GAME_IDS.
+    setFurnitureScaleFrames(new Map([[floor.gameId, { root_offset: { x: 100, y: -50 } }]]))
+    onTestFinished(() => setFurnitureScaleFrames(new Map()))
     // Its displayed origin shifts (-100, -50) relative to the raw world position.
     expect(getAnalysisBounds(floor, context)).toEqual({
       source: 'model-aabb',

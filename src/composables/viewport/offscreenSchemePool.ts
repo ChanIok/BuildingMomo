@@ -8,7 +8,6 @@ import {
   Matrix3,
   Matrix4,
   MeshBasicMaterial,
-  Quaternion,
   Vector3,
   type Camera,
 } from 'three'
@@ -24,11 +23,7 @@ import {
   type WebGpuOffscreenRenderRequest,
   type WebGpuOffscreenRenderResult,
 } from '@nuan5-pro/render'
-import {
-  resolveCustomData,
-  type FurnitureModelConfig,
-  type PaperCustomData,
-} from '@nuan5-pro/render/furniture'
+import { resolveCustomData, type PaperCustomData } from '@nuan5-pro/render/furniture'
 import {
   acquireSharedHomeGrassAsset,
   buildOffscreenGrassPayload,
@@ -47,16 +42,11 @@ import {
   SLIDE_PATH_GAME_ID,
   getSlidePathPoints,
   isSlidePathItem,
-  resolveFurnitureSize,
   sameSlidePathPoints,
 } from '@/lib/geometry/slidePath'
 import { decodeColorMapToGroupMap } from '@/lib/scheme/colorMap'
 import { resolveItemLampState } from '@/lib/scheme/lampState'
-import { resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
-import {
-  applyScaleRenderCompensationToPositionInPlace,
-  resolveDisplayGeometryInfo,
-} from '@/lib/transform/scaleRenderCompensation'
+import { buildDisplayLocalMatrix } from '@/lib/transform/scaleRenderCompensation'
 import {
   assertImageTask,
   canvasImage,
@@ -152,8 +142,6 @@ export interface OffscreenSchemePoolOptions {
   getOpenSchemeIds?: () => readonly string[]
   getTiers?: () => FurnitureAssetSelection
   getShadingQuality?: () => ShadingQuality
-  getFurnitureSize?: (gameId: number) => readonly [number, number, number] | null | undefined
-  getFurnitureModelConfig?: (gameId: number) => FurnitureModelConfig | null | undefined
   getGrassItemInfo?: (gameId: number) => GrassFlattenItemInfo | null
   decoderPath?: string
   furnitureUrl?: string
@@ -246,7 +234,7 @@ function buildSlidePathRoots(
 
 export interface OffscreenSchemePool {
   readonly poolCount: Ref<number>
-  getModelBounds(gameId: number): Box3 | null
+  getModelBounds(gameId: number, schemeId?: string, instanceId?: string): Box3 | null
   ensureModelBounds(
     assetIds: readonly number[],
     signal: AbortSignal,
@@ -278,11 +266,6 @@ export function createOffscreenSchemePool(
   let clearGeneration = 0
   let totalActiveRefs = 0
   let acquiredGrassLease = false
-
-  const position = new Vector3()
-  const scale = new Vector3()
-  const rotation = new Euler()
-  const quaternion = new Quaternion()
 
   function syncPoolCount() {
     poolCount.value = entries.size
@@ -493,7 +476,11 @@ export function createOffscreenSchemePool(
     return { entry: created, transient: false, clearGen }
   }
 
-  function getModelBounds(gameId: number): Box3 | null {
+  function getModelBounds(gameId: number, schemeId?: string, instanceId?: string): Box3 | null {
+    if (schemeId && instanceId) {
+      const box = entries.get(schemeId)?.layer.getModelBounds?.(gameId, instanceId)
+      if (box) return box.clone()
+    }
     const fgBounds = options.getForegroundLayer()?.getModelBounds?.(gameId)
     if (fgBounds) return fgBounds.clone()
     for (const entry of entries.values()) {
@@ -511,43 +498,13 @@ export function createOffscreenSchemePool(
     }
   }
 
-  function matrixForItem(item: AppItem, layer: FurnitureLayer): Matrix4 {
-    position.set(item.x, item.y, item.z)
-    rotation.set(
-      (-item.rotation.x * Math.PI) / 180,
-      (-item.rotation.y * Math.PI) / 180,
-      (item.rotation.z * Math.PI) / 180,
-      'ZYX'
-    )
-    quaternion.setFromEuler(rotation)
-
-    const rawSize = options.getFurnitureSize?.(item.gameId)
-    const size = resolveFurnitureSize(
-      item.gameId,
-      rawSize ? [rawSize[0], rawSize[1], rawSize[2]] : [100, 100, 150]
-    )
-    const display = resolveDisplayGeometryInfo(item, {
-      currentMode: 'model',
-      getFurnitureSize: () => size,
-      getModelConfig: (id) => options.getFurnitureModelConfig?.(id) ?? null,
-      getModelBoundingBox: (id) => layer.getModelBounds?.(id) ?? getModelBounds(id),
-    })
-    applyScaleRenderCompensationToPositionInPlace(position, item, quaternion, display)
-    scale.set(
-      resolvePositiveScaleAxis(item.extra.Scale.Y),
-      resolvePositiveScaleAxis(item.extra.Scale.X),
-      resolvePositiveScaleAxis(item.extra.Scale.Z)
-    )
-    return new Matrix4().compose(position, quaternion, scale)
-  }
-
   function buildFurnitureInstance(layer: FurnitureLayer, item: AppItem): FurnitureInstance | null {
     const config = layer.getConfig?.(item.gameId)
     if (!config) return null
     const instance: FurnitureInstance = {
       id: item.internalId,
       assetId: item.gameId,
-      matrix: matrixForItem(item, layer),
+      matrix: buildDisplayLocalMatrix(item, new Matrix4()),
       customData: resolveCustomData(config, decodeColorMapToGroupMap(item.extra.ColorMap)),
       state: resolveItemLampState(item.extra),
     }
@@ -680,14 +637,17 @@ export function createOffscreenSchemePool(
             entry.layer.updateSplinePoints(
               item.internalId,
               getSlidePathPoints(item),
-              matrixForItem(item, entry.layer)
+              buildDisplayLocalMatrix(item, new Matrix4())
             )
           }
         }
         if (movedItems.length > 0) {
           const matrixUpdates: { id: string; matrix: Matrix4 }[] = []
           for (const item of movedItems) {
-            matrixUpdates.push({ id: item.internalId, matrix: matrixForItem(item, entry.layer) })
+            matrixUpdates.push({
+              id: item.internalId,
+              matrix: buildDisplayLocalMatrix(item, new Matrix4()),
+            })
           }
           entry.layer.updateMatrices(matrixUpdates)
         }
@@ -859,13 +819,15 @@ export function createOffscreenSchemePool(
           new Vector3(item.bounds.min.x, item.bounds.min.y, item.bounds.min.z),
           new Vector3(item.bounds.max.x, item.bounds.max.y, item.bounds.max.z)
         )
-        bounds.union(box)
-        const localBox = instance.mesh.geometry.boundingBox
+        const localBox =
+          entry.layer.getModelBounds?.(item.gameId, item.itemId) ??
+          instance.mesh.geometry.boundingBox
         const isSplinePath = Boolean(item.points && item.points.length > 1)
         const corners =
           !isSplinePath && localBox && item.worldMatrix
             ? captureBoxCorners(localBox, new Matrix4().fromArray(item.worldMatrix))
             : captureBoxCorners(box)
+        for (const point of corners) bounds.expandByPoint(point)
         framingPoints.set(item.itemId, corners)
       }
 

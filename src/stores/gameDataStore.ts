@@ -8,6 +8,7 @@ import {
 import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import type { MaterialAssetProfile } from '@/stores/settingsStore'
 import { getSafeScaleRange } from '@/lib/transform/scaleLimits'
+import { setFurnitureScaleFrames } from '@/lib/transform/furnitureScale'
 import { normalizeLoadNumber, repeatFurnitureLoad } from '@/lib/scheme/homeLoad'
 import type {
   FurnitureItem,
@@ -284,6 +285,7 @@ export const useGameDataStore = defineStore('gameData', () => {
       }
 
       furnitureDB.value = map
+      setFurnitureScaleFrames(map)
       furnitureDBRevision.value++
       furnitureDBError.value = null
       isFurnitureDBLoaded.value = true

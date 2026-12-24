@@ -65,7 +65,7 @@ export function createAnalysisSnapshot(input: AnalysisSnapshotInput): AnalysisSn
         groupId: item.groupId,
         position: readVector(matrixTransform.dataPositionToWorld(item)),
         rotation: readVector(matrixTransform.dataRotationToVisual(item.rotation)),
-        scale: readVector(dataScaleToVisualScale(item.extra.Scale)),
+        scale: readVector(dataScaleToVisualScale(item.extra.Scale, item.gameId)),
         colors: decodeColorMapToRecord(item.extra.ColorMap),
         bounds,
       }

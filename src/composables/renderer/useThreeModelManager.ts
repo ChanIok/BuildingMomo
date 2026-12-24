@@ -4,8 +4,8 @@ import { furnitureRender } from './furnitureRenderState'
 
 /** Editor geometry queries share the active viewport's package-owned resources. */
 const modelQueries = {
-  getModelBoundingBox(id: number) {
-    return furnitureRender.value?.getModelBounds(id) ?? null
+  getModelBoundingBox(id: number, instanceId?: string) {
+    return furnitureRender.value?.getModelBounds(id, instanceId) ?? null
   },
   getUnloadedModels(ids: number[]) {
     return ids.filter((id) => !furnitureRender.value?.getModelBounds(id))

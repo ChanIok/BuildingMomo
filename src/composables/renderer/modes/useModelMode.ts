@@ -1,14 +1,5 @@
 import { markRaw, ref, shallowRef } from 'vue'
-import {
-  BoxGeometry,
-  Color,
-  DynamicDrawUsage,
-  Euler,
-  InstancedMesh,
-  Matrix4,
-  Quaternion,
-  Vector3,
-} from 'three'
+import { BoxGeometry, Color, DynamicDrawUsage, InstancedMesh, Matrix4, Vector3 } from 'three'
 import { resolveCustomData } from '@nuan5-pro/render/furniture'
 import type { FurnitureInstance, FurnitureLayer } from '@nuan5-pro/render'
 import type { AppItem } from '@/types/editor'
@@ -20,11 +11,7 @@ import { readyFurnitureRender } from '@/composables/renderer/useFurnitureRender'
 import { furnitureRender } from '@/composables/renderer/furnitureRenderState'
 import { decodeColorMapToGroupMap } from '@/lib/scheme/colorMap'
 import { resolveItemLampState, type LampCapableFurnitureLayer } from '@/lib/scheme/lampState'
-import { resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
-import {
-  applyScaleRenderCompensationToPositionInPlace,
-  resolveDisplayGeometryInfo,
-} from '@/lib/transform/scaleRenderCompensation'
+import { buildDisplayLocalMatrix } from '@/lib/transform/scaleRenderCompensation'
 import {
   getSlidePathPoints,
   isSlidePathItem,
@@ -197,10 +184,6 @@ export function useModelMode() {
   )
   const fallbackMesh = shallowRef<InstancedMesh | null>(null)
   const fallbackGeometry = new BoxGeometry(1, 1, 1).translate(0, 0, 0.5)
-  const position = new Vector3()
-  const scale = new Vector3()
-  const rotation = new Euler()
-  const quaternion = new Quaternion()
   const previewInverse = new Matrix4()
   let controller = new AbortController()
   let loadingSession: number | undefined
@@ -237,34 +220,12 @@ export function useModelMode() {
   }
 
   function matrixFor(item: AppItem, model: boolean): Matrix4 {
-    position.set(item.x, item.y, item.z)
-    rotation.set(
-      (-item.rotation.x * Math.PI) / 180,
-      (-item.rotation.y * Math.PI) / 180,
-      (item.rotation.z * Math.PI) / 180,
-      'ZYX'
-    )
-    quaternion.setFromEuler(rotation)
+    if (model) return buildDisplayLocalMatrix(item, new Matrix4())
     const size = resolveFurnitureSize(
       item.gameId,
       gameDataStore.getFurnitureSize(item.gameId) ?? [100, 100, 150]
     )
-    const display = model
-      ? resolveDisplayGeometryInfo(item, {
-          currentMode: 'model',
-          getFurnitureSize: () => size,
-          getModelConfig: (id) => gameDataStore.getFurnitureModelConfig(id),
-          getModelBoundingBox: (id) => furnitureRender.value?.getModelBounds(id) ?? null,
-        })
-      : { sizeX: size[0], sizeY: size[1] }
-    applyScaleRenderCompensationToPositionInPlace(position, item, quaternion, display)
-    scale.set(
-      resolvePositiveScaleAxis(item.extra.Scale.Y),
-      resolvePositiveScaleAxis(item.extra.Scale.X),
-      resolvePositiveScaleAxis(item.extra.Scale.Z)
-    )
-    if (!model) scale.multiply(new Vector3(...size))
-    return new Matrix4().compose(position, quaternion, scale)
+    return buildDisplayLocalMatrix(item, new Matrix4(), size)
   }
 
   function buildRenderInstance(layer: FurnitureLayer, item: AppItem): FurnitureInstance {
