@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { Quaternion, Vector3 } from 'three'
 import {
   constrainSelectionScaleFactors,
+  getSelectionScaleWeights,
   scaleItemsAroundPivot,
   setItemsAbsoluteScale,
   visualScaleAxisToDataAxis,
@@ -9,6 +10,7 @@ import {
 } from '@/lib/transform/selectionScaleTransform'
 import { makeAppItem } from '../../fixtures/item'
 import { getSafeScaleRange } from '@/lib/transform/scaleLimits'
+import { setFurnitureScaleFrames } from '@/lib/transform/furnitureScale'
 
 /** 所有家具的所有轴都限制在 [0.1, 5]。 */
 const uniformRange: ScaleRangeResolver = () => [0.1, 5]
@@ -18,6 +20,71 @@ function withScale(scale: { X: number; Y: number; Z: number }) {
 }
 
 describe('视觉轴到存档轴的映射', () => {
+  it('斜向工作轴同时影响两个本地分量，组内位置和尺寸共用受限倍率', () => {
+    const rotation = new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), -Math.PI / 4)
+    const items = [makeAppItem({ x: 10 }), makeAppItem({ rotation: { x: 0, y: 0, z: 45 } })]
+    const weights = getSelectionScaleWeights(items, rotation)
+    const factors = constrainSelectionScaleFactors(
+      { x: 2, y: 1, z: 1 },
+      'X',
+      items,
+      (item, axis) => [0.1, item === items[0] && axis === 'X' ? 1.2 : 5],
+      weights
+    )
+    expect(factors.x).toBeCloseTo(1.4)
+    const [a, b] = scaleItemsAroundPivot(items, new Vector3(), rotation, factors, weights)
+    expect(a!.x).toBeCloseTo(12)
+    expect(a!.y).toBeCloseTo(2)
+    expect(a!.extra.Scale.X).toBeCloseTo(1.2)
+    expect(a!.extra.Scale.Y).toBeCloseTo(1.2)
+    expect(a!.extra.Scale.Z).toBe(1)
+    expect(b!.extra.Scale.Y).toBeCloseTo(1.4)
+    expect(b!.extra.Scale.X).toBe(1)
+  })
+
+  it('多选世界 X 与各成员不同的本地轴对齐，限幅也使用对应轴', () => {
+    const items = [
+      makeAppItem({ rotation: { x: 0, y: 0, z: -90 } }),
+      makeAppItem({ rotation: { x: 0, y: 90, z: 0 } }),
+      makeAppItem({ rotation: { x: 0, y: 0, z: 180 } }),
+    ]
+    const factors = constrainSelectionScaleFactors(
+      { x: 2, y: 1, z: 1 },
+      'X',
+      items,
+      (item, axis) => [0.1, item === items[1] && axis === 'Z' ? 1.25 : 5]
+    )
+    const scaled = scaleItemsAroundPivot(items, new Vector3(), new Quaternion(), factors)
+    expect(scaled.map((item) => item.extra.Scale)).toEqual([
+      { X: 1.25, Y: 1, Z: 1 },
+      { X: 1, Y: 1, Z: 1.25 },
+      { X: 1, Y: 1.25, Z: 1 },
+    ])
+  })
+
+  it('混选时逐件映射缩放轴和限制，不修改原始存档', ({ onTestFinished }) => {
+    const direct = makeAppItem({ gameId: 705 })
+    const swapped = makeAppItem({ gameId: 10 })
+    const items = [direct, swapped]
+    setFurnitureScaleFrames(new Map([[705, { directScale: true, root_offset: { x: 0, y: 0 } }]]))
+    onTestFinished(() => setFurnitureScaleFrames(new Map()))
+
+    const factors = constrainSelectionScaleFactors(
+      { x: 3, y: 1, z: 1 },
+      'X',
+      items,
+      (item, axis) => [0.1, item === direct && axis === 'X' ? 1.3 : 5]
+    )
+    expect(factors.x).toBe(1.3)
+    const scaled = scaleItemsAroundPivot(items, new Vector3(), new Quaternion(), factors)
+    expect(scaled[0]!.extra.Scale).toEqual({ X: 1.3, Y: 1, Z: 1 })
+    expect(scaled[1]!.extra.Scale).toEqual({ X: 1, Y: 1.3, Z: 1 })
+    const absolute = setItemsAbsoluteScale(items, 'y', 2, uniformRange)
+    expect(absolute[0]!.extra.Scale.Y).toBe(2)
+    expect(absolute[1]!.extra.Scale.X).toBe(2)
+    for (const item of items) expect(item.extra.Scale).toEqual({ X: 1, Y: 1, Z: 1 })
+  })
+
   it('视觉 X/Y 交叉对应存档 Scale.Y/X，Z 保持不变', () => {
     expect(visualScaleAxisToDataAxis('x')).toBe('Y')
     expect(visualScaleAxisToDataAxis('y')).toBe('X')
@@ -98,30 +165,34 @@ describe('constrainSelectionScaleFactors', () => {
     }
   })
 
-  it('共同倍率乘回不同初始 Scale 后仍在服务端接受的范围内', () => {
-    const config: [number, number] = [Math.fround(0.7), Math.fround(1.3)]
-    const range = getSafeScaleRange(config)
-    // 非二进制整倍数会触发除法与乘法在边界上的二次舍入。
-    for (let i = 0; i <= 300; i++) {
-      const current = 0.7 + i * 0.002
-      const items = [withScale({ X: 1, Y: current, Z: 1 })]
-      for (const requested of [0.01, 10]) {
-        const factors = constrainSelectionScaleFactors(
-          { x: requested, y: requested, z: requested },
-          'XYZ',
-          items,
-          () => range
-        )
-        const [next] = scaleItemsAroundPivot(items, new Vector3(), new Quaternion(), factors)
-        for (const value of Object.values(next!.extra.Scale)) {
-          expect(Math.fround(value)).toBeGreaterThanOrEqual(config[0])
-          expect(Math.fround(value)).toBeLessThanOrEqual(config[1])
+  it.each(['X', 'XYZ'] as const)(
+    '%s 共同倍率乘回不同初始 Scale 后仍在服务端接受的范围内',
+    (axis) => {
+      const config: [number, number] = [Math.fround(0.7), Math.fround(1.3)]
+      const range = getSafeScaleRange(config)
+      // 非二进制整倍数会触发除法与乘法在边界上的二次舍入。
+      for (let i = 0; i <= 300; i++) {
+        const current = 0.7 + i * 0.002
+        const items = [withScale({ X: 1, Y: current, Z: 1 })]
+        items[0]!.rotation.z = i % 90
+        for (const requested of [0.01, 10]) {
+          const factors = constrainSelectionScaleFactors(
+            { x: requested, y: requested, z: requested },
+            axis,
+            items,
+            () => range
+          )
+          const [next] = scaleItemsAroundPivot(items, new Vector3(), new Quaternion(), factors)
+          for (const value of Object.values(next!.extra.Scale)) {
+            expect(Math.fround(value)).toBeGreaterThanOrEqual(config[0])
+            expect(Math.fround(value)).toBeLessThanOrEqual(config[1])
+          }
+          expect(factors.y).toBe(axis === 'XYZ' ? factors.x : 1)
+          expect(factors.z).toBe(factors.y)
         }
-        expect(factors.x).toBe(factors.y)
-        expect(factors.x).toBe(factors.z)
       }
     }
-  })
+  )
 
   it('单轴拖拽只影响该轴，其余保持倍率 1', () => {
     const factors = constrainSelectionScaleFactors(

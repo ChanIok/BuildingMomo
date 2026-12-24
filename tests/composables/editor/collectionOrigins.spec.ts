@@ -219,8 +219,36 @@ it('remaps copied origins, preserves them in snapshots, and restores references 
   ).toBe(1000)
 })
 
+it('单选局部轴优先，成组相对缩放回退工作轴，绝对值显示家具自身尺寸', () => {
+  const { store, scheme, manipulation, transform } = setup()
+  const ui = useUIStore()
+  ui.gizmoSpace = 'local'
+  ui.setWorkingCoordinateSystem(true, { x: 0, y: 0, z: 90 })
+  useSettingsStore().settings.enableLimitDetection = false
+  scheme.items.value = [
+    makeAppItem({ internalId: 'a', groupId: 7, y: 10, rotation: { x: 0, y: 0, z: 90 } }),
+    makeAppItem({ internalId: 'b', groupId: 7, y: 30 }),
+  ]
+  store.triggerSceneUpdate()
+  const selection = useEditorSelection()
+  selection.updateSelection(['b'], false, { skipGroupExpansion: true })
+  manipulation.scaleSelectedItemsRelative('x', 3)
+  expect(store.itemsMap.get('b')!.extra.Scale).toEqual({ X: 1, Y: 3, Z: 1 })
+
+  selection.updateSelection(['a', 'b'], false)
+  manipulation.scaleSelectedItemsRelative('x', 1.5)
+  expect(store.itemsMap.get('a')!.extra.Scale).toEqual({ X: 1, Y: 1.5, Z: 1 })
+  expect(store.itemsMap.get('b')!.extra.Scale).toEqual({ X: 1.5, Y: 3, Z: 1 })
+  expect(transform.selectionInfo.value?.scale).toEqual({ x: 2.25, y: 1.25, z: 1 })
+  expect(store.itemsMap.get('a')!.y).toBeCloseTo(0)
+})
+
 it('positions the actual Gizmo at the collection origin and commits exactly its last scale preview', async () => {
   const { store, scheme, origins, select } = setup()
+  scheme.items.value = scheme.items.value.map((item) =>
+    item.internalId === 'c' ? { ...item, rotation: { x: 0, y: 0, z: 90 } } : item
+  )
+  store.triggerSceneUpdate()
   origins.setCollectionOrigin('house', 'a')
   select('house')
   const settings = useSettingsStore().settings
@@ -270,6 +298,7 @@ it('positions the actual Gizmo at the collection origin and commits exactly its 
     buildDisplayWorldMatrixFromItem(store.itemsMap.get('b')!, geometry).worldMatrix.elements[12]
   ).toBeCloseTo(lastX!)
   expect(store.itemsMap.get('b')!.extra.Scale).toEqual({ X: 1, Y: 1.5, Z: 1 })
+  expect(store.itemsMap.get('c')!.extra.Scale).toEqual({ X: 1.5, Y: 1, Z: 1 })
   expect(scheme.history.value!.transactionUndoStack.length).toBe(count + 1)
 })
 

@@ -111,14 +111,12 @@ const positionValue = computed(() => {
 })
 
 // 缩放值（根据模式）
-// 与视口局部 X/Y 对齐：存档 Scale.X↔局部 Y、Scale.Y↔局部 X（见 matrixTransform），故 UI 的 x/y 与 Scale.X/Y 交叉绑定
 const scaleValue = computed(() => {
   if (!selectionInfo.value) return { x: 1, y: 1, z: 1 }
   if (isScaleRelative.value) {
     return scaleState.value
   }
-  const s = selectionInfo.value.scale
-  return { x: s.y, y: s.x, z: s.z }
+  return selectionInfo.value.scale
 })
 
 // 更新位置

@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { setFurnitureScaleFrames } from '@/lib/transform/furnitureScale'
 import { createPinia, setActivePinia } from 'pinia'
 import { useInputStore } from '@/stores/inputStore'
 import { effectScope, markRaw, nextTick, reactive, ref } from 'vue'
@@ -239,6 +240,49 @@ function near(actual: number, expected: number) {
 }
 
 describe('useThreeTransformGizmo 拖拽提交', () => {
+  it.each(['model', 'box', 'simple-box', 'icon'] as const)(
+    '%s 拖拽沿用静态显示原点，提交只写入实际位移',
+    async (mode) => {
+      const fixture = gizmoFixture()
+      hoisted.settings.threeDisplayMode = mode
+      hoisted.settings.enableSurfaceSnap = false
+      setFurnitureScaleFrames(new Map([[1, { root_offset: { x: 200, y: 200 } }]]))
+      onTestFinished(() => setFurnitureScaleFrames(new Map()))
+      fixture.items[0]!.extra.Scale = { X: 1.5, Y: 1, Z: 1 }
+
+      fixture.gizmo.handleGizmoMouseDown()
+      fixture.pivot.position.x = -110
+      await fixture.gizmo.handleGizmoChange()
+      fixture.gizmo.handleGizmoMouseUp()
+
+      const offset = mode === 'model' || mode === 'box' ? 100 : 0
+      expect(fixture.previews.length).toBeGreaterThanOrEqual(2)
+      for (const { matrices } of fixture.previews) {
+        const position = new Vector3().setFromMatrixPosition(matrices.get('m')!)
+        near(position.x, -110 + offset)
+        near(position.y, -offset)
+      }
+      expect(fixture.commits[0]?.updates).toEqual([{ id: 'm', x: -110, y: -0, z: 0 }])
+    }
+  )
+
+  it('按当前预览倍率计算根偏移，拖回等比时恢复原点', async () => {
+    const fixture = gizmoFixture()
+    hoisted.editorStore.gizmoMode = 'scale'
+    setFurnitureScaleFrames(new Map([[1, { root_offset: { x: 200, y: 0 } }]]))
+    onTestFinished(() => setFurnitureScaleFrames(new Map()))
+
+    fixture.gizmo.handleGizmoMouseDown()
+    fixture.pivot.scale.x = 1.5
+    await fixture.gizmo.handleGizmoChange()
+    near(fixture.previews.at(-1)!.matrices.get('m')!.elements[12]!, -260)
+    fixture.pivot.scale.x = 1
+    await fixture.gizmo.handleGizmoChange()
+    fixture.gizmo.handleGizmoMouseUp()
+    near(fixture.previews.at(-1)!.matrices.get('m')!.elements[12]!, -160)
+    expect(fixture.commits).toHaveLength(0)
+  })
+
   it('鼠标与实际触控投影共用吸附预览，松手只提交最后一帧且只提交位置', async () => {
     const originalWindow = (globalThis as any).window
 

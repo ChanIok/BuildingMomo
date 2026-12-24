@@ -1,5 +1,6 @@
 import { Matrix4, Vector3, Quaternion, Euler, MathUtils } from 'three'
 import type { AppItem } from '@/types/editor'
+import { usesDirectScale } from './furnitureScale'
 
 const DEFAULT_FURNITURE_SIZE: [number, number, number] = [100, 100, 150]
 const scratchPos = new Vector3()
@@ -50,10 +51,11 @@ export const matrixTransform = {
     )
     scratchQuat.setFromEuler(scratchEuler)
 
-    // 3. Scale：游戏 X/Y 与 Three.js 互换
+    // 缩放轴由导出的家具坐标系决定。
     const scaleData = item.extra?.Scale
-    const scaleX = resolvePositiveScaleAxis(scaleData?.Y)
-    const scaleY = resolvePositiveScaleAxis(scaleData?.X)
+    const direct = usesDirectScale(item.gameId)
+    const scaleX = resolvePositiveScaleAxis(direct ? scaleData?.X : scaleData?.Y)
+    const scaleY = resolvePositiveScaleAxis(direct ? scaleData?.Y : scaleData?.X)
     const scaleZ = resolvePositiveScaleAxis(scaleData?.Z)
 
     if (hasModelConfig) {

@@ -10,6 +10,7 @@ import type { AppItem } from '@/types/editor'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
 import {
   constrainSelectionScaleFactors,
+  getSelectionScaleWeights,
   scaleItemsAroundPivot,
   setItemsAbsoluteScale,
   type VisualScaleAxis,
@@ -202,9 +203,13 @@ export function useEditorManipulation() {
     })
   }
 
-  /**
-   * 以视觉轴语义围绕选择 Pivot 做相对整体缩放。
-   */
+  function getInputScaleRange(item: AppItem) {
+    return settingsStore.settings.enableLimitDetection
+      ? gameDataStore.getFurnitureScaleRange(item.gameId)
+      : null
+  }
+
+  /** 以视觉轴语义围绕选择 Pivot 做相对整体缩放。 */
   function scaleSelectedItemsRelative(axis: VisualScaleAxis, multiplier: number) {
     if (!activeScheme.value || multiplier === 1) return
 
@@ -212,35 +217,26 @@ export function useEditorManipulation() {
       const selectedIds = activeScheme.value!.selectedItemIds.value
       const pivot = getRotationCenter()
       if (selectedIds.size === 0 || !pivot) return
-      const selectedItems = store.selectedItems
-      // 第一步：调用方使用视觉 x/y/z，构造 Gizmo 共享的视觉倍率。
-      const requestedFactors = {
-        x: axis === 'x' ? multiplier : 1,
-        y: axis === 'y' ? multiplier : 1,
-        z: axis === 'z' ? multiplier : 1,
-      }
-      const controlAxis = axis === 'x' ? 'X' : axis === 'y' ? 'Y' : 'Z'
-      // 第二步：Input 只在开启限制检测时使用家具范围，不应用 Gizmo 的 0.01 下限。
+
+      const items = store.selectedItems
+      const rotation = uiStore.getEffectiveCoordinateRotation(selectedIds, store.itemsMap)
+      const frame = createSelectionTransformFrame(pivot, rotation ?? { x: 0, y: 0, z: 0 })
+      const weights = getSelectionScaleWeights(items, frame.pivotWorldQuaternion)
+      const requested = { x: 1, y: 1, z: 1, [axis]: multiplier }
+      const control = axis === 'x' ? 'X' : axis === 'y' ? 'Y' : 'Z'
       const factors = constrainSelectionScaleFactors(
-        requestedFactors,
-        controlAxis,
-        selectedItems,
-        (item) =>
-          settingsStore.settings.enableLimitDetection
-            ? gameDataStore.getFurnitureScaleRange(item.gameId)
-            : null
+        requested,
+        control,
+        items,
+        getInputScaleRange,
+        weights
       )
-      // 第三步：用共享 Frame 和缩放纯函数统一 Pivot、坐标系与轴映射。
-      const workingRotation = uiStore.getEffectiveCoordinateRotation(
-        selectedIds,
-        store.itemsMap
-      ) || { x: 0, y: 0, z: 0 }
-      const frame = createSelectionTransformFrame(pivot, workingRotation)
       const transformedItems = scaleItemsAroundPivot(
-        selectedItems,
+        items,
         frame.pivotWorldPosition,
         frame.pivotWorldQuaternion,
-        factors
+        factors,
+        weights
       )
       replaceSelectedItems(selectedIds, transformedItems)
     })
@@ -255,10 +251,11 @@ export function useEditorManipulation() {
     recordTransaction(`transform.set_scale.${axis}`, () => {
       const selectedIds = activeScheme.value!.selectedItemIds.value
       // 绝对缩放只设置物品自身 Scale，不改变物品之间的位置。
-      const transformedItems = setItemsAbsoluteScale(store.selectedItems, axis, value, (item) =>
-        settingsStore.settings.enableLimitDetection
-          ? gameDataStore.getFurnitureScaleRange(item.gameId)
-          : null
+      const transformedItems = setItemsAbsoluteScale(
+        store.selectedItems,
+        axis,
+        value,
+        getInputScaleRange
       )
       replaceSelectedItems(selectedIds, transformedItems)
     })

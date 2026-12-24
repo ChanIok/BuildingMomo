@@ -4,22 +4,14 @@ import type { AppItem } from '@/types/editor'
 import { selectRenderItems } from '@/composables/renderer/shared/renderItems'
 import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
-import { applyScaleRenderCompensationToPositionInPlace } from '@/lib/transform/scaleRenderCompensation'
+import { buildDisplayLocalMatrix } from '@/lib/transform/scaleRenderCompensation'
 import {
   nextInstancedPoolCapacity,
   requiredInstanceCount,
 } from '@/lib/viewport/renderInstanceBudget'
 import { resolveFurnitureSize } from '@/lib/geometry/slidePath'
 import { createBoxMaterial } from '@nuan5-pro/render'
-import { resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
-import {
-  scratchMatrix,
-  scratchPosition,
-  scratchEuler,
-  scratchQuaternion,
-  scratchScale,
-  scratchColor,
-} from '@/composables/renderer/shared/scratchObjects'
+import { scratchMatrix, scratchColor } from '@/composables/renderer/shared/scratchObjects'
 
 // 当缺少尺寸信息时使用的默认尺寸（游戏坐标：X=长, Y=宽, Z=高）
 const DEFAULT_FURNITURE_SIZE: [number, number, number] = [100, 100, 150]
@@ -91,45 +83,11 @@ export function useBoxMode() {
       const item = items[index]
       if (!item) continue
 
-      // 位置
-      scratchPosition.set(item.x, item.y, item.z)
-
-      // 缩放参数和尺寸
-      const Scale = item.extra.Scale
       const furnitureSize = resolveFurnitureSize(
         item.gameId,
         gameDataStore.getFurnitureSize(item.gameId) ?? DEFAULT_FURNITURE_SIZE
       )
-      const [sizeX, sizeY, sizeZ] = furnitureSize
-
-      // 旋转
-      // Z-Up Rotation: Yaw is around Z, Pitch around Y, Roll around X
-      // 由于场景父级在 Y 轴上做了镜像缩放 ([1, -1, 1])，
-      // 为了让编辑器中的 Roll / Pitch 与游戏中的方向一致，这里对 Roll 和 Pitch 取反
-      const Rotation = item.rotation
-      scratchEuler.set(
-        (-Rotation.x * Math.PI) / 180, // Roll around X (取反修正镜像)
-        (-Rotation.y * Math.PI) / 180, // Pitch around Y (取反修正镜像)
-        (Rotation.z * Math.PI) / 180, // Yaw around Z 保持不变
-        'ZYX'
-      )
-      scratchQuaternion.setFromEuler(scratchEuler)
-
-      applyScaleRenderCompensationToPositionInPlace(scratchPosition, item, scratchQuaternion, {
-        sizeX,
-        sizeY,
-      })
-
-      // 缩放：使用家具实际尺寸
-      // Z-up: sizeX=Length, sizeY=Width, sizeZ=Height
-      // 注意：游戏坐标系中 X/Y 与 Three.js 交换（游戏X=南北→Three.js Y，游戏Y=东西→Three.js X）
-      scratchScale.set(
-        resolvePositiveScaleAxis(Scale.Y) * sizeX,
-        resolvePositiveScaleAxis(Scale.X) * sizeY,
-        resolvePositiveScaleAxis(Scale.Z) * sizeZ
-      )
-
-      scratchMatrix.compose(scratchPosition, scratchQuaternion, scratchScale)
+      buildDisplayLocalMatrix(item, scratchMatrix, furnitureSize)
       mesh.setMatrixAt(index, scratchMatrix)
 
       // 颜色占位（由 colorManager 统一更新）
