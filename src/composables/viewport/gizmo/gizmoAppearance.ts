@@ -50,6 +50,7 @@ export function createGizmoAppearanceManager(
 
         canRotateX &&= furniture.rotationAllowed.x
         canRotateY &&= furniture.rotationAllowed.y
+        if (!canRotateX && !canRotateY) break
       }
 
       return { canRotateX, canRotateY }

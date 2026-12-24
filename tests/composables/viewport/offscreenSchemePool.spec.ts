@@ -156,10 +156,14 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
     const poolLimit = ref(2)
     const openSchemes = ref(['sA', 'sB', 'sC'])
     const createdLayers: ReturnType<typeof createFakeOffscreenLayer>[] = []
-    const clearUnused = vi.fn()
+    const foregroundClearUnused = vi.fn()
+    const sharedCacheClearUnused = vi.fn()
     const releaseOffscreenResources = vi.fn()
     const fakeContext = {} as RenderContext
-    const sharedToken = { tag: 'shared-assets' } as unknown as FurnitureSharedAssets
+    const sharedToken = {
+      tag: 'shared-assets',
+      assetCache: { clearUnused: sharedCacheClearUnused },
+    } as unknown as FurnitureSharedAssets
     const createLayerSpy = vi.fn((_ctx, opts) => {
       expect(opts.offscreen).toBe(true)
       expect(opts.sharedAssets).toBe(sharedToken)
@@ -173,7 +177,7 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
         ({
           getSharedAssets: () => sharedToken,
           getModelBounds: () => null,
-          clearUnused,
+          clearUnused: foregroundClearUnused,
         }) as unknown as FurnitureLayer,
       getRenderContext: () => fakeContext,
       getWebGpuBridge: () => ({
@@ -208,42 +212,53 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
     expect(createdLayers[0]!.setTiers.mock.invocationCallOrder[0]!).toBeLessThan(
       createdLayers[0]!.load.mock.invocationCallOrder[0]!
     )
-    expect(clearUnused).not.toHaveBeenCalled()
+    expect(sharedCacheClearUnused).not.toHaveBeenCalled()
+    expect(foregroundClearUnused).not.toHaveBeenCalled()
 
-    // Touch sA (now MRU, setTiers stays once) then add sC -> sB (LRU) is evicted, disposed, and shared cache pruned.
+    // Touch sA (now MRU, setTiers stays once) then add sC -> sB (LRU) is evicted and only shared assetCache is pruned.
     ;(await pool.acquireSyncedLayer('sA', itemA, signal)).release()
     expect(createdLayers[0]!.setTiers).toHaveBeenCalledOnce()
     ;(await pool.acquireSyncedLayer('sC', itemC, signal)).release()
     expect(pool.poolCount.value).toBe(2)
     expect(createdLayers[1]!.dispose).toHaveBeenCalledOnce()
     expect(createdLayers[0]!.dispose).not.toHaveBeenCalled()
-    expect(clearUnused).toHaveBeenCalledTimes(1)
+    expect(sharedCacheClearUnused).toHaveBeenCalledTimes(1)
+    expect(foregroundClearUnused).not.toHaveBeenCalled()
 
-    // Closing sC tab immediately evicts sC and prunes unused shared assets.
+    // Closing sC tab immediately evicts sC and prunes only unreferenced shared assetCache entries.
     openSchemes.value = ['sA', 'sB']
     await nextTick()
     expect(pool.poolCount.value).toBe(1)
     expect(createdLayers[2]!.dispose).toHaveBeenCalledOnce()
-    expect(clearUnused).toHaveBeenCalledTimes(2)
+    expect(sharedCacheClearUnused).toHaveBeenCalledTimes(2)
+    expect(foregroundClearUnused).not.toHaveBeenCalled()
 
-    // Decreasing limit to 0 evicts remaining entries, prunes shared assets, and releases WebGPU offscreen resources.
+    // Decreasing limit to 0 evicts remaining entries, prunes shared assetCache, and releases WebGPU offscreen resources.
     poolLimit.value = 0
     await nextTick()
     expect(pool.poolCount.value).toBe(0)
     expect(createdLayers[0]!.dispose).toHaveBeenCalledOnce()
-    expect(clearUnused).toHaveBeenCalledTimes(3)
+    expect(sharedCacheClearUnused).toHaveBeenCalledTimes(3)
+    expect(foregroundClearUnused).not.toHaveBeenCalled()
     expect(releaseOffscreenResources).toHaveBeenCalledOnce()
 
-    // With limit = 0, layers are transient and immediately disposed + pruned + GPU targets released on release().
+    // With limit = 0, layers are transient and immediately disposed + shared assetCache pruned + GPU targets released on release().
     const transient = await pool.acquireSyncedLayer('sA', itemA, signal)
     expect(pool.poolCount.value).toBe(0)
     expect(createdLayers[3]!.dispose).not.toHaveBeenCalled()
     transient.release()
     expect(createdLayers[3]!.dispose).toHaveBeenCalledOnce()
-    expect(clearUnused).toHaveBeenCalledTimes(4)
+    expect(sharedCacheClearUnused).toHaveBeenCalledTimes(4)
+    expect(foregroundClearUnused).not.toHaveBeenCalled()
     expect(releaseOffscreenResources).toHaveBeenCalledTimes(2)
 
-    // Manual clearAll disposes pooled layers, prunes unused foreground assets, and releases GPU offscreen targets.
+    // Calling clearAll() on an empty pool must NOT touch foreground or shared asset caches.
+    pool.clearAll()
+    expect(sharedCacheClearUnused).toHaveBeenCalledTimes(4)
+    expect(foregroundClearUnused).not.toHaveBeenCalled()
+    expect(releaseOffscreenResources).toHaveBeenCalledTimes(3)
+
+    // Manual clearAll with pooled entries disposes them, prunes shared assetCache, and leaves foreground idle cache intact.
     poolLimit.value = 2
     await nextTick()
     ;(await pool.acquireSyncedLayer('sA', itemA, signal)).release()
@@ -251,10 +266,12 @@ describe('offscreenSchemePool LRU, eviction & WebGPU offscreen rendering', () =>
     pool.clearAll()
     expect(pool.poolCount.value).toBe(0)
     expect(createdLayers[4]!.dispose).toHaveBeenCalledOnce()
-    expect(clearUnused).toHaveBeenCalledTimes(5)
-    expect(releaseOffscreenResources).toHaveBeenCalledTimes(3)
+    expect(sharedCacheClearUnused).toHaveBeenCalledTimes(5)
+    expect(foregroundClearUnused).not.toHaveBeenCalled()
+    expect(releaseOffscreenResources).toHaveBeenCalledTimes(4)
 
     pool.dispose()
+    expect(foregroundClearUnused).not.toHaveBeenCalled()
   })
 
   it('pins active entries against mid-flight eviction/clearAll, recovers from failed incremental sync, filters unsupported gameIds, and honors economy AO & transient grass cleanup', async () => {

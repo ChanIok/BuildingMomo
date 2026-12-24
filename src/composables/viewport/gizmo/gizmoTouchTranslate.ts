@@ -1,4 +1,4 @@
-import { markRaw, ref, type Ref } from 'vue'
+import { markRaw, shallowRef, type Ref } from 'vue'
 import { Matrix4, Plane, Quaternion, Raycaster, Vector2, Vector3, type Object3D } from 'three'
 import type { useEditorStore } from '@/stores/editorStore'
 import type { useSettingsStore } from '@/stores/settingsStore'
@@ -49,6 +49,7 @@ interface CreateGizmoTouchTranslateControllerOptions {
   isTransformDragging: Ref<boolean>
   isSnapTemporarilyDisabled: () => boolean
   getActiveGizmoMode?: () => 'translate' | 'rotate' | 'scale' | null
+  shouldBypassPointerMove?: (controls: PatchedTransformControls, pointer: any) => boolean
   onTranslate: (rawMatrices: Map<string, Matrix4>) => void
 }
 
@@ -63,18 +64,19 @@ export function createGizmoTouchTranslateController({
   isTransformDragging,
   isSnapTemporarilyDisabled,
   getActiveGizmoMode,
+  shouldBypassPointerMove,
   onTranslate,
 }: CreateGizmoTouchTranslateControllerOptions) {
   const resolveGizmoMode = () => (getActiveGizmoMode ? getActiveGizmoMode() : editorStore.gizmoMode)
   const touchRaycaster = markRaw(new Raycaster())
   const touchPointerNdc = markRaw(new Vector2())
 
-  const touchTranslateState = ref<TouchTranslateState | null>(null)
-  const touchPointerPoint = ref<{ x: number; y: number } | null>(null)
+  const touchTranslateState = shallowRef<TouchTranslateState | null>(null)
+  const touchPointerPoint = shallowRef<{ x: number; y: number } | null>(null)
 
   let touchPointerMoveHandler: ((evt: PointerEvent) => void) | null = null
   let touchPointerEndHandler: ((evt: PointerEvent) => void) | null = null
-  const patchedControlsRef = ref<PatchedTransformControls | null>(null)
+  const patchedControlsRef = shallowRef<PatchedTransformControls | null>(null)
 
   function isCoarsePointerDevice(): boolean {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
@@ -209,7 +211,11 @@ export function createGizmoTouchTranslateController({
     const originalPointerMove = target.pointerMove
     target.__momoOriginalPointerMove = originalPointerMove
     target.pointerMove = function patchedPointerMove(pointer: any) {
-      if (shouldBypassTransformControlsPointerMove(this as PatchedTransformControls, pointer)) {
+      const patched = this as PatchedTransformControls
+      if (
+        shouldBypassTransformControlsPointerMove(patched, pointer) ||
+        shouldBypassPointerMove?.(patched, pointer)
+      ) {
         return
       }
       return originalPointerMove.call(this, pointer)

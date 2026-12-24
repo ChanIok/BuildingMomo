@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import {
+  Box3,
   BoxGeometry,
   Color,
   Group,
@@ -1087,8 +1088,34 @@ it('passes resolved lamp state on replaceAll and updates incrementally via setIn
   mode.dispose()
 })
 
-it('calls layer.clearUnused on scheme replacement, filters getRenderChanges under unchanged renderItemIds scope, and tracks matricesApplied', async () => {
-  const clearUnused = vi.fn()
+it('keeps warm cache across scheme/empty/doc/progressive switches, filters getRenderChanges under unchanged renderItemIds scope, and tracks matricesApplied', async () => {
+  const cachedAssets = new Set<number>()
+  const clearUnused = vi.fn(() => {
+    for (const id of [...cachedAssets]) {
+      if (!state.layer.batches.has(id)) cachedAssets.delete(id)
+    }
+  })
+  const origLoad = state.layer.load.getMockImplementation()!
+  state.layer.load.mockImplementation(async (ids: number[], task: any) => {
+    for (const id of ids) cachedAssets.add(id)
+    return origLoad(ids, task)
+  })
+  state.layer.getModelBounds = (id: number) => (cachedAssets.has(id) ? new Box3() : null)
+  state.layer.getResourceStats = () => {
+    let unused = false
+    for (const id of cachedAssets) {
+      if (!state.layer.batches.has(id)) {
+        unused = true
+        break
+      }
+    }
+    return {
+      models: cachedAssets.size,
+      materials: cachedAssets.size,
+      shaders: 1,
+      canClearCache: unused,
+    }
+  }
   state.layer.clearUnused = clearUnused
 
   const itemA = item('a', 1, 1)
@@ -1098,8 +1125,9 @@ it('calls layer.clearUnused on scheme replacement, filters getRenderChanges unde
 
   const mode = useModelMode()
   expect(await mode.rebuild()).toBe(true)
-  expect(clearUnused).toHaveBeenCalledTimes(1)
+  expect(clearUnused).not.toHaveBeenCalled()
   expect(mode.matricesApplied).toBe(true)
+  expect(state.layer.getResourceStats()).toMatchObject({ models: 1, canClearCache: false })
 
   // With unchanged non-null renderItemIds scope, incremental move uses getRenderChanges instead of full diff.
   state.layer.root.updateMatrixWorld(true)
@@ -1127,13 +1155,66 @@ it('calls layer.clearUnused on scheme replacement, filters getRenderChanges unde
   expect(state.layer.updateMatrices).not.toHaveBeenCalled()
   expect(mode.changedItems.map((entry) => entry.internalId)).toEqual(['a'])
 
-  // Switching to another scheme triggers clearUnused to evict unused previous-scheme assets.
-  clearUnused.mockClear()
-  state.editor.activeScheme = { id: 'scheme-b', items: { value: [item('c', 3)] } }
+  // Switching Tab A -> Tab B keeps Tab A's assets warm in cache and exposes canClearCache: true.
+  const schemeA = state.editor.activeScheme
+  const schemeB = { id: 'scheme-b', items: { value: [item('c', 3)] } }
+  state.editor.activeScheme = schemeB
   state.editor.renderItemIds = null
   state.editor.sceneVersion++
   expect(await mode.rebuild()).toBe(true)
-  expect(clearUnused).toHaveBeenCalledTimes(1)
+  expect(clearUnused).not.toHaveBeenCalled()
+  expect(cachedAssets.has(1)).toBe(true)
+  expect(state.layer.getResourceStats()).toMatchObject({ models: 2, canClearCache: true })
+
+  // Switching to an empty scheme tab keeps prior models warm.
+  state.editor.activeScheme = { id: 'scheme-empty', items: { value: [] } }
+  state.editor.sceneVersion++
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).not.toHaveBeenCalled()
+  expect(state.layer.getResourceStats()).toMatchObject({ models: 2, canClearCache: true })
+
+  // Switching to a Docs tab (activeScheme = null) hides root without purging cached models.
+  mode.clearScene()
+  state.editor.activeScheme = null
+  state.editor.sceneVersion++
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).not.toHaveBeenCalled()
+  expect(state.layer.root.visible).toBe(false)
+  expect(state.layer.getResourceStats()).toMatchObject({ models: 2, canClearCache: true })
+
+  // Returning to a large previously cached scheme skips progressive placeholder streaming.
+  const manyItems = Array.from({ length: PROGRESSIVE_STREAM_ASSET_THRESHOLD + 4 }, (_, i) =>
+    item(`large-${i}`, 500 + i)
+  )
+  const largeScheme = { id: 'scheme-large', items: { value: manyItems } }
+  state.editor.activeScheme = largeScheme
+  state.editor.sceneVersion++
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).not.toHaveBeenCalled()
+  expect(state.layer.getResourceStats().canClearCache).toBe(true)
+
+  // Switch away to Tab A, then back to largeScheme: all largeScheme assets remain cached, so replaceAll runs directly.
+  state.editor.activeScheme = schemeA
+  state.editor.sceneVersion++
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).not.toHaveBeenCalled()
+
+  state.layer.upsert.mockClear()
+  state.layer.replaceAll.mockClear()
+  state.editor.activeScheme = largeScheme
+  state.editor.sceneVersion++
+  expect(await mode.rebuild()).toBe(true)
+  expect(clearUnused).not.toHaveBeenCalled()
+  expect(state.layer.upsert).not.toHaveBeenCalled()
+  expect(state.layer.replaceAll).toHaveBeenCalledTimes(1)
+  expect(state.layer.getResourceStats().canClearCache).toBe(true)
+
+  // Explicit clearUnused() evicts unused models from other schemes and resets canClearCache to false.
+  state.layer.clearUnused()
+  expect(state.layer.getResourceStats()).toMatchObject({
+    models: manyItems.length,
+    canClearCache: false,
+  })
 
   mode.dispose()
 })

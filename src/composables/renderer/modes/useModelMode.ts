@@ -1096,7 +1096,6 @@ export function useModelMode() {
         rebuildFallback(finalFallback)
         syncMappings(items, finalFallback)
         endPhase('model.syncMappings', mappingStart)
-        layer.clearUnused?.()
         projectionDirty = false
         setVisible(true)
         if (session !== undefined) loadingStore.finishLoading(session)
@@ -1155,9 +1154,8 @@ export function useModelMode() {
       rebuildFallback(fallback)
       syncMappings(items, fallback)
       endPhase('model.syncMappings', mappingStart)
-      if (fullReplace || tierChange) layer.clearUnused?.()
       projectionDirty = false
-      setVisible(true)
+      setVisible(Boolean(current))
       if (session !== undefined) loadingStore.finishLoading(session)
       const totalMs = endPhase('model.rebuild.total', rebuildStart)
       recordEvent('model.rebuild', totalMs, {

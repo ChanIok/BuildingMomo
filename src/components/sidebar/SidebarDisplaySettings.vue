@@ -25,6 +25,7 @@ import {
   type RenderQuality,
   type ShadowQualityMode,
 } from '@/stores/settingsStore'
+import { useEditorStore } from '@/stores/editorStore'
 import { useGameDataStore } from '@/stores/gameDataStore'
 import { useLoadingStore } from '@/stores/loadingStore'
 import { useI18n } from '@/composables/app/useI18n'
@@ -51,6 +52,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { ChevronDown, ChevronRight, CircleAlert } from 'lucide-vue-next'
 
 const settingsStore = useSettingsStore()
+const editorStore = useEditorStore()
 const gameDataStore = useGameDataStore()
 const loadingStore = useLoadingStore()
 const preparingEnvironment = computed(
@@ -100,9 +102,20 @@ function handleReleaseOffscreenCache() {
   notification.success(t('settings.offscreenCache.released'))
 }
 
-watch(furnitureRender, refreshResourceStats, { immediate: true })
+watch(
+  [
+    furnitureRender,
+    advancedExpanded,
+    () => editorStore.activeSchemeId,
+    () => editorStore.sceneVersion,
+    () => loadingStore.isLoading,
+  ],
+  refreshResourceStats,
+  { immediate: true }
+)
 let resourceStatsTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
+  refreshResourceStats()
   resourceStatsTimer = setInterval(refreshResourceStats, 1000)
 })
 onUnmounted(() => clearInterval(resourceStatsTimer))
