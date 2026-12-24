@@ -303,9 +303,11 @@ export function createOffscreenSchemePool(
     return options.getShadingQuality?.() ?? 'original'
   }
 
-  function clearForegroundUnused() {
+  // Prune only unreferenced entries from the shared assetCache so offscreen eviction
+  // never wipes warm idle batches or loaded models retained by the foreground layer.
+  function pruneSharedAssetCache() {
     try {
-      options.getForegroundLayer()?.clearUnused?.()
+      options.getForegroundLayer()?.getSharedAssets?.()?.assetCache?.clearUnused?.()
     } catch {
       // Ignore if foreground layer is already disposed.
     }
@@ -350,7 +352,7 @@ export function createOffscreenSchemePool(
 
     if (entry.activeRefs === 0 && (transient || entry.pendingDispose)) {
       disposeEntry(entry)
-      clearForegroundUnused()
+      pruneSharedAssetCache()
     }
 
     if (
@@ -375,7 +377,7 @@ export function createOffscreenSchemePool(
     }
     syncPoolCount()
     if (disposedAny) {
-      clearForegroundUnused()
+      pruneSharedAssetCache()
     }
     if (safeLimit === 0 && totalActiveRefs === 0 && entries.size === 0) {
       releaseGrassLease()
@@ -392,8 +394,8 @@ export function createOffscreenSchemePool(
     entries.clear()
     boundsCache.clear()
     syncPoolCount()
-    if (disposedAny || totalActiveRefs === 0) {
-      clearForegroundUnused()
+    if (disposedAny) {
+      pruneSharedAssetCache()
     }
     if (totalActiveRefs === 0) {
       releaseGrassLease()
@@ -476,7 +478,7 @@ export function createOffscreenSchemePool(
       // Refresh LRU recency by moving to map tail.
       entries.delete(schemeId)
       if (existing.tiersKey !== tiersKey || existing.quality !== quality) {
-        if (retireEntry(existing)) clearForegroundUnused()
+        if (retireEntry(existing)) pruneSharedAssetCache()
       } else {
         entries.set(schemeId, existing)
         pinEntry(existing)
@@ -1022,7 +1024,7 @@ export function createOffscreenSchemePool(
             }
           }
           if (changed) syncPoolCount()
-          if (disposedAny) clearForegroundUnused()
+          if (disposedAny) pruneSharedAssetCache()
         }
       )
     }

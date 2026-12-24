@@ -334,9 +334,6 @@ const snapTemporarilyDisabled = computed(() => input.active('transform.disableSn
 const effectiveTranslationSnap = computed(() =>
   snapTemporarilyDisabled.value ? undefined : settingsStore.settings.translationSnap || undefined
 )
-const effectiveRotationSnap = computed(() =>
-  snapTemporarilyDisabled.value ? undefined : settingsStore.settings.rotationSnap || undefined
-)
 
 // 创建共享的 isTransformDragging ref
 const isTransformDragging = ref(false)
@@ -2705,7 +2702,6 @@ onDeactivated(() => {
           :space="transformSpace"
           :size="gizmoSize"
           :translationSnap="effectiveTranslationSnap"
-          :rotationSnap="effectiveRotationSnap"
           @dragging="handleGizmoDragging"
           @mouseDown="handleGizmoMouseDown"
           @mouseUp="handleGizmoMouseUp"

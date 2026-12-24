@@ -48,6 +48,43 @@ import {
 
 // 关闭家具限制检测时，仅 Gizmo 使用 0.01 作为最终绝对 Scale 下限。
 const DEFAULT_GIZMO_MIN_SCALE = 0.01
+// 视线与旋转平面法线夹角过小（接近擦边/正交侧视）时改用相机平面切向投影。
+const EDGE_ON_ROTATE_DOT_THRESHOLD = 0.2
+
+interface ClientPoint {
+  clientX: number
+  clientY: number
+}
+
+function readEventClientPoint(raw: any): ClientPoint | null {
+  if (!raw) return null
+  const source = raw.changedTouches?.[0] ?? raw.touches?.[0] ?? raw
+  if (
+    typeof source.clientX === 'number' &&
+    typeof source.clientY === 'number' &&
+    Number.isFinite(source.clientX) &&
+    Number.isFinite(source.clientY)
+  ) {
+    return { clientX: source.clientX, clientY: source.clientY }
+  }
+  return null
+}
+
+function extractClientPoint(event?: any): ClientPoint | null {
+  return (
+    readEventClientPoint(event?.sourceEvent) ??
+    readEventClientPoint(event) ??
+    (typeof window !== 'undefined' ? readEventClientPoint((window as any).event) : null)
+  )
+}
+
+function extractPointerId(event?: any): number | null {
+  const raw =
+    event?.sourceEvent ??
+    event ??
+    (typeof window !== 'undefined' ? (window as any).event : undefined)
+  return typeof raw?.pointerId === 'number' ? raw.pointerId : null
+}
 
 interface SlidePathGizmoBridge {
   updateItemWorldMatrices: (idToWorldMatrixMap: Map<string, Matrix4>) => void
@@ -68,7 +105,7 @@ export function useThreeTransformGizmo(
   slidePathBridge?: SlidePathGizmoBridge
 ) {
   const gizmoStartMatrix = markRaw(new Matrix4())
-  const itemStartWorldMatrices = ref(new Map<string, Matrix4>())
+  const itemStartWorldMatrices = shallowRef(new Map<string, Matrix4>())
   const hasStartedTransform = ref(false)
 
   const isRotateMode = ref(false)
@@ -76,12 +113,12 @@ export function useThreeTransformGizmo(
   const startMouseAngle = ref(0)
   const startGizmoRotation = markRaw(new Euler())
   const hasInitializedRotation = ref(false)
-  const lastRotationMatrices = ref<Map<string, Matrix4> | null>(null)
-  const lastTranslateMatrices = ref<Map<string, Matrix4> | null>(null)
+  const lastRotationMatrices = shallowRef<Map<string, Matrix4> | null>(null)
+  const lastTranslateMatrices = shallowRef<Map<string, Matrix4> | null>(null)
   // 缩放拖拽始终基于 mouseDown 时的数据快照计算，避免逐帧累乘产生精度漂移。
-  const scaleStartItems = ref<AppItem[]>([])
+  const scaleStartItems = shallowRef<AppItem[]>([])
   // 保存最后一次合法预览，mouseUp 时直接提交同一份结果，保证预览与落盘一致。
-  const lastScalePreviewItems = ref<AppItem[] | null>(null)
+  const lastScalePreviewItems = shallowRef<AppItem[] | null>(null)
   // Pivot 的起始缩放用于把 TransformControls 的绝对 scale 还原为本次相对倍率。
   const gizmoStartScale = markRaw(new Vector3(1, 1, 1))
   // 固定拖拽开始时的 Pivot 世界姿态，多选位置始终围绕同一个参考系缩放。
@@ -95,6 +132,13 @@ export function useThreeTransformGizmo(
   let isDragSessionActive = false
   let dragSessionGeneration = 0
   let activeDragSchemeId: string | null = null
+  let rotateDragMode: 'plane' | 'tangent' = 'plane'
+  let rotateHasBasisRotation = false
+  let rotateTangentRadius = 1
+  let lastAppliedRotateAngle: number | null = null
+  let selectionHasScaleCompensation = false
+  let rotatePointerMoveHandler: ((evt: PointerEvent) => void) | null = null
+  let rotatePointerId: number | null = null
   // 拖拽开始时记录的节点世界坐标，用于判断是否有实际移动
   const slidePathPointStartPosition = markRaw(new Vector3())
   interface CachedSlidePathDrag {
@@ -110,29 +154,31 @@ export function useThreeTransformGizmo(
   const scratchDeltaMatrix = markRaw(new Matrix4())
   const scratchInverseStartMatrix = markRaw(new Matrix4())
   const scratchMouseNdc = markRaw(new Vector2())
-  const scratchPlaneNormal = markRaw(new Vector3())
   const scratchRotationEuler = markRaw(new Euler())
-  const scratchRotationMatrix = markRaw(new Matrix4())
-  const scratchPlane = markRaw(new Plane())
   const scratchRaycaster = markRaw(new Raycaster())
   const scratchIntersection = markRaw(new Vector3())
   const scratchLocalPos = markRaw(new Vector3())
   const scratchGizmoPos = markRaw(new Vector3())
   const scratchLocalRotationMatrix = markRaw(new Matrix4())
-  const scratchGizmoRotationMatrix = markRaw(new Matrix4())
-  const scratchGizmoRotationInverse = markRaw(new Matrix4())
   const scratchWorldRotationMatrix = markRaw(new Matrix4())
-  const scratchItemStartPos = markRaw(new Vector3())
   const scratchItemRelativePos = markRaw(new Vector3())
-  const scratchItemNewPos = markRaw(new Vector3())
   const scratchPivotDelta = markRaw(new Vector3())
   const scratchStartPivotItemPos = markRaw(new Vector3())
+  const rotateBasisMatrix = markRaw(new Matrix4())
+  const rotateBasisInverse = markRaw(new Matrix4())
+  const rotatePlaneNormalWorld = markRaw(new Vector3())
+  const rotatePlane = markRaw(new Plane())
+  const rotateTangentPlane = markRaw(new Plane())
+  const rotateTangentDir = markRaw(new Vector3())
+  const scratchEye = markRaw(new Vector3())
+  const scratchCameraPos = markRaw(new Vector3())
 
   // Leading+trailing rAF gate so 250–1000Hz pointermove bursts execute at most once per frame
   // while preserving immediate first-event latency and synchronous mouseUp commit accuracy.
   let changeRafId: number | null = null
   let hasQueuedChange = false
   let queuedChangeEvent: any = undefined
+  let queuedChangePoint: ClientPoint | null = null
 
   function cancelQueuedChange() {
     if (changeRafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -141,6 +187,7 @@ export function useThreeTransformGizmo(
     changeRafId = null
     hasQueuedChange = false
     queuedChangeEvent = undefined
+    queuedChangePoint = null
   }
 
   const editorStore = useEditorStore()
@@ -199,6 +246,13 @@ export function useThreeTransformGizmo(
     isTransformDragging,
     isSnapTemporarilyDisabled,
     getActiveGizmoMode: () => activeGizmoMode ?? editorStore.gizmoMode,
+    shouldBypassPointerMove: (controls, pointer) => {
+      if (!isRotateMode.value || !rotateAxis.value || !isTransformDragging.value) return false
+      if (rotatePointerMoveHandler === null) return false
+      if (!controls?.dragging) return false
+      if (pointer && typeof pointer.button === 'number' && pointer.button !== -1) return false
+      return true
+    },
     onTranslate: previewTranslation,
   })
 
@@ -269,65 +323,90 @@ export function useThreeTransformGizmo(
     return areSlidePathPointsEqual(drag.committedPoints, getSlidePathPoints(currentItem))
   }
 
+  function resolveActiveCamera(): Camera | null {
+    const cameraComponent = activeCameraRef?.value
+    if (!cameraComponent) return null
+    return (cameraComponent?.value || cameraComponent?.instance || cameraComponent) as Camera | null
+  }
+
+  function clearRotatePointerTracking() {
+    if (
+      rotatePointerMoveHandler &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('pointermove', rotatePointerMoveHandler)
+    }
+    rotatePointerMoveHandler = null
+    rotatePointerId = null
+  }
+
+  function setupRotatePointerTracking(pointerId: number | null) {
+    clearRotatePointerTracking()
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+
+    rotatePointerId = pointerId
+    rotatePointerMoveHandler = (evt: PointerEvent) => {
+      if (!isTransformDragging.value || !isRotateMode.value || !rotateAxis.value) return
+      if (rotatePointerId === null && typeof evt.pointerId === 'number') {
+        rotatePointerId = evt.pointerId
+      }
+      if (rotatePointerId !== null && evt.pointerId !== rotatePointerId) return
+      if (!Number.isFinite(evt.clientX) || !Number.isFinite(evt.clientY)) return
+
+      enqueueGizmoChange(evt, { clientX: evt.clientX, clientY: evt.clientY })
+    }
+
+    document.addEventListener('pointermove', rotatePointerMoveHandler, { passive: true })
+  }
+
   /**
-   * 计算鼠标在旋转平面上的角度
-   * @param gizmoWorldPos Gizmo 中心的世界坐标
-   * @param mouseClientX 鼠标 X 坐标
-   * @param mouseClientY 鼠标 Y 坐标
-   * @param camera 当前相机
-   * @param axis 旋转轴
-   * @param containerRect 容器的布局信息
-   * @returns 角度（弧度），失败返回 null
+   * 采样指针对应的旋转角（弧度）：
+   * - 常规视角：射线与旋转平面求交取极角，越过地平线时退化为射线方向在旋转平面上的投影以保持连续；
+   * - 擦边/侧视视角：射线与相机朝向平面求交并沿环切线方向投影，避免交点发散或无交点。
    */
-  function calculateRotationAngle(
-    gizmoWorldPos: Vector3,
+  function sampleRotateAngle(
     mouseClientX: number,
     mouseClientY: number,
     camera: Camera,
     axis: 'X' | 'Y' | 'Z',
     containerRect: { left: number; top: number; width: number; height: number }
   ): number | null {
+    if (containerRect.width <= 0 || containerRect.height <= 0) {
+      return null
+    }
+
     scratchMouseNdc.set(
       ((mouseClientX - containerRect.left) / containerRect.width) * 2 - 1,
       -((mouseClientY - containerRect.top) / containerRect.height) * 2 + 1
     )
+    scratchRaycaster.setFromCamera(scratchMouseNdc, camera)
 
-    if (axis === 'X') {
-      scratchPlaneNormal.set(1, 0, 0)
-    } else if (axis === 'Y') {
-      scratchPlaneNormal.set(0, 1, 0)
-    } else {
-      scratchPlaneNormal.set(0, 0, 1)
+    if (rotateDragMode === 'tangent') {
+      const hit = scratchRaycaster.ray.intersectPlane(rotateTangentPlane, scratchIntersection)
+      if (!hit) return null
+      const offset = scratchIntersection.sub(gizmoStartPosition).dot(rotateTangentDir)
+      return offset / rotateTangentRadius
     }
 
-    const effectiveRotation = getEffectiveGizmoRotation()
-    const hasRotation =
-      effectiveRotation.x !== 0 || effectiveRotation.y !== 0 || effectiveRotation.z !== 0
-    if (hasRotation) {
-      scratchRotationEuler.set(
-        (effectiveRotation.x * Math.PI) / 180,
-        (effectiveRotation.y * Math.PI) / 180,
-        -(effectiveRotation.z * Math.PI) / 180,
-        'ZYX'
-      )
-      scratchRotationMatrix.makeRotationFromEuler(scratchRotationEuler)
-      if (pivotRef.value) {
-        scratchPlaneNormal.applyMatrix4(scratchRotationMatrix)
+    const hit = scratchRaycaster.ray.intersectPlane(rotatePlane, scratchIntersection)
+    if (hit) {
+      scratchLocalPos.subVectors(scratchIntersection, gizmoStartPosition)
+      if (scratchLocalPos.lengthSq() < 1e-8) {
+        return null
+      }
+    } else {
+      const dirDot = scratchRaycaster.ray.direction.dot(rotatePlaneNormalWorld)
+      scratchLocalPos
+        .copy(scratchRaycaster.ray.direction)
+        .addScaledVector(rotatePlaneNormalWorld, -dirDot)
+      if (scratchLocalPos.lengthSq() < 1e-8) {
+        return null
       }
     }
 
-    scratchPlane.setFromNormalAndCoplanarPoint(scratchPlaneNormal, gizmoWorldPos)
-    scratchRaycaster.setFromCamera(scratchMouseNdc, camera)
-    const hit = scratchRaycaster.ray.intersectPlane(scratchPlane, scratchIntersection)
-
-    if (!hit) {
-      return null
-    }
-
-    scratchLocalPos.subVectors(scratchIntersection, gizmoWorldPos)
-    if (hasRotation) {
-      scratchRotationMatrix.invert()
-      scratchLocalPos.applyMatrix4(scratchRotationMatrix)
+    if (rotateHasBasisRotation) {
+      scratchLocalPos.applyMatrix4(rotateBasisInverse)
     }
 
     if (axis === 'X') {
@@ -337,6 +416,92 @@ export function useThreeTransformGizmo(
       return Math.atan2(scratchLocalPos.x, scratchLocalPos.z)
     }
     return Math.atan2(scratchLocalPos.y, scratchLocalPos.x)
+  }
+
+  function initializeRotateSession(
+    axis: 'X' | 'Y' | 'Z',
+    pivot: Object3D,
+    controls: any,
+    startEvent?: any
+  ) {
+    isRotateMode.value = true
+    rotateAxis.value = axis
+    startGizmoRotation.copy(pivot.rotation)
+    hasInitializedRotation.value = false
+    lastAppliedRotateAngle = null
+
+    rotateHasBasisRotation =
+      startGizmoRotation.x !== 0 || startGizmoRotation.y !== 0 || startGizmoRotation.z !== 0
+    rotateBasisMatrix.makeRotationFromEuler(startGizmoRotation)
+    rotateBasisInverse.copy(rotateBasisMatrix).invert()
+
+    if (axis === 'X') {
+      rotatePlaneNormalWorld.set(1, 0, 0)
+    } else if (axis === 'Y') {
+      rotatePlaneNormalWorld.set(0, 1, 0)
+    } else {
+      rotatePlaneNormalWorld.set(0, 0, 1)
+    }
+    if (rotateHasBasisRotation) {
+      rotatePlaneNormalWorld.applyMatrix4(rotateBasisMatrix).normalize()
+    }
+
+    rotatePlane.setFromNormalAndCoplanarPoint(rotatePlaneNormalWorld, gizmoStartPosition)
+    rotateDragMode = 'plane'
+
+    const camera = resolveActiveCamera()
+    if (camera) {
+      camera.updateMatrixWorld()
+      const isOrtho = Boolean((camera as any).isOrthographicCamera)
+      if (isOrtho) {
+        camera.getWorldDirection(scratchEye).negate().normalize()
+      } else {
+        scratchCameraPos.setFromMatrixPosition(camera.matrixWorld)
+        scratchEye.subVectors(scratchCameraPos, gizmoStartPosition)
+        if (scratchEye.lengthSq() > 1e-10) {
+          scratchEye.normalize()
+        } else {
+          camera.getWorldDirection(scratchEye).negate().normalize()
+        }
+      }
+
+      if (Math.abs(scratchEye.dot(rotatePlaneNormalWorld)) < EDGE_ON_ROTATE_DOT_THRESHOLD) {
+        rotateDragMode = 'tangent'
+        rotateTangentPlane.setFromNormalAndCoplanarPoint(scratchEye, gizmoStartPosition)
+        rotateTangentDir.crossVectors(rotatePlaneNormalWorld, scratchEye).normalize()
+
+        const zoom = Math.max((camera as any).zoom || 1, 1e-6)
+        let factor: number
+        if (isOrtho) {
+          factor = Math.abs((camera as any).top - (camera as any).bottom) / zoom
+        } else {
+          const dist = gizmoStartPosition.distanceTo(scratchCameraPos)
+          const fovRad = (((camera as any).fov || 50) * Math.PI) / 180
+          factor = dist * Math.min((1.9 * Math.tan(fovRad * 0.5)) / zoom, 7)
+        }
+        const controlsSize =
+          typeof controls?.size === 'number' && controls.size > 0 ? controls.size : 1
+        rotateTangentRadius = Math.max((factor * controlsSize) / 7, 1e-3)
+      }
+    }
+
+    // 在 mouseDown 时立即采样起始角，避免首次移动被吞掉造成起手迟滞。
+    const initialPoint = extractClientPoint(startEvent)
+    if (initialPoint && camera && uiStore.editorContainerRect) {
+      const initialAngle = sampleRotateAngle(
+        initialPoint.clientX,
+        initialPoint.clientY,
+        camera,
+        axis,
+        uiStore.editorContainerRect
+      )
+      if (initialAngle !== null) {
+        startMouseAngle.value = initialAngle
+        hasInitializedRotation.value = true
+      }
+    }
+
+    setupRotatePointerTracking(extractPointerId(startEvent))
   }
 
   const shouldShowGizmo = computed(
@@ -439,6 +604,9 @@ export function useThreeTransformGizmo(
     },
     (controls, prevControls) => {
       if (prevControls && prevControls !== controls) {
+        if (isDragSessionActive || isTransformDragging.value) {
+          cancelTransform()
+        }
         touchTranslateController.unpatchTransformControlsPointerMove(
           prevControls as PatchedTransformControls
         )
@@ -459,6 +627,8 @@ export function useThreeTransformGizmo(
     isTransformDragging.value = true
     hasStartedTransform.value = false
     activeDragSchemeId = editorStore.activeSchemeId
+    cancelQueuedChange()
+    clearRotatePointerTracking()
 
     // 飞花道节点拖拽：只记录起始位置和已提交点位快照，不走常规物品的矩阵快照流程
     const targetSlidePathPoint = getActiveSlidePathPointTarget()
@@ -511,15 +681,13 @@ export function useThreeTransformGizmo(
     touchTranslateController.beginSession(startEvent, gizmoStartPosition)
 
     if (activeGizmoMode === 'rotate' && transformRef?.value) {
-      const controls = transformRef.value.instance || transformRef.value.value
-      if (controls && controls.axis) {
-        const axis = controls.axis.toUpperCase()
-        if (axis === 'X' || axis === 'Y' || axis === 'Z') {
-          isRotateMode.value = true
-          rotateAxis.value = axis as 'X' | 'Y' | 'Z'
-          startGizmoRotation.copy(pivot.rotation)
-          hasInitializedRotation.value = false
-        }
+      const controls = transformRef.value.instance || transformRef.value.value || transformRef.value
+      const axis = typeof controls?.axis === 'string' ? controls.axis.toUpperCase() : null
+      if (axis === 'X' || axis === 'Y' || axis === 'Z') {
+        initializeRotateSession(axis, pivot, controls, startEvent)
+      } else {
+        isRotateMode.value = false
+        rotateAxis.value = null
       }
     } else {
       isRotateMode.value = false
@@ -556,6 +724,7 @@ export function useThreeTransformGizmo(
     activeGizmoMode = null
     activeDragSchemeId = null
     cancelQueuedChange()
+    clearRotatePointerTracking()
     touchTranslateController.resetSession()
 
     isTransformDragging.value = false
@@ -566,6 +735,10 @@ export function useThreeTransformGizmo(
     isRotateMode.value = false
     rotateAxis.value = null
     hasInitializedRotation.value = false
+    rotateDragMode = 'plane'
+    rotateHasBasisRotation = false
+    lastAppliedRotateAngle = null
+    selectionHasScaleCompensation = false
     lastRotationMatrices.value = null
     lastTranslateMatrices.value = null
     // 清除缩放快照和预览，防止下一次拖拽复用旧选区。
@@ -709,16 +882,21 @@ export function useThreeTransformGizmo(
     rawWorldMatrices: Map<string, Matrix4>,
     previewItems?: Map<string, AppItem>
   ): Map<string, Matrix4> {
+    if (!previewItems && !selectionHasScaleCompensation) {
+      return rawWorldMatrices
+    }
+
     // Gizmo 拖拽时，画面要和“静止渲染”看到的一样，
     // 但 mouseUp 提交仍然要写 raw matrix，所以这里单独生成一份 display matrix。
     const displayMatrices = new Map<string, Matrix4>()
     const currentMode = settingsStore.settings.threeDisplayMode
+    const itemsMap = previewItems ? null : editorStore.itemsMap
     // 只有白名单物品才需要 sizeX / modelBox；懒加载避免全选大量非白名单时白跑一遍几何查询。
     let modelManager: ReturnType<typeof getThreeModelManager> | null = null
 
     for (const [id, worldMatrix] of rawWorldMatrices.entries()) {
       // 缩放预览优先读取临时物品，否则补偿逻辑会错误使用 Store 中的旧 Scale。
-      const item = previewItems?.get(id) ?? editorStore.itemsMap.get(id)
+      const item = previewItems ? previewItems.get(id) : itemsMap!.get(id)
       if (!item) {
         displayMatrices.set(id, worldMatrix)
         continue
@@ -755,7 +933,7 @@ export function useThreeTransformGizmo(
     return displayMatrices
   }
 
-  async function applyGizmoChange(event?: any) {
+  async function applyGizmoChange(event?: any, clientPointOverride?: ClientPoint | null) {
     if (!isTransformDragging.value) return
 
     const pivot = pivotRef.value
@@ -851,27 +1029,17 @@ export function useThreeTransformGizmo(
 
     if (isRotateMode.value && rotateAxis.value) {
       pivot.rotation.copy(startGizmoRotation)
-    }
 
-    if (
-      isRotateMode.value &&
-      rotateAxis.value &&
-      activeCameraRef?.value &&
-      uiStore.editorContainerRect
-    ) {
-      const mouseEvent = event?.sourceEvent || (window as any).event
-      if (mouseEvent && mouseEvent.clientX !== undefined && mouseEvent.clientY !== undefined) {
-        const cameraComponent = activeCameraRef.value
-        const camera = cameraComponent?.value || cameraComponent?.instance || cameraComponent
-        scratchGizmoPos.setFromMatrixPosition(pivot.matrixWorld)
-
-        const currentAngle = calculateRotationAngle(
-          scratchGizmoPos,
-          mouseEvent.clientX,
-          mouseEvent.clientY,
+      const camera = resolveActiveCamera()
+      const containerRect = uiStore.editorContainerRect
+      const clientPoint = clientPointOverride ?? extractClientPoint(event)
+      if (camera && containerRect && clientPoint) {
+        const currentAngle = sampleRotateAngle(
+          clientPoint.clientX,
+          clientPoint.clientY,
           camera,
           rotateAxis.value,
-          uiStore.editorContainerRect
+          containerRect
         )
 
         if (currentAngle !== null) {
@@ -882,10 +1050,12 @@ export function useThreeTransformGizmo(
           }
 
           let deltaAngle = currentAngle - startMouseAngle.value
-          if (deltaAngle > Math.PI) {
-            deltaAngle -= 2 * Math.PI
-          } else if (deltaAngle < -Math.PI) {
-            deltaAngle += 2 * Math.PI
+          if (rotateDragMode === 'plane') {
+            if (deltaAngle > Math.PI) {
+              deltaAngle -= 2 * Math.PI
+            } else if (deltaAngle < -Math.PI) {
+              deltaAngle += 2 * Math.PI
+            }
           }
 
           if (
@@ -897,6 +1067,12 @@ export function useThreeTransformGizmo(
             deltaAngle = Math.round(deltaAngle / snapRad) * snapRad
           }
 
+          const prevAppliedAngle = lastAppliedRotateAngle ?? 0
+          if (Math.abs(deltaAngle - prevAppliedAngle) <= 1e-9) {
+            return
+          }
+          lastAppliedRotateAngle = deltaAngle
+
           if (rotateAxis.value === 'X') {
             scratchLocalRotationMatrix.makeRotationX(deltaAngle)
           } else if (rotateAxis.value === 'Y') {
@@ -905,27 +1081,29 @@ export function useThreeTransformGizmo(
             scratchLocalRotationMatrix.makeRotationZ(deltaAngle)
           }
 
-          scratchGizmoRotationMatrix.makeRotationFromEuler(pivot.rotation)
-          scratchGizmoRotationInverse.copy(scratchGizmoRotationMatrix).invert()
-          scratchWorldRotationMatrix
-            .multiplyMatrices(scratchGizmoRotationMatrix, scratchLocalRotationMatrix)
-            .multiply(scratchGizmoRotationInverse)
+          if (rotateHasBasisRotation) {
+            scratchWorldRotationMatrix
+              .multiplyMatrices(rotateBasisMatrix, scratchLocalRotationMatrix)
+              .multiply(rotateBasisInverse)
+          } else {
+            scratchWorldRotationMatrix.copy(scratchLocalRotationMatrix)
+          }
+
+          // 将绕 Pivot 公转与自转合并为单个刚体矩阵 T(P) * R * T(-P)，避免逐物品二次矩阵乘法。
+          scratchGizmoPos.copy(gizmoStartPosition)
+          scratchItemRelativePos.copy(scratchGizmoPos).applyMatrix4(scratchWorldRotationMatrix)
+          scratchWorldRotationMatrix.setPosition(
+            scratchGizmoPos.x - scratchItemRelativePos.x,
+            scratchGizmoPos.y - scratchItemRelativePos.y,
+            scratchGizmoPos.z - scratchItemRelativePos.z
+          )
 
           const newWorldMatrices = new Map<string, Matrix4>()
-
           for (const [id, startMatrix] of itemStartWorldMatrices.value.entries()) {
-            scratchItemStartPos.setFromMatrixPosition(startMatrix)
-            scratchItemRelativePos
-              .subVectors(scratchItemStartPos, scratchGizmoPos)
-              .applyMatrix4(scratchWorldRotationMatrix)
-            scratchItemNewPos.addVectors(scratchGizmoPos, scratchItemRelativePos)
-
-            const newMatrix = new Matrix4().multiplyMatrices(
-              scratchWorldRotationMatrix,
-              startMatrix
+            newWorldMatrices.set(
+              id,
+              new Matrix4().multiplyMatrices(scratchWorldRotationMatrix, startMatrix)
             )
-            newMatrix.setPosition(scratchItemNewPos)
-            newWorldMatrices.set(id, newMatrix)
           }
 
           if (!hasStartedTransform.value) {
@@ -1006,28 +1184,48 @@ export function useThreeTransformGizmo(
       changeRafId = null
       if (!hasQueuedChange) return
       const nextEvent = queuedChangeEvent
+      const nextPoint = queuedChangePoint
       hasQueuedChange = false
       queuedChangeEvent = undefined
+      queuedChangePoint = null
       if (isTransformDragging.value) {
         // Re-arm cooldown before running so pointermove bursts in this frame defer to the next frame.
         scheduleChangeCooldown()
-        void applyGizmoChange(nextEvent)
+        void applyGizmoChange(nextEvent, nextPoint)
       }
     })
   }
 
-  function handleGizmoChange(event?: any): Promise<void> | void {
+  function enqueueGizmoChange(
+    event?: any,
+    rotatePoint: ClientPoint | null = null
+  ): Promise<void> | void {
     if (!isTransformDragging.value) return
     if (typeof requestAnimationFrame !== 'function') {
-      return applyGizmoChange(event)
+      return applyGizmoChange(event, rotatePoint)
     }
     if (changeRafId !== null) {
       hasQueuedChange = true
       queuedChangeEvent = event
+      if (rotatePoint !== null) {
+        queuedChangePoint = rotatePoint
+      }
       return
     }
     scheduleChangeCooldown()
-    return applyGizmoChange(event)
+    return applyGizmoChange(event, rotatePoint)
+  }
+
+  function handleGizmoChange(event?: any): Promise<void> | void {
+    if (!isTransformDragging.value) return
+    let rotatePoint: ClientPoint | null = null
+    if (isRotateMode.value && rotateAxis.value) {
+      // 同步复位 Pivot 旋转，防止 rAF 合并期间 TransformControls 改写四元数导致旋转环抖动。
+      pivotRef.value?.rotation.copy(startGizmoRotation)
+      // 在同步事件栈内立刻快照坐标，避免 rAF 回调里 window.event 已清空导致丢帧。
+      rotatePoint = extractClientPoint(event)
+    }
+    return enqueueGizmoChange(event, rotatePoint)
   }
 
   function handleGizmoMouseUp() {
@@ -1046,8 +1244,9 @@ export function useThreeTransformGizmo(
     }
     if (hasQueuedChange) {
       const nextEvent = queuedChangeEvent
+      const nextPoint = queuedChangePoint
       cancelQueuedChange()
-      void applyGizmoChange(nextEvent)
+      void applyGizmoChange(nextEvent, nextPoint)
     } else {
       cancelQueuedChange()
     }
@@ -1154,6 +1353,20 @@ export function useThreeTransformGizmo(
       return
     }
 
+    if (
+      isRotateMode.value &&
+      lastAppliedRotateAngle !== null &&
+      Math.abs(lastAppliedRotateAngle) <= 1e-9
+    ) {
+      updateSelectedInstancesMatrix(
+        buildDisplayWorldMatricesMap(itemStartWorldMatrices.value),
+        false
+      )
+      slidePathBridge?.updateItemWorldMatrices(itemStartWorldMatrices.value)
+      endTransform()
+      return
+    }
+
     let newWorldMatrices: Map<string, Matrix4> | null = null
     if (isRotateMode.value && lastRotationMatrices.value) {
       newWorldMatrices = lastRotationMatrices.value
@@ -1169,13 +1382,14 @@ export function useThreeTransformGizmo(
       slidePathBridge?.updateItemWorldMatrices(newWorldMatrices)
 
       const updates: Parameters<typeof commitBatchedTransform>[0] = []
+      const itemsMap = activeGizmoMode === 'translate' ? editorStore.itemsMap : null
       for (const [id, worldMatrix] of newWorldMatrices.entries()) {
         if (activeGizmoMode === 'translate') {
           // 平移只提交位置，避免矩阵分解改写未变化的旋转；拖回起点不产生空事务。
           const position = matrixTransform.worldPositionToData(
-            new Vector3().setFromMatrixPosition(worldMatrix)
+            scratchPivotDelta.setFromMatrixPosition(worldMatrix)
           )
-          const item = editorStore.itemsMap.get(id)
+          const item = itemsMap!.get(id)
           if (
             item &&
             (Math.abs(position.x - item.x) > 1e-6 ||
@@ -1201,10 +1415,16 @@ export function useThreeTransformGizmo(
   function buildItemWorldMatricesMap(selectedIds: Set<string>): Map<string, Matrix4> {
     const itemsMap = editorStore.itemsMap
     const items: AppItem[] = []
+    let hasComp = false
     for (const id of selectedIds) {
       const item = itemsMap.get(id)
-      if (item) items.push(item)
+      if (!item) continue
+      items.push(item)
+      if (!hasComp && hasScaleRenderCompensation(item.gameId)) {
+        hasComp = true
+      }
     }
+    selectionHasScaleCompensation = hasComp
     return buildWorldMatricesFromItems(items)
   }
 
@@ -1237,6 +1457,7 @@ export function useThreeTransformGizmo(
     if (isDragSessionActive || isTransformDragging.value) {
       endTransform()
     }
+    clearRotatePointerTracking()
     touchTranslateController.cleanup()
     snapEngine.dispose()
   })

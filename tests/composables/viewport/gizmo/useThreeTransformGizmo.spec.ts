@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useInputStore } from '@/stores/inputStore'
 import { effectScope, markRaw, nextTick, reactive, ref } from 'vue'
-import { Euler, Matrix4, Object3D, OrthographicCamera, Vector3 } from 'three'
+import { Euler, Matrix4, Object3D, OrthographicCamera, PerspectiveCamera, Vector3 } from 'three'
 import type { AppItem } from '@/types/editor'
 
 const hoisted = vi.hoisted(() => ({
@@ -18,6 +18,15 @@ const hoisted = vi.hoisted(() => ({
     },
     getEffectiveCoordinateRotation: () => null as { x: number; y: number; z: number } | null,
     editorContainerRect: { left: 0, top: 0, width: 1000, height: 1000 },
+  },
+  settings: {
+    inputBindings: {} as Record<string, string>,
+    threeDisplayMode: 'box' as 'box' | 'icon' | 'simple-box' | 'model',
+    enableSurfaceSnap: true,
+    surfaceSnapThreshold: 20,
+    translationSnap: 0,
+    rotationSnap: 0,
+    enableLimitDetection: false,
   },
   // 必须是单例：测试里要修改它，gizmo 内部读的也必须是同一份。
   editorStore: {
@@ -66,13 +75,7 @@ vi.mock('@/stores/gameDataStore', () => ({
 
 vi.mock('@/stores/settingsStore', () => ({
   useSettingsStore: () => ({
-    settings: reactive({
-      inputBindings: {},
-      threeDisplayMode: 'box',
-      enableSurfaceSnap: true,
-      surfaceSnapThreshold: 20,
-      translationSnap: 0,
-    }),
+    settings: hoisted.settings,
   }),
 }))
 
@@ -157,6 +160,15 @@ function gizmoFixture(options?: {
   hoisted.transactions.length = 0
   hoisted.pasteCalls = 0
   hoisted.slidePathWorldPoint = null
+  hoisted.settings = reactive({
+    inputBindings: {},
+    threeDisplayMode: 'box',
+    enableSurfaceSnap: true,
+    surfaceSnapThreshold: 20,
+    translationSnap: 0,
+    rotationSnap: 0,
+    enableLimitDetection: false,
+  })
   hoisted.uiStore = reactive({
     activeSlidePathPoint: null as { itemId: string; pointIndex: number } | null,
     setActiveSlidePathPoint(next: { itemId: string; pointIndex: number } | null) {
@@ -744,6 +756,441 @@ describe('useThreeTransformGizmo 拖拽提交', () => {
     } finally {
       scope.stop()
       hoisted.enableWatch = false
+    }
+  })
+})
+
+describe('useThreeTransformGizmo 旋转交互与极大方案响应', () => {
+  function stubRafQueue() {
+    let nextRafId = 1
+    const rafCallbacks = new Map<number, FrameRequestCallback>()
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      rafCallbacks.set(id, cb)
+      return id
+    })
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      rafCallbacks.delete(id)
+    })
+    return {
+      rafCallbacks,
+      flushOneFrame() {
+        const batch = [...rafCallbacks.entries()]
+        rafCallbacks.clear()
+        for (const [, cb] of batch) cb(16)
+      },
+    }
+  }
+
+  function extractYawDeg(matrix: Matrix4): number {
+    const local = new Matrix4().makeScale(1, -1, 1).multiply(matrix)
+    const euler = new Euler().setFromRotationMatrix(local, 'ZYX')
+    return (euler.z * 180) / Math.PI
+  }
+
+  it('continues rotating smoothly across multi-frame rAF bursts when cientos emits no event and window.event is absent in rAF', () => {
+    const originalWindow = (globalThis as any).window
+    const win: Record<string, any> = { matchMedia: () => ({ matches: false }) }
+    ;(globalThis as any).window = win
+    const { flushOneFrame } = stubRafQueue()
+
+    try {
+      const fixture = gizmoFixture()
+      hoisted.editorStore.gizmoMode = 'rotate'
+      fixture.controls.axis = 'Z'
+      fixture.pivot.position.set(0, 0, 0)
+      fixture.pivot.rotation.set(0, 0, 0)
+      fixture.items[0]!.x = 100
+      fixture.items[0]!.y = 0
+      hoisted.editorStore.itemsMap = new Map(fixture.items.map((i) => [i.internalId, i]))
+
+      // mouseDown at +X (clientX=700, clientY=500 -> angle 0°); cientos passes undefined.
+      win.event = { clientX: 700, clientY: 500, pointerId: 1 }
+      fixture.gizmo.handleGizmoMouseDown()
+      win.event = undefined
+
+      // Frame 0 leading edge: first move to 30° applies immediately with zero dead-zone.
+      const rad = (deg: number) => (deg * Math.PI) / 180
+      const ptAtDeg = (deg: number) => ({
+        clientX: 500 + Math.cos(rad(deg)) * 200,
+        clientY: 500 - Math.sin(rad(deg)) * 200,
+        pointerId: 1,
+      })
+
+      win.event = ptAtDeg(30)
+      fixture.pivot.rotation.z = 1.23 // Simulate TransformControls mutating pivot before emitting change
+      fixture.gizmo.handleGizmoChange()
+      win.event = undefined
+
+      expect(fixture.previews).toHaveLength(1)
+      near(fixture.pivot.rotation.z, 0)
+      expect(
+        Math.abs(extractYawDeg(fixture.previews.at(-1)!.matrices.get('m')!) - -30)
+      ).toBeLessThan(1e-3)
+
+      // Frame 0 burst events while cooldown is armed: TransformControls mutates pivot; must reset synchronously.
+      win.event = ptAtDeg(45)
+      fixture.pivot.rotation.z = 2.5
+      fixture.gizmo.handleGizmoChange()
+      near(fixture.pivot.rotation.z, 0)
+
+      win.event = ptAtDeg(60)
+      fixture.pivot.rotation.z = 3.1
+      fixture.gizmo.handleGizmoChange()
+      near(fixture.pivot.rotation.z, 0)
+      win.event = undefined // Cleared before rAF fires, just like real browser rAF!
+
+      // Frame 1 rAF fires with window.event === undefined: MUST still apply 60°!
+      flushOneFrame()
+      expect(fixture.previews).toHaveLength(2)
+      expect(
+        Math.abs(extractYawDeg(fixture.previews.at(-1)!.matrices.get('m')!) - -60)
+      ).toBeLessThan(1e-3)
+
+      // Frame 1 continuous movement while re-armed cooldown stays active: queues 90°.
+      win.event = ptAtDeg(75)
+      fixture.gizmo.handleGizmoChange()
+      win.event = ptAtDeg(90)
+      fixture.gizmo.handleGizmoChange()
+      win.event = undefined
+
+      // Frame 2 rAF fires with window.event === undefined: MUST apply 90°!
+      flushOneFrame()
+      expect(fixture.previews).toHaveLength(3)
+      expect(
+        Math.abs(extractYawDeg(fixture.previews.at(-1)!.matrices.get('m')!) - -90)
+      ).toBeLessThan(1e-3)
+
+      // Mid-frame move to 120° followed immediately by mouseUp without waiting for next rAF.
+      win.event = ptAtDeg(120)
+      fixture.gizmo.handleGizmoChange()
+      win.event = undefined
+      fixture.gizmo.handleGizmoMouseUp()
+
+      expect(fixture.commits).toHaveLength(1)
+      const committed = (fixture.commits[0]!.updates as Array<{ rotation: { z: number } }>)[0]!
+      expect(Math.abs(committed.rotation.z - -120)).toBeLessThan(1e-3)
+    } finally {
+      vi.unstubAllGlobals()
+      if (originalWindow === undefined) delete (globalThis as any).window
+      else (globalThis as any).window = originalWindow
+    }
+  })
+
+  it('tracks rotate pointermove directly on document and bypasses TransformControls.pointerMove without window.event', async () => {
+    const originalWindow = (globalThis as any).window
+    const originalDocument = (globalThis as any).document
+    const docListeners = new Map<string, Set<(evt: any) => void>>()
+
+    ;(globalThis as any).window = { matchMedia: () => ({ matches: false }) }
+    ;(globalThis as any).document = {
+      addEventListener: (type: string, fn: (evt: any) => void) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set())
+        docListeners.get(type)!.add(fn)
+      },
+      removeEventListener: (type: string, fn: (evt: any) => void) => {
+        docListeners.get(type)?.delete(fn)
+      },
+    }
+
+    hoisted.enableWatch = true
+    const scope = effectScope()
+    try {
+      const originalPointerMove = vi.fn()
+      const controls: any = {
+        axis: 'Z',
+        dragging: false,
+        pointerMove: originalPointerMove,
+        pointerUp: vi.fn(),
+      }
+
+      const pivot = new Object3D()
+      const camera = new OrthographicCamera(-500, 500, 500, -500, 1, 2000)
+      camera.position.set(0, 0, 1000)
+      camera.lookAt(0, 0, 0)
+      camera.updateMatrixWorld(true)
+
+      const previews: Array<{ matrices: Map<string, Matrix4>; preview: boolean }> = []
+      const isTransformDragging = ref(false)
+      const targetItem = item('m', 100, 0)
+
+      hoisted.commits.length = 0
+      hoisted.settings = reactive({
+        inputBindings: {},
+        threeDisplayMode: 'box',
+        enableSurfaceSnap: true,
+        surfaceSnapThreshold: 20,
+        translationSnap: 0,
+        rotationSnap: 0,
+        enableLimitDetection: false,
+      })
+      hoisted.uiStore = reactive({
+        activeSlidePathPoint: null,
+        setActiveSlidePathPoint() {},
+        getEffectiveCoordinateRotation: () => null,
+        editorContainerRect: { left: 0, top: 0, width: 1000, height: 1000 },
+      })
+      setActivePinia(createPinia())
+      hoisted.editorStore = reactive({
+        activeSchemeId: 'scheme-1',
+        activeScheme: markRaw({
+          id: 'scheme-1',
+          items: ref([targetItem]),
+          selectedItemIds: ref(new Set(['m'])),
+          groupOrigins: ref(new Map<number, string>()),
+        }),
+        gizmoMode: 'rotate',
+        sceneVersion: 0,
+        selectionVersion: 0,
+        renderItemIds: null,
+        effectiveLockedGroupIds: new Set<number>(),
+        isItemVisible: () => true,
+        isItemEditable: () => true,
+        itemsMap: new Map([['m', targetItem]]),
+        triggerSceneUpdate() {},
+      }) as typeof hoisted.editorStore
+
+      const transformRef = ref<any>({ instance: controls })
+      const gizmo = scope.run(() =>
+        useThreeTransformGizmo(
+          { value: pivot } as any,
+          (matrices, preview) => previews.push({ matrices, preview: preview ?? false }),
+          isTransformDragging as any,
+          undefined,
+          { value: camera } as any,
+          transformRef
+        )
+      )!
+
+      controls.dragging = true
+      gizmo.handleGizmoMouseDown({ clientX: 700, clientY: 500, pointerId: 7 })
+      expect(docListeners.get('pointermove')?.size).toBe(1)
+
+      // TransformControls.pointerMove must be bypassed while rotate tracking owns drag.
+      controls.pointerMove({ x: 0.4, y: 0.4, button: -1 })
+      expect(originalPointerMove).not.toHaveBeenCalled()
+
+      // Stray second pointerId is ignored.
+      for (const fn of docListeners.get('pointermove') ?? []) {
+        fn({ clientX: 500, clientY: 300, pointerId: 99 })
+      }
+      expect(previews).toHaveLength(0)
+
+      // Active pointerId drives rotation directly with zero window.event dependency.
+      for (const fn of docListeners.get('pointermove') ?? []) {
+        fn({ clientX: 500, clientY: 300, pointerId: 7 })
+      }
+      expect(previews).toHaveLength(1)
+      expect(Math.abs(extractYawDeg(previews.at(-1)!.matrices.get('m')!) - -90)).toBeLessThan(1e-3)
+
+      gizmo.handleGizmoMouseUp()
+      expect(docListeners.get('pointermove')?.size ?? 0).toBe(0)
+      expect(hoisted.commits).toHaveLength(1)
+
+      // Replacing TransformControls mid-drag (camera switch / canvas re-init) must cancel drag and detach document listener.
+      previews.length = 0
+      controls.dragging = true
+      gizmo.handleGizmoMouseDown({ clientX: 700, clientY: 500, pointerId: 8 })
+      expect(docListeners.get('pointermove')?.size).toBe(1)
+      for (const fn of docListeners.get('pointermove') ?? []) {
+        fn({ clientX: 500, clientY: 300, pointerId: 8 })
+      }
+      expect(previews).toHaveLength(1)
+      expect(Math.abs(extractYawDeg(previews.at(-1)!.matrices.get('m')!) - -90)).toBeLessThan(1e-3)
+
+      transformRef.value = {
+        instance: { axis: 'Z', dragging: false, pointerMove: vi.fn(), pointerUp: vi.fn() },
+      }
+      await nextTick()
+      expect(isTransformDragging.value).toBe(false)
+      expect(docListeners.get('pointermove')?.size ?? 0).toBe(0)
+      expect(previews).toHaveLength(2)
+      expect(Math.abs(extractYawDeg(previews.at(-1)!.matrices.get('m')!))).toBeLessThan(1e-3)
+    } finally {
+      scope.stop()
+      hoisted.enableWatch = false
+      if (originalWindow === undefined) delete (globalThis as any).window
+      else (globalThis as any).window = originalWindow
+      if (originalDocument === undefined) delete (globalThis as any).document
+      else (globalThis as any).document = originalDocument
+    }
+  })
+
+  it('supports edge-on axis rotation in top view and stays continuous across the horizon in low-angle perspective view', async () => {
+    // 1. Edge-on X rotation in Top View (ortho camera looking down -Z: dot(eye, X) === 0).
+    const topFixture = gizmoFixture()
+    hoisted.editorStore.gizmoMode = 'rotate'
+    topFixture.controls.axis = 'X'
+    topFixture.pivot.position.set(0, 0, 0)
+    topFixture.items[0]!.x = 0
+    topFixture.items[0]!.y = 0
+    hoisted.editorStore.itemsMap = new Map(topFixture.items.map((i) => [i.internalId, i]))
+
+    topFixture.gizmo.handleGizmoMouseDown({ clientX: 500, clientY: 500 })
+    // Moving down on screen (-Y in top view) rotates positively around +X.
+    await topFixture.gizmo.handleGizmoChange({ clientX: 500, clientY: 650 })
+    expect(topFixture.previews.length).toBeGreaterThan(0)
+    topFixture.gizmo.handleGizmoMouseUp()
+    expect(topFixture.commits).toHaveLength(1)
+    const committedX = (topFixture.commits[0]!.updates as Array<{ rotation: { x: number } }>)[0]!
+      .rotation.x
+    expect(Math.abs(committedX)).toBeGreaterThan(10)
+
+    // 2. Low-angle perspective Z rotation crossing above the plane horizon (ray.intersectPlane === null).
+    const perspCamera = new PerspectiveCamera(50, 1, 10, 100000)
+    perspCamera.up.set(0, 0, 1)
+    perspCamera.position.set(0, -1000, 350) // |dot(eye, Z)| ~= 0.33 >= 0.2 -> planar dial mode
+    perspCamera.lookAt(0, 0, 0)
+    perspCamera.updateMatrixWorld(true)
+
+    const perspPivot = new Object3D()
+    const perspItem = item('p', 100, 0)
+    hoisted.commits.length = 0
+    hoisted.editorStore.activeScheme.items.value = [perspItem]
+    hoisted.editorStore.activeScheme.selectedItemIds.value = new Set(['p'])
+    hoisted.editorStore.itemsMap = new Map([['p', perspItem]])
+    hoisted.editorStore.gizmoMode = 'rotate'
+
+    const perspPreviews: Array<{ matrices: Map<string, Matrix4>; preview: boolean }> = []
+    const perspGizmo = useThreeTransformGizmo(
+      { value: perspPivot } as any,
+      (matrices, preview) => perspPreviews.push({ matrices, preview: preview ?? false }),
+      ref(false) as any,
+      undefined,
+      { value: perspCamera } as any,
+      { value: { instance: { axis: 'Z', dragging: false, pointerUp: vi.fn() } } } as any
+    )
+
+    // Start below horizon, then drag cursor up above horizon (clientY = 50 -> ray points upward, above Z=0 plane).
+    perspGizmo.handleGizmoMouseDown({ clientX: 650, clientY: 550 })
+    await perspGizmo.handleGizmoChange({ clientX: 650, clientY: 50 })
+    expect(perspPreviews.length).toBe(1)
+    const angleRightAboveHorizon = extractYawDeg(perspPreviews.at(-1)!.matrices.get('p')!)
+
+    // Sweep smoothly across the sky above the horizon toward the left side: angle must progress continuously without NaN or 180° flip.
+    await perspGizmo.handleGizmoChange({ clientX: 500, clientY: 50 })
+    const angleCenterAboveHorizon = extractYawDeg(perspPreviews.at(-1)!.matrices.get('p')!)
+    expect(Number.isFinite(angleRightAboveHorizon)).toBe(true)
+    expect(Number.isFinite(angleCenterAboveHorizon)).toBe(true)
+    expect(Math.abs(angleCenterAboveHorizon - angleRightAboveHorizon)).toBeGreaterThan(5)
+    expect(Math.abs(angleCenterAboveHorizon - angleRightAboveHorizon)).toBeLessThan(90)
+    perspGizmo.handleGizmoMouseUp()
+  })
+
+  it('skips redundant rotate updates under rotationSnap and avoids empty commits when returning to 0°', async () => {
+    const fixture = gizmoFixture()
+    hoisted.editorStore.gizmoMode = 'rotate'
+    hoisted.settings.rotationSnap = Math.PI / 4 // 45°
+    fixture.controls.axis = 'Z'
+    fixture.pivot.position.set(0, 0, 0)
+    fixture.items[0]!.x = 100
+    hoisted.editorStore.itemsMap = new Map(fixture.items.map((i) => [i.internalId, i]))
+
+    const rad = (deg: number) => (deg * Math.PI) / 180
+    const pt = (deg: number) => ({
+      clientX: 500 + Math.cos(rad(deg)) * 200,
+      clientY: 500 - Math.sin(rad(deg)) * 200,
+    })
+
+    fixture.gizmo.handleGizmoMouseDown(pt(0))
+    // Small movement within snap deadband (< 22.5°) produces zero matrix updates.
+    await fixture.gizmo.handleGizmoChange(pt(10))
+    expect(fixture.previews).toHaveLength(0)
+
+    // Crossing 45° emits one preview; further jitter inside same 45° bucket emits none.
+    await fixture.gizmo.handleGizmoChange(pt(40))
+    expect(fixture.previews).toHaveLength(1)
+    await fixture.gizmo.handleGizmoChange(pt(50))
+    expect(fixture.previews).toHaveLength(1)
+
+    // Returning to 0° updates preview back to start and skips committing an empty transaction.
+    await fixture.gizmo.handleGizmoChange(pt(5))
+    expect(fixture.previews).toHaveLength(2)
+    fixture.gizmo.handleGizmoMouseUp()
+    expect(fixture.commits).toHaveLength(0)
+  })
+
+  it('scales rotate drag in O(|selection|) inside a 10,000-item scheme across continuous rAF frames', () => {
+    const { flushOneFrame } = stubRafQueue()
+    try {
+      const fixture = gizmoFixture()
+      const totalItems = 10_000
+      const largeItems: AppItem[] = []
+      for (let i = 0; i < totalItems; i++) {
+        largeItems.push(item(`item-${i}`, (i % 100) * 100, Math.floor(i / 100) * 100, 1001))
+      }
+
+      hoisted.editorStore.activeScheme.items.value = largeItems
+      hoisted.editorStore.itemsMap = new Map(largeItems.map((it) => [it.internalId, it]))
+      hoisted.editorStore.activeScheme.selectedItemIds.value = new Set(['item-0'])
+      hoisted.editorStore.gizmoMode = 'rotate'
+      fixture.controls.axis = 'Z'
+      fixture.pivot.position.set(0, 0, 0)
+
+      const rad = (deg: number) => (deg * Math.PI) / 180
+      const pt = (deg: number) => ({
+        clientX: 500 + Math.cos(rad(deg)) * 200,
+        clientY: 500 - Math.sin(rad(deg)) * 200,
+      })
+
+      const startMs = performance.now()
+      fixture.gizmo.handleGizmoMouseDown(pt(0))
+      for (let frame = 1; frame <= 60; frame++) {
+        // Simulate 4 high-polling pointermove events per frame.
+        for (let sub = 1; sub <= 4; sub++) {
+          fixture.gizmo.handleGizmoChange(pt(frame * 2 + sub * 0.5))
+        }
+        flushOneFrame()
+      }
+      fixture.gizmo.handleGizmoMouseUp()
+      const elapsedMs = performance.now() - startMs
+
+      // 1 leading preview + 60 flushed frames + 1 final mouseUp update = 62 updates; zero dropped frames!
+      expect(fixture.previews.length).toBeGreaterThanOrEqual(61)
+      expect(fixture.commits).toHaveLength(1)
+      expect(elapsedMs).toBeLessThan(150)
+
+      // Multi-selection rotation (2,000 items inside 10,000-item scheme) verifies composite pivot matrix accuracy & speed.
+      const multiFixture = gizmoFixture()
+      const multiSelectedIds = new Set<string>()
+      for (let i = 0; i < 2000; i++) multiSelectedIds.add(`item-${i}`)
+      hoisted.editorStore.activeScheme.items.value = largeItems
+      hoisted.editorStore.itemsMap = new Map(largeItems.map((it) => [it.internalId, it]))
+      hoisted.editorStore.activeScheme.selectedItemIds.value = multiSelectedIds
+      hoisted.editorStore.gizmoMode = 'rotate'
+      multiFixture.controls.axis = 'Z'
+      multiFixture.pivot.position.set(100, -100, 0)
+
+      // Pivot (100, -100, 0) projects to screen (600, 600) in the 1000x1000 [-500..500] ortho viewport.
+      const multiPt = (deg: number) => ({
+        clientX: 600 + Math.cos(rad(deg)) * 200,
+        clientY: 600 - Math.sin(rad(deg)) * 200,
+      })
+
+      const multiStartMs = performance.now()
+      multiFixture.gizmo.handleGizmoMouseDown(multiPt(0))
+      multiFixture.gizmo.handleGizmoChange(multiPt(90))
+      flushOneFrame()
+      multiFixture.gizmo.handleGizmoMouseUp()
+      const multiElapsedMs = performance.now() - multiStartMs
+
+      // item-1 is at data (100, 0, 0) -> world (100, 0, 0). Around pivot (100, -100, 0), rel=(0, 100, 0).
+      // Rotating +90° around +Z maps rel to (-100, 0, 0) -> world (0, -100, 0) -> data (0, 100, 0).
+      const finalUpdates = multiFixture.commits[0]!.updates as Array<{
+        id: string
+        x: number
+        y: number
+        z: number
+        rotation: { x: number; y: number; z: number }
+      }>
+      expect(finalUpdates).toHaveLength(2000)
+      const item1Update = finalUpdates.find((u) => u.id === 'item-1')!
+      expect(Math.abs(item1Update.x - 0)).toBeLessThan(1e-3)
+      expect(Math.abs(item1Update.y - 100)).toBeLessThan(1e-3)
+      expect(Math.abs(item1Update.rotation.z - -90)).toBeLessThan(1e-3)
+      expect(multiElapsedMs).toBeLessThan(250)
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 })

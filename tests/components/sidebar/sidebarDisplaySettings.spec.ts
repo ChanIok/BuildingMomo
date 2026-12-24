@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { createSSRApp, h } from 'vue'
+import { createRenderer, createSSRApp, h, nextTick, ssrContextKey } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import SidebarDisplaySettings from '@/components/sidebar/SidebarDisplaySettings.vue'
-import { offscreenRenderPoolCount } from '@/composables/renderer/furnitureRenderState'
+import {
+  furnitureRender,
+  offscreenRenderPoolCount,
+} from '@/composables/renderer/furnitureRenderState'
+import { useEditorStore } from '@/stores/editorStore'
+import { useLoadingStore } from '@/stores/loadingStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 
 vi.mock('@/composables/app/useI18n', () => ({
@@ -12,10 +17,13 @@ vi.mock('@/composables/app/useI18n', () => ({
 }))
 
 const storage = new Map<string, string>()
+const cleanups: (() => void)[] = []
 
 beforeEach(() => {
   storage.clear()
+  furnitureRender.value = null
   vi.stubEnv('VITE_ENABLE_SECURE_MODE', 'true')
+  vi.stubGlobal('window', globalThis)
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => {
@@ -29,10 +37,50 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  cleanups.splice(0).forEach((fn) => fn())
+  furnitureRender.value = null
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
+
+function mountDisplaySettingsSetup() {
+  const { createApp } = createRenderer<object, object>({
+    createElement: () => ({}),
+    createText: () => ({}),
+    createComment: () => ({}),
+    insert() {},
+    remove() {},
+    setText() {},
+    setElementText() {},
+    patchProp() {},
+    parentNode: () => null,
+    nextSibling: () => null,
+  })
+  let state!: {
+    editorStore: ReturnType<typeof useEditorStore>
+    loadingStore: ReturnType<typeof useLoadingStore>
+    settingsStore: ReturnType<typeof useSettingsStore>
+    panel: any
+  }
+  const app = createApp({
+    setup(_props, ctx) {
+      const editorStore = useEditorStore()
+      const loadingStore = useLoadingStore()
+      const settingsStore = useSettingsStore()
+      const panel = (SidebarDisplaySettings as any).setup({}, ctx)
+      state = { editorStore, loadingStore, settingsStore, panel }
+      return () => h('div')
+    },
+  })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  app.use(pinia)
+  app.provide(ssrContextKey, { modules: new Set() })
+  app.mount({})
+  cleanups.push(() => app.unmount())
+  return state
+}
 
 async function renderWithPinia(pinia: ReturnType<typeof createPinia>) {
   const app = createSSRApp({
@@ -199,5 +247,89 @@ describe('SidebarDisplaySettings collapsible layout', () => {
     expect(html).toContain('settings.furnitureLighting.homeLightingHint')
     expect(html).not.toContain('settings.furnitureLighting.options.high')
     expect(settingsStore.settings.furnitureLighting).toBe('high')
+  })
+
+  it('refreshes model cache stats on tab/scene/loading/expand transitions and invokes clearUnused on click', async () => {
+    let stats = { models: 3, materials: 4, shaders: 2, canClearCache: false }
+    const clearUnused = vi.fn(() => {
+      stats = { models: 1, materials: 1, shaders: 2, canClearCache: false }
+    })
+    const getResourceStats = vi.fn(() => ({ ...stats }))
+    furnitureRender.value = {
+      availableTiers: { model: ['full', 'lite'], material: ['full', 'lite', 'low'] },
+      getResourceStats,
+      clearUnused,
+    } as any
+
+    const findClearButtonOpenTag = (html: string) =>
+      html.match(
+        /(<button\b[^>]*>)(?:<!--\[-->)?\s*settings\.resources\.clear(?:<!--\]-->)?\s*<\/button>/
+      )?.[1]
+
+    // SSR: disabled when canClearCache is false, enabled when canClearCache is true.
+    const htmlDisabled = await renderSidebar({
+      showBackground: false,
+      homeTerrainEnabled: false,
+    })
+    expect(findClearButtonOpenTag(htmlDisabled)).toMatch(/\sdisabled(?:="")?>$/)
+
+    stats = { models: 5, materials: 6, shaders: 2, canClearCache: true }
+    const htmlEnabled = await renderSidebar({
+      showBackground: false,
+      homeTerrainEnabled: false,
+    })
+    expect(findClearButtonOpenTag(htmlEnabled)).toBeDefined()
+    expect(findClearButtonOpenTag(htmlEnabled)).not.toMatch(/\sdisabled(?:="")?>$/)
+
+    // Mounted setup: reactive refreshes on scheme switch, scene edit, loading end, section expand, and explicit clear.
+    stats = { models: 3, materials: 4, shaders: 2, canClearCache: false }
+    const ctx = mountDisplaySettingsSetup()
+    expect(ctx.panel.resourceStats.value).toEqual({
+      models: 3,
+      materials: 4,
+      shaders: 2,
+      canClearCache: false,
+    })
+
+    // Switching scheme tabs immediately refreshes stats without waiting for the 1s poll timer.
+    stats = { models: 8, materials: 10, shaders: 3, canClearCache: true }
+    ctx.editorStore.createScheme('Scheme A')
+    await nextTick()
+    expect(ctx.panel.resourceStats.value).toEqual({
+      models: 8,
+      materials: 10,
+      shaders: 3,
+      canClearCache: true,
+    })
+
+    // Deleting/modifying items refreshes stats immediately.
+    stats = { models: 8, materials: 10, shaders: 3, canClearCache: true }
+    ctx.editorStore.triggerSceneUpdate()
+    await nextTick()
+    expect(ctx.panel.resourceStats.value.canClearCache).toBe(true)
+
+    // Opening the Performance & Cache collapsible section refreshes stats immediately.
+    stats = { models: 9, materials: 11, shaders: 4, canClearCache: true }
+    ctx.panel.advancedExpanded.value = true
+    await nextTick()
+    expect(ctx.panel.resourceStats.value.models).toBe(9)
+
+    // While render loading is active, clearRenderCache is guarded and does not call clearUnused.
+    const session = ctx.loadingStore.startLoading('model', 2, 'parallel')
+    await nextTick()
+    ctx.panel.clearRenderCache()
+    expect(clearUnused).not.toHaveBeenCalled()
+
+    // Finishing loading refreshes stats immediately and enables explicit cache release.
+    ctx.loadingStore.finishLoading(session)
+    await nextTick()
+    ctx.panel.clearRenderCache()
+    expect(clearUnused).toHaveBeenCalledOnce()
+    expect(ctx.panel.resourceStats.value).toEqual({
+      models: 1,
+      materials: 1,
+      shaders: 2,
+      canClearCache: false,
+    })
   })
 })

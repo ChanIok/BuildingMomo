@@ -1,6 +1,6 @@
 import { useRenderItems } from '@/composables/renderer/shared/renderItems'
 import { retainInstances } from '@/composables/renderer/shared/retainInstances'
-import { ref, watch, onUnmounted, computed, type Ref } from 'vue'
+import { ref, shallowRef, watch, onUnmounted, computed, type Ref } from 'vue'
 import {
   BoxGeometry,
   Frustum,
@@ -93,8 +93,8 @@ export function useThreeInstancedRenderer(
   const selectionOutline = useSelectionOutline()
 
   // 全局索引映射（用于 box/icon/simple-box 模式）
-  const indexToIdMap = ref(new Map<number, string>())
-  const idToIndexMap = ref(new Map<string, number>())
+  const indexToIdMap = shallowRef(new Map<number, string>())
+  const idToIndexMap = shallowRef(new Map<string, number>())
   let isDisposed = false
   const interactionReady = ref(false)
 
