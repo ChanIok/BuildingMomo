@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SidebarNumberInput from './SidebarNumberInput.vue'
 import { computed, ref, watch } from 'vue'
 import { useEditorStore } from '@/stores/editorStore'
 import { useEditorManipulation } from '@/composables/editor/useEditorManipulation'
@@ -452,8 +453,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
             >X</span
           >
           <div class="flex flex-1 items-center gap-2">
-            <input
-              type="number"
+            <SidebarNumberInput
               step="any"
               :value="
                 fmt(
@@ -461,14 +461,11 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
                     .x ?? 0
                 )
               "
-              @change="
-                (e) => updateBounds('x', 'min', Number((e.target as HTMLInputElement).value))
-              "
+              @change="updateBounds('x', 'min', $event)"
               class="w-full min-w-0 flex-1 [appearance:textfield] rounded-md bg-sidebar-accent px-2 py-1 text-right text-xs text-sidebar-foreground ring-1 ring-transparent transition-all outline-none hover:bg-accent focus:bg-background focus:ring-ring [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
             <span class="text-[10px] text-muted-foreground">~</span>
-            <input
-              type="number"
+            <SidebarNumberInput
               step="any"
               :value="
                 fmt(
@@ -476,9 +473,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
                     .x ?? 0
                 )
               "
-              @change="
-                (e) => updateBounds('x', 'max', Number((e.target as HTMLInputElement).value))
-              "
+              @change="updateBounds('x', 'max', $event)"
               class="w-full min-w-0 flex-1 [appearance:textfield] rounded-md bg-sidebar-accent px-2 py-1 text-right text-xs text-sidebar-foreground ring-1 ring-transparent transition-all outline-none hover:bg-accent focus:bg-background focus:ring-ring [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
           </div>
@@ -490,8 +485,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
             >Y</span
           >
           <div class="flex flex-1 items-center gap-2">
-            <input
-              type="number"
+            <SidebarNumberInput
               step="any"
               :value="
                 fmt(
@@ -499,14 +493,11 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
                     .y ?? 0
                 )
               "
-              @change="
-                (e) => updateBounds('y', 'min', Number((e.target as HTMLInputElement).value))
-              "
+              @change="updateBounds('y', 'min', $event)"
               class="w-full min-w-0 flex-1 [appearance:textfield] rounded-md bg-sidebar-accent px-2 py-1 text-right text-xs text-sidebar-foreground ring-1 ring-transparent transition-all outline-none hover:bg-accent focus:bg-background focus:ring-ring [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
             <span class="text-[10px] text-muted-foreground">~</span>
-            <input
-              type="number"
+            <SidebarNumberInput
               step="any"
               :value="
                 fmt(
@@ -514,9 +505,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
                     .y ?? 0
                 )
               "
-              @change="
-                (e) => updateBounds('y', 'max', Number((e.target as HTMLInputElement).value))
-              "
+              @change="updateBounds('y', 'max', $event)"
               class="w-full min-w-0 flex-1 [appearance:textfield] rounded-md bg-sidebar-accent px-2 py-1 text-right text-xs text-sidebar-foreground ring-1 ring-transparent transition-all outline-none hover:bg-accent focus:bg-background focus:ring-ring [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
           </div>
@@ -528,8 +517,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
             >Z</span
           >
           <div class="flex flex-1 items-center gap-2">
-            <input
-              type="number"
+            <SidebarNumberInput
               step="any"
               :value="
                 fmt(
@@ -537,14 +525,11 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
                     .z ?? 0
                 )
               "
-              @change="
-                (e) => updateBounds('z', 'min', Number((e.target as HTMLInputElement).value))
-              "
+              @change="updateBounds('z', 'min', $event)"
               class="w-full min-w-0 flex-1 [appearance:textfield] rounded-md bg-sidebar-accent px-2 py-1 text-right text-xs text-sidebar-foreground ring-1 ring-transparent transition-all outline-none hover:bg-accent focus:bg-background focus:ring-ring [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
             <span class="text-[10px] text-muted-foreground">~</span>
-            <input
-              type="number"
+            <SidebarNumberInput
               step="any"
               :value="
                 fmt(
@@ -552,9 +537,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
                     .z ?? 0
                 )
               "
-              @change="
-                (e) => updateBounds('z', 'max', Number((e.target as HTMLInputElement).value))
-              "
+              @change="updateBounds('z', 'max', $event)"
               class="w-full min-w-0 flex-1 [appearance:textfield] rounded-md bg-sidebar-accent px-2 py-1 text-right text-xs text-sidebar-foreground ring-1 ring-transparent transition-all outline-none hover:bg-accent focus:bg-background focus:ring-ring [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
           </div>

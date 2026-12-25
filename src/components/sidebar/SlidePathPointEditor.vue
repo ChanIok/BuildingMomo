@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SidebarNumberInput from './SidebarNumberInput.vue'
 import { computed, watch, type ComponentPublicInstance } from 'vue'
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-vue-next'
 import { useEditorStore } from '@/stores/editorStore'
@@ -193,20 +194,12 @@ function movePoint(pointIndex: number, direction: -1 | 1) {
 }
 
 // 侧边栏输入框变更：校验数值 → 定位目标 item → 不可变更新单个轴 → transaction 写入
-function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event) {
+function updatePointValue(pointIndex: number, axis: SlidePathAxis, rawValue: number) {
   const scheme = editorStore.activeScheme
   const targetItem = selectedSlideItem.value
   if (!scheme || !targetItem) return
 
-  const input = event.target as HTMLInputElement
-  const rawValue = Number(input.value)
-  if (!Number.isFinite(rawValue)) {
-    input.value = formatValue(points.value[pointIndex]?.[axis] ?? 0)
-    return
-  }
-
   const value = roundSlidePathCoordinate(rawValue)
-  input.value = formatValue(value)
 
   if (points.value[pointIndex]?.[axis] === value) {
     return
@@ -334,34 +327,31 @@ function updatePointValue(pointIndex: number, axis: SlidePathAxis, event: Event)
         <div class="grid grid-cols-3 gap-1.5">
           <label class="group flex min-w-0 items-center rounded-md bg-background px-1.5 py-1">
             <span class="mr-1 text-[10px] font-bold text-red-500 dark:text-red-500/90">X</span>
-            <input
-              type="number"
+            <SidebarNumberInput
               step="1"
               :value="formatValue(point[0])"
               @focus="selectPoint(pointIndex)"
-              @change="(event) => updatePointValue(pointIndex, 0, event)"
+              @change="updatePointValue(pointIndex, 0, $event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
           </label>
           <label class="group flex min-w-0 items-center rounded-md bg-background px-1.5 py-1">
             <span class="mr-1 text-[10px] font-bold text-green-500 dark:text-green-500/90">Y</span>
-            <input
-              type="number"
+            <SidebarNumberInput
               step="1"
               :value="formatValue(point[1])"
               @focus="selectPoint(pointIndex)"
-              @change="(event) => updatePointValue(pointIndex, 1, event)"
+              @change="updatePointValue(pointIndex, 1, $event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
           </label>
           <label class="group flex min-w-0 items-center rounded-md bg-background px-1.5 py-1">
             <span class="mr-1 text-[10px] font-bold text-blue-500 dark:text-blue-500/90">Z</span>
-            <input
-              type="number"
+            <SidebarNumberInput
               step="1"
               :value="formatValue(point[2])"
               @focus="selectPoint(pointIndex)"
-              @change="(event) => updatePointValue(pointIndex, 2, event)"
+              @change="updatePointValue(pointIndex, 2, $event)"
               class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
             />
           </label>

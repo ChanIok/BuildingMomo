@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SidebarNumberInput from './SidebarNumberInput.vue'
 import { useInputStore } from '@/stores/inputStore'
 import { useEditorCollectionOrigins } from '@/composables/editor/useEditorCollectionOrigins'
 import { getSelectedCollection } from '@/lib/scheme/selectionReference'
@@ -183,39 +184,14 @@ const selectedItemDetails = computed(() => {
   }
 })
 
-const instanceIdInput = ref('')
-
-watch(
-  selectedSingleItem,
-  (item) => {
-    instanceIdInput.value = item ? String(item.instanceId) : ''
-  },
-  { immediate: true }
-)
-
-function applyInstanceIdChange() {
+function applyInstanceIdChange(nextInstanceId: number) {
   const item = selectedSingleItem.value
-  if (!item) {
-    instanceIdInput.value = ''
-    return
-  }
+  if (!item || !Number.isInteger(nextInstanceId) || nextInstanceId <= 0) return
+  if (nextInstanceId === item.instanceId) return
 
-  const nextInstanceId = Number(instanceIdInput.value)
-  if (!Number.isInteger(nextInstanceId) || nextInstanceId <= 0) {
-    instanceIdInput.value = String(item.instanceId)
-    return
-  }
-
-  if (nextInstanceId === item.instanceId) {
-    instanceIdInput.value = String(item.instanceId)
-    return
-  }
-
-  let changed = false
   recordTransaction('item.instance_id.set', () => {
-    changed = editorStore.setItemInstanceId(item.internalId, nextInstanceId)
+    editorStore.setItemInstanceId(item.internalId, nextInstanceId)
   })
-  instanceIdInput.value = String(changed ? nextInstanceId : item.instanceId)
 }
 
 // 分帧渲染逻辑
@@ -506,9 +482,8 @@ function handleIconError(e: Event) {
       class="flex items-center justify-between gap-2 pt-3 pr-2"
     >
       <label class="text-xs text-muted-foreground">{{ t('sidebar.instanceId') }}</label>
-      <input
-        v-model="instanceIdInput"
-        type="number"
+      <SidebarNumberInput
+        :value="selectedItemDetails.instanceId"
         step="1"
         @change="applyInstanceIdChange"
         class="w-16 min-w-0 [appearance:textfield] rounded-md bg-sidebar-accent px-2 py-1 text-center text-xs text-sidebar-foreground ring-1 ring-transparent transition-all outline-none hover:bg-accent focus:bg-background focus:ring-ring [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"

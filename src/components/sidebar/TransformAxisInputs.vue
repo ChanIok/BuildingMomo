@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch, nextTick } from 'vue'
+import SidebarNumberInput from './SidebarNumberInput.vue'
+import { computed } from 'vue'
 
 interface Props {
   modelValue: { x: number; y: number; z: number }
@@ -26,9 +27,6 @@ const emit = defineEmits<{
   (e: 'update:z', value: number): void
 }>()
 
-// 内部维护 input 显示值，解决 Vue 响应式 + input 同步问题
-const inputValues = ref({ x: '', y: '', z: '' })
-
 // 计算显示值
 function computeDisplayValue(axis: 'x' | 'y' | 'z'): string {
   const value = props.modelValue[axis]
@@ -37,17 +35,6 @@ function computeDisplayValue(axis: 'x' | 'y' | 'z'): string {
   }
   return String(props.formatter(value))
 }
-
-// 监听 props 变化，同步内部状态
-watch(
-  () => [props.modelValue.x, props.modelValue.y, props.modelValue.z, props.mode],
-  () => {
-    inputValues.value.x = computeDisplayValue('x')
-    inputValues.value.y = computeDisplayValue('y')
-    inputValues.value.z = computeDisplayValue('z')
-  },
-  { immediate: true }
-)
 
 // 显示的轴
 const visibleAxes = computed(() => {
@@ -71,14 +58,7 @@ function getPlaceholder(): string {
 }
 
 // 更新值
-function updateValue(axis: 'x' | 'y' | 'z', event: Event) {
-  const input = event.target as HTMLInputElement
-  const raw = input.value.trim()
-  let value = Number(raw)
-  if (!raw || !Number.isFinite(value)) {
-    inputValues.value[axis] = computeDisplayValue(axis)
-    return
-  }
+function updateValue(axis: 'x' | 'y' | 'z', value: number) {
   if (effectiveMin.value !== undefined && value < effectiveMin.value) {
     value = effectiveMin.value
   }
@@ -89,10 +69,6 @@ function updateValue(axis: 'x' | 'y' | 'z', event: Event) {
   } else {
     emit('update:z', value)
   }
-  // 在 emit 后，等待父组件更新 props，然后同步显示值
-  nextTick(() => {
-    inputValues.value[axis] = computeDisplayValue(axis)
-  })
 }
 
 // 轴颜色配置
@@ -115,12 +91,11 @@ const axisColors = {
         >
           {{ axis.toUpperCase() }}
         </span>
-        <input
-          type="number"
+        <SidebarNumberInput
           step="any"
           :min="effectiveMin"
-          v-model="inputValues[axis]"
-          @change="(e) => updateValue(axis, e)"
+          :value="computeDisplayValue(axis)"
+          @change="updateValue(axis, $event)"
           :placeholder="getPlaceholder()"
           class="w-full min-w-0 [appearance:textfield] bg-transparent text-xs text-sidebar-foreground outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
         />
