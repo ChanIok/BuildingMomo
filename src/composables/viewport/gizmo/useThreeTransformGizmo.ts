@@ -32,6 +32,7 @@ import {
 } from '@/lib/geometry/slidePath'
 import { useEditorManipulation } from '@/composables/editor/useEditorManipulation'
 import { useEditorHistory } from '@/composables/editor/useEditorHistory'
+import { invalidateOverlay } from '@/composables/viewport/useSceneInvalidate'
 import type { AppItem } from '@/types/editor'
 import { createGizmoAppearanceManager } from './gizmoAppearance'
 import { createGizmoSnapEngine } from './gizmoSnapEngine'
@@ -584,6 +585,7 @@ export function useThreeTransformGizmo(
       'ZYX'
     )
     pivot.setRotationFromEuler(scratchRotationEuler)
+    invalidateOverlay()
   })
 
   function setOrbitControlsEnabled(enabled: boolean) {

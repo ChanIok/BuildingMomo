@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useInputStore } from '@/stores/inputStore'
+import { setSceneInvalidate } from '@/composables/viewport/useSceneInvalidate'
 import { effectScope, markRaw, nextTick, reactive, ref } from 'vue'
 import { Euler, Matrix4, Object3D, OrthographicCamera, PerspectiveCamera, Vector3 } from 'three'
 import type { AppItem } from '@/types/editor'
@@ -608,6 +609,35 @@ describe('useThreeTransformGizmo 拖拽提交', () => {
       fixture.gizmo.handleGizmoMouseUp()
       expect(hoisted.transactions).toHaveLength(0)
     } finally {
+      scope.stop()
+      hoisted.enableWatch = false
+    }
+  })
+
+  it('工作坐标系适配和重置后，无需鼠标交互就请求重绘 Gizmo', async () => {
+    hoisted.enableWatch = true
+    const scope = effectScope()
+    try {
+      const { pivot } = scope.run(() => gizmoFixture())!
+      const rotation = ref<{ x: number; y: number; z: number } | null>(null)
+      hoisted.uiStore.getEffectiveCoordinateRotation = () => rotation.value
+      await nextTick()
+
+      const redraws: number[] = []
+      const redrawWorld = vi.fn()
+      setSceneInvalidate(redrawWorld, () => redraws.push(pivot.rotation.z))
+      rotation.value = { x: 0, y: 0, z: 45 }
+      await nextTick()
+      expect(redraws).toHaveLength(1)
+      near(redraws[0]!, -Math.PI / 4)
+
+      rotation.value = null
+      await nextTick()
+      expect(redraws).toHaveLength(2)
+      near(redraws[1]!, 0)
+      expect(redrawWorld).not.toHaveBeenCalled()
+    } finally {
+      setSceneInvalidate(null)
       scope.stop()
       hoisted.enableWatch = false
     }
