@@ -160,6 +160,30 @@ it('uses one reference for position, absolute orientation, scaling and custom pi
   expect(store.itemsMap.get('a')!.x).toBeCloseTo(200)
 })
 
+it('keeps the original pivot across selections and panels until the scheme changes', () => {
+  const { store, select, manipulation } = setup()
+  const ui = useUIStore()
+  const selection = useEditorSelection()
+  ui.setSidebarView('transform')
+  select('house')
+  expect(manipulation.getRotationCenter()).toEqual({ x: 40, y: 0, z: 0 })
+  ui.setCustomPivotPosition(manipulation.getRotationCenter())
+  ui.setCustomPivotEnabled(true)
+
+  selection.clearSelection()
+  ui.setSidebarView('structure')
+  selection.updateSelection(['other'], false)
+  ui.setSidebarView('transform')
+  manipulation.rotateSelectedItemsRelative({ z: 180 })
+  expect(store.itemsMap.get('other')!.x).toBeCloseTo(-220)
+
+  ui.setSelectingPivotItem(true)
+  store.createScheme('another')
+  expect(ui.customPivotEnabled).toBe(false)
+  expect(ui.customPivotPosition).toBeNull()
+  expect(ui.isSelectingPivotItem).toBe(false)
+})
+
 it('rejects partial or extra selections, and respects locked members', () => {
   const { store, scheme, origins, select } = setup()
   origins.setCollectionOrigin('house', 'a')

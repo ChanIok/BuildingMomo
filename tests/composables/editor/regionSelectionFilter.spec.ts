@@ -382,9 +382,11 @@ describe('selection filter boundaries and history', () => {
     click()
     expect(scheme.collectionTree.value.nodes[0]?.originItemId).toBe('lamp')
     expect(ui.isSelectingOrigin).toBe(false)
+    ui.setCustomPivotEnabled(true)
     ui.setSelectingPivotItem(true)
     click()
-    expect(ui.selectedPivotPosition).toEqual({ x: 0, y: 0, z: 0 })
+    expect(ui.customPivotPosition).toEqual({ x: 0, y: 0, z: 0 })
+    expect(ui.isSelectingPivotItem).toBe(false)
   })
 
   it('filters slide-path node selection before activating node editing', () => {

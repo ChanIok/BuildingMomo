@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch, watchEffect } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useEditorManipulation } from '@/composables/editor/useEditorManipulation'
@@ -20,9 +20,6 @@ interface Props {
 }
 
 const props = defineProps<Props>()
-
-// 定点旋转状态（从父组件接收，防止子组件卸载时丢失）
-const customPivotEnabled = defineModel<boolean>('customPivotEnabled', { default: false })
 
 const editorStore = useEditorStore()
 const uiStore = useUIStore()
@@ -63,42 +60,13 @@ watch(
   }
 )
 
-// 监听定点旋转开关，同步到 uiStore
-watch(
-  customPivotEnabled,
-  (enabled) => {
-    uiStore.setCustomPivotEnabled(enabled)
-  },
-  { immediate: true }
-)
+function toggleCustomPivot(enabled: boolean) {
+  if (enabled) uiStore.setCustomPivotPosition(getRotationCenter())
+  uiStore.setCustomPivotEnabled(enabled)
+}
 
-onUnmounted(() => {
-  if (uiStore.customPivotEnabled) {
-    uiStore.setCustomPivotEnabled(false)
-  }
-})
-
-// 启用时确保有定点坐标（始终显示当前坐标）
-watchEffect(() => {
-  if (!customPivotEnabled.value) return
-  if (uiStore.customPivotPosition) return
-  const center = getRotationCenter()
-  if (center) {
-    uiStore.setCustomPivotPosition(center)
-  }
-})
-
-// 监听选择结果，填入坐标（工作坐标系下的值）
-watch(
-  () => uiStore.selectedPivotPosition,
-  (pos) => {
-    if (pos && customPivotEnabled.value) {
-      uiStore.setCustomPivotPosition(pos)
-      // 清空临时状态
-      uiStore.setSelectedPivotPosition(null)
-    }
-  }
-)
+// 取消选中或离开面板只结束拾取，已确定的旋转点属于当前方案。
+onUnmounted(() => uiStore.setSelectingPivotItem(false))
 
 // 更新旋转
 function updateRotation(axis: 'x' | 'y' | 'z', value: number) {
@@ -139,7 +107,7 @@ function updateRotation(axis: 'x' | 'y' | 'z', value: number) {
     } else if (originItemId) {
       // 多选有原点：以原点物品为基准旋转
       rotateSelectionAroundOrigin(originItemId, axis, value)
-    } else if (!customPivotEnabled.value) {
+    } else if (!uiStore.customPivotEnabled) {
       // 多选无原点 + 未启用定点旋转：直接设置为工作坐标系下的绝对角度
       setSelectedItemsAbsoluteRotationInWorking(axis, value)
     } else {
@@ -163,8 +131,7 @@ function startSelectingPivotItem() {
 
 // 定点旋转坐标值（用于显示，工作坐标系下）
 const customPivotValue = computed(() => {
-  const dataPos =
-    uiStore.customPivotPosition ?? (customPivotEnabled.value ? getRotationCenter() : null)
+  const dataPos = uiStore.customPivotPosition
   if (!dataPos) {
     return { x: 0, y: 0, z: 0 }
   }
@@ -172,7 +139,7 @@ const customPivotValue = computed(() => {
 })
 
 function updateCustomPivot(axis: 'x' | 'y' | 'z', value: number) {
-  if (!customPivotEnabled.value) return
+  if (!uiStore.customPivotEnabled) return
   const currentWorking = customPivotValue.value
   const nextWorking = { ...currentWorking, [axis]: value }
   const dataPos = uiStore.workingToData(nextWorking)
@@ -281,26 +248,30 @@ function formatWorkingRotation() {
       <div class="flex items-center gap-1.5">
         <!-- 选择按钮 -->
         <button
-          v-if="customPivotEnabled && !uiStore.isSelectingPivotItem"
+          v-if="uiStore.customPivotEnabled && !uiStore.isSelectingPivotItem"
           @click="startSelectingPivotItem"
           class="h-[18.5px] rounded-md bg-sidebar-accent px-2 text-[10px] font-medium text-sidebar-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
         >
           {{ t('transform.selectPivotItem') }}
         </button>
         <button
-          v-else-if="customPivotEnabled && uiStore.isSelectingPivotItem"
+          v-else-if="uiStore.customPivotEnabled && uiStore.isSelectingPivotItem"
           @click="uiStore.setSelectingPivotItem(false)"
           class="h-[18.5px] rounded-md bg-primary px-2 text-[10px] font-medium text-primary-foreground transition-colors hover:bg-primary/90"
         >
           {{ t('transform.cancelPivotSelect') }}
         </button>
-        <Switch id="custom-pivot-toggle" v-model="customPivotEnabled" />
+        <Switch
+          id="custom-pivot-toggle"
+          :model-value="uiStore.customPivotEnabled"
+          @update:model-value="toggleCustomPivot"
+        />
       </div>
     </div>
 
     <!-- 定点坐标输入 -->
     <TransformAxisInputs
-      v-if="customPivotEnabled"
+      v-if="uiStore.customPivotEnabled"
       :model-value="customPivotValue"
       mode="absolute"
       :cols="3"

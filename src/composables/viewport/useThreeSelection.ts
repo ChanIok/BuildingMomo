@@ -249,7 +249,7 @@ export function useThreeSelection(
 
     const item = editorStore.itemsMap.get(hit.internalId)
     if (item) {
-      uiStore.setSelectedPivotPosition({ x: item.x, y: item.y, z: item.z })
+      uiStore.setCustomPivotPosition({ x: item.x, y: item.y, z: item.z })
     }
 
     uiStore.setSelectingPivotItem(false)

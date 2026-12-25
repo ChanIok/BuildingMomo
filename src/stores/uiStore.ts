@@ -109,7 +109,12 @@ export const useUIStore = defineStore('ui', () => {
 
   // 定点旋转物品选择模式（临时状态，不持久化）
   const isSelectingPivotItem = ref(false)
-  const selectedPivotPosition = ref<{ x: number; y: number; z: number } | null>(null)
+
+  watch(
+    () => editorStore.activeSchemeId,
+    () => setCustomPivotEnabled(false),
+    { flush: 'sync' }
+  )
 
   // 对齐到参照物模式（临时状态，不持久化）
   const isSelectingAlignReference = ref(false)
@@ -353,13 +358,6 @@ export const useUIStore = defineStore('ui', () => {
       isSelectingReplaceTarget.value = false
     }
     isSelectingPivotItem.value = selecting
-    if (!selecting) {
-      // 退出选择模式时不清空结果，等待外部消费后再清空
-    }
-  }
-
-  function setSelectedPivotPosition(position: { x: number; y: number; z: number } | null) {
-    selectedPivotPosition.value = position
   }
 
   // ========== 对齐到参照物管理 ==========
@@ -476,7 +474,6 @@ export const useUIStore = defineStore('ui', () => {
     isSelectingOrigin,
     selectingOriginTarget,
     isSelectingPivotItem,
-    selectedPivotPosition,
     isSelectingAlignReference,
     alignReferenceItemId,
     alignReferencePosition,
@@ -526,7 +523,6 @@ export const useUIStore = defineStore('ui', () => {
 
     // 定点旋转物品选择
     setSelectingPivotItem,
-    setSelectedPivotPosition,
 
     // 对齐到参照物
     setSelectingAlignReference,

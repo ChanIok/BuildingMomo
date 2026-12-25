@@ -60,9 +60,6 @@ watch(
   { immediate: true }
 )
 
-// 定点旋转状态（提升到父组件，防止子组件卸载时丢失）
-const customPivotEnabled = ref(false)
-
 // 位置相对输入的临时状态
 const positionState = ref({ x: 0, y: 0, z: 0 })
 // 缩放输入的临时状态（相对模式默认为 1，因为是乘法）
@@ -287,7 +284,6 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
         :selection-info="selectionInfo"
         :is-rotation-x-allowed="isRotationXAllowed"
         :is-rotation-y-allowed="isRotationYAllowed"
-        v-model:custom-pivot-enabled="customPivotEnabled"
       />
 
       <!-- 缩放 -->
