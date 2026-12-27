@@ -48,10 +48,7 @@ import {
   type HomeGrassExtras,
 } from '@/composables/environment/useHomeGrass'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
-import {
-  SCALE_RENDER_COMPENSATION_X_GAME_IDS,
-  applyScaleRenderCompensationToPositionInPlace,
-} from '@/lib/transform/scaleRenderCompensation'
+import { setFurnitureScaleFrames } from '@/lib/transform/furnitureScale'
 import type { HomeGrassDistancePreference, MaterialAssetProfile } from '@/stores/settingsStore'
 import type { AppItem } from '@/types/editor'
 import type { ShadingQuality } from '@nuan5-pro/render'
@@ -250,6 +247,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  setFurnitureScaleFrames(new Map())
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -670,7 +668,8 @@ describe('home grass flower-mound pure helpers (v2)', () => {
   })
 
   it('applies ScaleRenderCompensation identically to useModelMode on non-uniformly scaled items', () => {
-    const compensatedId = SCALE_RENDER_COMPENSATION_X_GAME_IDS[0]
+    const compensatedId = 1170000307
+    setFurnitureScaleFrames(new Map([[compensatedId, { root_offset: { x: -210, y: 0 } }]]))
     const item = makeItem(
       compensatedId,
       1000,
@@ -681,7 +680,6 @@ describe('home grass flower-mound pure helpers (v2)', () => {
     )
     const info: GrassFlattenItemInfo = {
       size: [400, 200, 100],
-      compensationSizes: { sizeX: 420, sizeY: 210 },
     }
 
     const compensated = buildGrassItemWorldMatrix(item, true, info)
@@ -692,7 +690,7 @@ describe('home grass flower-mound pure helpers (v2)', () => {
         .distanceTo(new Vector3().setFromMatrixPosition(raw))
     ).toBeGreaterThan(100)
 
-    // Reference matching useModelMode.ts: local compose + applyScaleRenderCompensationToPositionInPlace + parent flip.
+    // Root translation uses the parent X scale even though the mesh X axis uses Y.
     const pos = new Vector3(item.x, item.y, item.z)
     const quat = new Quaternion().setFromEuler(
       new Euler(
@@ -702,7 +700,7 @@ describe('home grass flower-mound pure helpers (v2)', () => {
         'ZYX'
       )
     )
-    applyScaleRenderCompensationToPositionInPlace(pos, item, quat, info.compensationSizes!)
+    pos.add(new Vector3(126, 0, 0).applyQuaternion(quat))
     const expectedLocal = new Matrix4().compose(
       pos,
       quat,
@@ -2567,16 +2565,15 @@ describe('useHomeGrass composable lifecycle', () => {
     )
   }
 
-  it('re-rasterizes terrain flatten mask when compensationSizes arrive via itemInfoRevision', async () => {
+  it('re-rasterizes terrain flatten mask when the catalog root offset changes', async () => {
     setupNativeTerrainGrassFixture()
 
-    // Use a scale-compensated furniture ID scaled asymmetrically so changing compensationSizes shifts its OBB.
-    let compSizeX = 100
+    setFurnitureScaleFrames(new Map([[1170000307, { root_offset: { x: -50, y: 0 } }]]))
     const itemInfoRevision = ref(0)
     const items = ref<readonly AppItem[]>([
       makeAppItem({
         internalId: 'scaled-mound',
-        gameId: SCALE_RENDER_COMPENSATION_X_GAME_IDS[0],
+        gameId: 1170000307,
         x: 0,
         y: 0,
         z: 0,
@@ -2597,7 +2594,6 @@ describe('useHomeGrass composable lifecycle', () => {
         itemInfoRevision,
         getItemInfo: () => ({
           size: [100, 100, 60],
-          compensationSizes: { sizeX: compSizeX, sizeY: 100 },
         }),
         invalidate,
       })
@@ -2608,8 +2604,7 @@ describe('useHomeGrass composable lifecycle', () => {
     })
     const beforeMask = new Uint8Array(state.webgpuGrassPayload.value!.terrainField!.data)
 
-    // Async model bounds arrive with wider compensationSizes.sizeX -> shifts OBB -> must re-rasterize.
-    compSizeX = 360
+    setFurnitureScaleFrames(new Map([[1170000307, { root_offset: { x: -180, y: 0 } }]]))
     itemInfoRevision.value++
     await nextTick()
     const afterMask = state.webgpuGrassPayload.value!.terrainField!.data
@@ -2796,7 +2791,7 @@ describe('useHomeGrass composable lifecycle', () => {
     const moundB = makeAppItem({ internalId: 'mound-b', gameId: 2001, x: 400, y: 0, z: 0 })
     const nearChair = makeAppItem({
       internalId: 'chair-0',
-      gameId: SCALE_RENDER_COMPENSATION_X_GAME_IDS[0],
+      gameId: 1170000307,
       x: 0,
       y: 0,
       z: 0,
@@ -2815,14 +2810,10 @@ describe('useHomeGrass composable lifecycle', () => {
       )
     }
 
-    let compSizeX = 100
     const itemInfoRevision = ref(0)
     const items = ref<readonly AppItem[]>([moundA, moundB, nearChair, ...filler])
     const getItemInfo = vi.fn((gameId: number) => ({
       size: (gameId === 2001 ? [120, 120, 60] : [160, 160, 80]) as [number, number, number],
-      ...(gameId === SCALE_RENDER_COMPENSATION_X_GAME_IDS[0]
-        ? { compensationSizes: { sizeX: compSizeX, sizeY: 160 } }
-        : {}),
     }))
     const invalidate = vi.fn()
 
@@ -2854,7 +2845,9 @@ describe('useHomeGrass composable lifecycle', () => {
       // Simulate 5 progressive model chunks arriving every 50ms: mounds must NEVER flip visible=false,
       // and rapid bursts must coalesce instead of rebuilding all items on each chunk.
       for (let chunk = 1; chunk <= 5; chunk++) {
-        compSizeX = 100 + chunk * 60
+        setFurnitureScaleFrames(
+          new Map([[nearChair.gameId, { root_offset: { x: -50 - chunk * 30, y: 0 } }]])
+        )
         itemInfoRevision.value++
         await nextTick()
         expect(state.webgpuGrassPayload.value!.moundBatches![0]!.visible).toBe(true)

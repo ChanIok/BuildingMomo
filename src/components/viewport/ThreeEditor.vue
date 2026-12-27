@@ -83,7 +83,6 @@ import {
   type GrassFlattenItemInfo,
 } from '@/composables/environment/useHomeGrass'
 import { resolveFurnitureSize } from '@/lib/geometry/slidePath'
-import { resolveDisplayGeometryInfo } from '@/lib/transform/scaleRenderCompensation'
 import { useI18n } from '@/composables/app/useI18n'
 import { useEditorItemAdd } from '@/composables/editor/useEditorItemAdd'
 import { useCameraInputConfig } from '@/composables/viewport/useCameraInputConfig'
@@ -381,54 +380,23 @@ const {
 const grassShadingQuality = computed(() => renderQuality.shadingQuality)
 const grassAntialias = computed(() => renderQuality.antialias)
 const grassDistance = computed(() => settingsStore.settings.homeGrassDistance)
-const modelBoundsRevision = ref(0)
-const unreadyGrassModelIds = new Set<number>()
 const grassItemInfoRevision = computed(
-  () =>
-    (gameDataStore.isInitialized ? 1 : 0) +
-    gameDataStore.furnitureDBRevision * 2 +
-    (furnitureRender.value ? 1000 : 0) +
-    modelBoundsRevision.value * 10000
+  () => (gameDataStore.isInitialized ? 1 : 0) + gameDataStore.furnitureDBRevision * 2
 )
-const grassScratchItem = {
-  internalId: '',
-  gameId: 0,
-  instanceId: 0,
-  x: 0,
-  y: 0,
-  z: 0,
-  rotation: { x: 0, y: 0, z: 0 },
-  groupId: 0,
-  extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0 },
-}
 const grassItemInfoCache = createGrassItemInfoCache(
   (gameId: number): GrassFlattenItemInfo | null => {
     const furniture = gameDataStore.getFurniture(gameId)
     if (!furniture) return null
     const size = resolveFurnitureSize(gameId, furniture.size)
-    grassScratchItem.gameId = gameId
-    const modelBox = furnitureRender.value?.getModelBounds(gameId) ?? null
-    if (!modelBox && gameDataStore.getFurnitureModelConfig(gameId)) {
-      unreadyGrassModelIds.add(gameId)
-    }
-    const display = resolveDisplayGeometryInfo(grassScratchItem, {
-      currentMode: 'model',
-      getFurnitureSize: () => size,
-      getModelConfig: (id) => gameDataStore.getFurnitureModelConfig(id),
-      getModelBoundingBox: (id) =>
-        id === gameId ? modelBox : (furnitureRender.value?.getModelBounds(id) ?? null),
-    })
     return {
       size,
       categoryId: furniture.categoryId,
-      compensationSizes: { sizeX: display.sizeX, sizeY: display.sizeY },
     }
   }
 )
 watch(
   grassItemInfoRevision,
   () => {
-    unreadyGrassModelIds.clear()
     grassItemInfoCache.clear()
   },
   { flush: 'sync' }
@@ -742,20 +710,6 @@ const {
     return { position: runtimePose.position, target: runtimePose.target }
   }
   return { position: cameraPosition.value, target: cameraLookAt.value }
-})
-
-watch(modelMeshMap, () => {
-  if (unreadyGrassModelIds.size === 0 || !furnitureRender.value) return
-  let newlyReady = false
-  for (const id of unreadyGrassModelIds) {
-    if (furnitureRender.value.getModelBounds(id)) {
-      unreadyGrassModelIds.delete(id)
-      newlyReady = true
-    }
-  }
-  if (newlyReady) {
-    modelBoundsRevision.value++
-  }
 })
 
 function isCaptureEnvironmentReady() {

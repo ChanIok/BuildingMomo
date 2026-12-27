@@ -116,7 +116,7 @@ export interface AnalysisCaptureProvider {
     schemeId?: string
   ): Promise<void>
   /** Look up loaded model local AABB across foreground and offscreen pooled layers. */
-  getModelBounds?(gameId: number): Box3 | null
+  getModelBounds?(gameId: number, schemeId?: string, instanceId?: string): Box3 | null
   render(
     snapshot: AnalysisRenderSnapshot,
     request: AnalysisViewRequest,

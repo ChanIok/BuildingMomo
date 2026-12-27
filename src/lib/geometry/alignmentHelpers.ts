@@ -29,14 +29,14 @@ export function buildItemOBB(
   gameDataStore: any,
   modelManager: any
 ): OBB {
-  const { worldMatrix, useModelScale, modelBox } = buildDisplayWorldMatrixFromItem(item, {
+  const { worldMatrix, modelBox } = buildDisplayWorldMatrixFromItem(item, {
     currentMode,
     getFurnitureSize: (gameId) => gameDataStore.getFurnitureSize(gameId),
     getModelConfig: (gameId) => gameDataStore.getFurnitureModelConfig(gameId),
-    getModelBoundingBox: (gameId) => modelManager.getModelBoundingBox(gameId),
+    getModelBoundingBox: modelManager.getModelBoundingBox,
   })
 
-  if (useModelScale && modelBox) {
+  if (modelBox) {
     return getOBBFromMatrixAndModelBox(worldMatrix, modelBox)
   }
 

@@ -1,4 +1,5 @@
 import { markRaw } from 'vue'
+import { getActivePinia } from 'pinia'
 import type { Camera, Object3D } from 'three'
 import {
   createRenderContext,
@@ -11,6 +12,8 @@ import {
   type WebGpuOffscreenRenderResult,
 } from '@nuan5-pro/render'
 import type { HomeGrassPayload } from '@/composables/environment/useHomeGrass'
+import { setFurnitureScaleFrames } from '@/lib/transform/furnitureScale'
+import { useGameDataStore } from '@/stores/gameDataStore'
 import type {
   ActiveRenderBackend,
   AntiAliasingPreference,
@@ -209,6 +212,22 @@ let initialize: (() => Promise<FurnitureLayer>) | null = null
 let activeContext: PreparableRenderContext | null = null
 const waiters = new Set<() => void>()
 
+export function syncFurnitureCatalogFromLayer(layer: FurnitureLayer): void {
+  const configs = layer.getSharedAssets?.()?.configs
+  if (!configs?.length) return
+
+  const pinia = getActivePinia()
+  if (pinia) {
+    const gameDataStore = useGameDataStore(pinia)
+    if (typeof gameDataStore.syncFurnitureModels === 'function') {
+      gameDataStore.syncFurnitureModels(configs)
+      return
+    }
+  }
+
+  setFurnitureScaleFrames(new Map(configs.map((config) => [config.id, config])))
+}
+
 export function installFurnitureRender(
   options: InstallFurnitureRenderOptions,
   display?: Pick<FurnitureLayerOptions, 'shadingQuality'>
@@ -315,6 +334,7 @@ export function installFurnitureRender(
       .setup(import.meta.env.BASE_URL + 'assets/furniture-v3/')
       .then(() => {
         if (disposed) throw new Error('Furniture render context disposed')
+        syncFurnitureCatalogFromLayer(layer)
         furnitureRender.value = layer
         return layer
       })

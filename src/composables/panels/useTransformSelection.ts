@@ -9,6 +9,7 @@ import { useEditorManipulation } from '@/composables/editor/useEditorManipulatio
 import { useI18n } from '@/composables/app/useI18n'
 import { convertRotationGlobalToWorking } from '@/lib/transform/coordinateTransform'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
+import { dataScaleToVisualScale } from '@/lib/transform/selectionScaleTransform'
 import { getOBBFromMatrix, getOBBFromMatrixAndModelBox, type OBB } from '@/lib/geometry/collision'
 import { buildDisplayWorldMatrixFromItem } from '@/lib/transform/scaleRenderCompensation'
 import { getSlidePathWorldBox, isSlidePathItem } from '@/lib/geometry/slidePath'
@@ -65,6 +66,7 @@ export function useTransformSelection() {
    * 包围盒范围（按需计算：仅在范围模式为 bbox 或调用方读取 bboxBounds 时触发）
    */
   const bboxBounds = computed<SelectionInfo['bboxBounds']>(() => {
+    void gameDataStore.furnitureDBRevision
     const selected = editorStore.selectedItems
     if (selected.length === 0) return null
 
@@ -111,19 +113,15 @@ export function useTransformSelection() {
         continue
       }
 
-      const {
-        worldMatrix: matrix,
-        useModelScale,
-        modelBox,
-      } = buildDisplayWorldMatrixFromItem(item, {
+      const { worldMatrix: matrix, modelBox } = buildDisplayWorldMatrixFromItem(item, {
         currentMode,
         getFurnitureSize: (gameId) => gameDataStore.getFurnitureSize(gameId),
         getModelConfig: (gameId) => gameDataStore.getFurnitureModelConfig(gameId),
-        getModelBoundingBox: (gameId) => modelManager.getModelBoundingBox(gameId),
+        getModelBoundingBox: modelManager.getModelBoundingBox,
       })
 
       let obb: OBB
-      if (useModelScale && modelBox) {
+      if (modelBox) {
         obb = getOBBFromMatrixAndModelBox(matrix, modelBox)
       } else {
         obb = getOBBFromMatrix(matrix, unitScale)
@@ -198,26 +196,18 @@ export function useTransformSelection() {
     }
 
     // 缩放（不受工作坐标系影响）
+    void gameDataStore.furnitureDBRevision
     let scale = { x: 1, y: 1, z: 1 }
-    if (selected.length === 1) {
-      const item = selected[0]
-      if (item && item.extra.Scale) {
-        scale = {
-          x: item.extra.Scale.X,
-          y: item.extra.Scale.Y,
-          z: item.extra.Scale.Z,
-        }
-      }
-    } else if (selected.length > 1) {
-      // 多选时计算平均缩放
+    if (selected.length > 0) {
+      // 混选时，先按各自的模型轴换算，再取平均。
       let sumX = 0
       let sumY = 0
       let sumZ = 0
       for (const item of selected) {
-        const s = item.extra.Scale
-        sumX += s ? s.X : 1
-        sumY += s ? s.Y : 1
-        sumZ += s ? s.Z : 1
+        const s = dataScaleToVisualScale(item.extra.Scale, item.gameId)
+        sumX += s.x
+        sumY += s.y
+        sumZ += s.z
       }
       scale = {
         x: sumX / selected.length,

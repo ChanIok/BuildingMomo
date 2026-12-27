@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import { Group } from 'three'
 import type { RenderContextOptions } from '@nuan5-pro/render'
 import {
@@ -13,6 +14,12 @@ import {
   type WebGl2PreparePhase,
   type WebGpuBackendBridge,
 } from '@/composables/renderer/useFurnitureRender'
+import {
+  getScalePivot,
+  setFurnitureScaleFrames,
+  usesDirectScale,
+} from '@/lib/transform/furnitureScale'
+import { useGameDataStore } from '@/stores/gameDataStore'
 import {
   furnitureRender,
   offscreenRenderPoolCount,
@@ -63,6 +70,8 @@ beforeEach(() => {
 })
 afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose()
+  setFurnitureScaleFrames(new Map())
+  setActivePinia(undefined)
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -553,4 +562,52 @@ it('passes through offscreen WebGPU bridge methods, getSharedAssets, and offscre
   expect(releaser).toHaveBeenCalledTimes(1)
   expect(offscreenRenderPoolCount.value).toBe(0)
   registerOffscreenRenderReleaser(null)
+})
+
+it('syncs scale frames and gameDataStore catalog from layer.setup() when loadFurnitureDB has not populated it', async () => {
+  const configs = [
+    { id: 1170000663, root_offset: { x: -100, y: -100, z: 200 }, meshes: [] },
+    { id: 1170000705, directScale: true, root_offset: { x: 0, y: 0, z: 0 }, meshes: [] },
+  ]
+  const createMockLayer = () => ({
+    setup: vi.fn().mockResolvedValue(undefined),
+    getSharedAssets: vi.fn(() => ({ configs })),
+    dispose: vi.fn(),
+  })
+
+  // Without Pinia: still populates furnitureScale frames directly.
+  state.createLayer.mockReturnValueOnce(createMockLayer())
+  const standalone = install()
+  await readyFurnitureRender()
+  expect(getScalePivot(1170000663)).toEqual({ x: -100, y: -100, z: 200 })
+  expect(usesDirectScale(1170000705)).toBe(true)
+  standalone.dispose()
+
+  // With Pinia: recovers gameDataStore after an unloaded/failed loadFurnitureDB without double-bumping.
+  setFurnitureScaleFrames(new Map())
+  setActivePinia(createPinia())
+  const gameDataStore = useGameDataStore()
+  gameDataStore.furnitureDBError = 'network hiccup'
+  expect(gameDataStore.furnitureDBRevision).toBe(0)
+
+  state.createLayer.mockReturnValueOnce(createMockLayer())
+  const owner = install()
+  await readyFurnitureRender()
+  expect(gameDataStore.isFurnitureDBLoaded).toBe(true)
+  expect(gameDataStore.furnitureDBError).toBeNull()
+  expect(gameDataStore.furnitureDBRevision).toBe(1)
+  expect(gameDataStore.getFurnitureModelConfig(1170000663)?.root_offset).toEqual({
+    x: -100,
+    y: -100,
+    z: 200,
+  })
+  expect(getScalePivot(1170000663)).toEqual({ x: -100, y: -100, z: 200 })
+  expect(usesDirectScale(1170000705)).toBe(true)
+
+  // Subsequent layer setup when already loaded does not trigger another revision bump.
+  owner.dispose()
+  state.createLayer.mockReturnValueOnce(createMockLayer())
+  install()
+  await readyFurnitureRender()
+  expect(gameDataStore.furnitureDBRevision).toBe(1)
 })

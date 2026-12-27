@@ -112,11 +112,17 @@ export function useAiEditorHost(
       itemCount: scheme.items.value.length,
     }
   }
-  const geometry = () => ({
+  const geometry = (schemeId?: string) => ({
     getFurnitureSize: game.getFurnitureSize,
     getModelConfig: game.getFurnitureModelConfig,
-    getModelBoundingBox: (id: number) =>
-      furnitureRender.value?.getModelBounds(id) ?? provider()?.getModelBounds?.(id) ?? null,
+    getModelBoundingBox: (id: number, instanceId?: string) =>
+      schemeId && schemeId !== editor.activeSchemeId
+        ? (provider()?.getModelBounds?.(id, schemeId, instanceId) ??
+          furnitureRender.value?.getModelBounds(id) ??
+          null)
+        : (furnitureRender.value?.getModelBounds(id, instanceId) ??
+          provider()?.getModelBounds?.(id) ??
+          null),
   })
   function revision(id: string) {
     const s = getScheme(id)
@@ -229,7 +235,7 @@ export function useAiEditorHost(
               : null,
           }
         },
-        getBounds: (item) => getAnalysisBounds(item, geometry()),
+        getBounds: (item) => getAnalysisBounds(item, geometry(scheme.id)),
       })
     },
     categories(): CatalogCategory[] {
@@ -381,7 +387,7 @@ export function useAiEditorHost(
         .map((item) => ({
           instanceId: item.instanceId,
           gameId: item.gameId,
-          scale: dataScaleToVisualScale(item.extra.Scale),
+          scale: dataScaleToVisualScale(item.extra.Scale, item.gameId),
           allowed: (game.getFurnitureScaleRange(item.gameId) ?? [1, 1]) as [number, number],
         }))
       const invalidRotation = result.limitIssues.invalidRotationItemIds
@@ -737,7 +743,7 @@ export function useAiEditorHost(
           const descriptor = (batch.descriptor ??= createAnalysisRenderSnapshot(
             snapshot,
             batch.scheme.items.value,
-            geometry()
+            geometry(batch.scheme.id)
           ))
           output = await capture!.render(
             descriptor,

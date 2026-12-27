@@ -29,7 +29,6 @@ import type {
   WebGpuOffscreenRenderResult,
 } from '@nuan5-pro/render'
 import { buildSlidePathSegmentLocalMatrix, resolveFurnitureSize } from '@/lib/geometry/slidePath'
-import { resolveDisplayGeometryInfo } from '@/lib/transform/scaleRenderCompensation'
 import { SceneAnalysisError } from '@/lib/sceneAnalysis/types'
 import { homeOutputUniforms } from '@/composables/environment/homeOutput'
 import type { GrassFlattenItemInfo, useHomeGrass } from '@/composables/environment/useHomeGrass'
@@ -188,7 +187,7 @@ export function frameAnalysisCamera(
  * Geometry/material are borrowed; only instance buffers/helpers are owned here.
  */
 export function buildAnalysisCaptureGroup(
-  layer: Pick<FurnitureLayer, 'getInstance'>,
+  layer: Pick<FurnitureLayer, 'getInstance'> & Partial<Pick<FurnitureLayer, 'getModelBounds'>>,
   snapshot: AnalysisRenderSnapshot,
   request: AnalysisViewRequest
 ) {
@@ -235,6 +234,7 @@ export function buildAnalysisCaptureGroup(
             mesh.customDepthMaterial = source.mesh.customDepthMaterial
             mesh.customDistanceMaterial = source.mesh.customDistanceMaterial
             mesh.onBeforeShadow = source.mesh.onBeforeShadow
+            mesh.userData.nuanCustomDataBuffer = source.mesh.userData.nuanCanonicalCustomData
             for (let i = 0; i < source.mesh.count; i++) {
               mesh.setMatrixAt(i, zero)
               mesh.setColorAt(i, new Color(1, 1, 1))
@@ -253,11 +253,10 @@ export function buildAnalysisCaptureGroup(
           mesh.instanceMatrix.needsUpdate = true
           // Use the loaded geometry's local box and the exact display matrix;
           // a rotated world AABB adds another layer of empty space.
-          if (source.mesh.geometry.boundingBox)
-            corners = captureBoxCorners(
-              source.mesh.geometry.boundingBox,
-              new Matrix4().fromArray(item.worldMatrix)
-            )
+          const localBox =
+            layer.getModelBounds?.(item.gameId, item.itemId) ?? source.mesh.geometry.boundingBox
+          if (localBox)
+            corners = captureBoxCorners(localBox, new Matrix4().fromArray(item.worldMatrix))
           rendered = true
         }
       }
@@ -270,8 +269,9 @@ export function buildAnalysisCaptureGroup(
         new Vector3(item.bounds.min.x, item.bounds.min.y, item.bounds.min.z),
         new Vector3(item.bounds.max.x, item.bounds.max.y, item.bounds.max.z)
       )
-      bounds.union(box)
-      framingPoints.set(item.itemId, corners ?? captureBoxCorners(box))
+      corners ??= captureBoxCorners(box)
+      for (const point of corners) bounds.expandByPoint(point)
+      framingPoints.set(item.itemId, corners)
     }
     return {
       group,
@@ -491,34 +491,15 @@ export function createSceneCapture(options: {
   let queue = Promise.resolve()
 
   const hasPinia = () => Boolean(getActivePinia())
-  const grassScratchItem = {
-    internalId: '',
-    gameId: 0,
-    instanceId: 0,
-    x: 0,
-    y: 0,
-    z: 0,
-    rotation: { x: 0, y: 0, z: 0 },
-    groupId: 0,
-    extra: { Scale: { X: 1, Y: 1, Z: 1 }, AttachID: 0 },
-  }
   const defaultGetGrassItemInfo = (gameId: number): GrassFlattenItemInfo | null => {
     if (!hasPinia()) return null
     const gameDataStore = useGameDataStore()
     const furniture = gameDataStore.getFurniture(gameId)
     if (!furniture) return null
     const size = resolveFurnitureSize(gameId, furniture.size)
-    grassScratchItem.gameId = gameId
-    const display = resolveDisplayGeometryInfo(grassScratchItem, {
-      currentMode: 'model',
-      getFurnitureSize: () => size,
-      getModelConfig: (id) => gameDataStore.getFurnitureModelConfig(id),
-      getModelBoundingBox: (id) => pool.getModelBounds(id),
-    })
     return {
       size,
       categoryId: furniture.categoryId,
-      compensationSizes: { sizeX: display.sizeX, sizeY: display.sizeY },
     }
   }
   const ownedPool = options.offscreenPool
@@ -539,10 +520,6 @@ export function createSceneCapture(options: {
         },
         getShadingQuality: () =>
           hasPinia() ? useSettingsStore().settings.renderQuality : 'original',
-        getFurnitureSize: (gameId) =>
-          hasPinia() ? useGameDataStore().getFurnitureSize(gameId) : null,
-        getFurnitureModelConfig: (gameId) =>
-          hasPinia() ? useGameDataStore().getFurnitureModelConfig(gameId) : null,
         getGrassItemInfo: defaultGetGrassItemInfo,
         frameCamera: (corners, settings, aspect, visibleBounds) =>
           frameAnalysisCamera(corners, settings, aspect, visibleBounds),
@@ -860,9 +837,9 @@ export function createSceneCapture(options: {
       const camera = options.getViewportCamera?.()
       return camera ? viewportCameraDetails(camera) : null
     },
-    getModelBounds(gameId: number) {
+    getModelBounds(gameId: number, schemeId?: string, instanceId?: string) {
       if (disposed) return null
-      return pool.getModelBounds(gameId)
+      return pool.getModelBounds(gameId, schemeId, instanceId)
     },
     async ensureModelBounds(assetIds: readonly number[], signal: AbortSignal, schemeId?: string) {
       if (signal.aborted) throw new SceneAnalysisError('cancelled', 'Image request was cancelled')

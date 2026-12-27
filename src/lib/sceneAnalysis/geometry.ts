@@ -20,8 +20,6 @@ export function getAnalysisBounds(
       max: { x: pathBox.max.x, y: pathBox.max.y, z: pathBox.max.z },
     }
   const size = context.getFurnitureSize(item.gameId)
-  const modelBox = context.getModelBoundingBox?.(item.gameId) ?? null
-  if (!size && !modelBox) return null
   const result = buildDisplayWorldMatrixFromItem(item, { ...context, currentMode: 'model' })
   if (!size && !result.modelBox) return null
   const box = result.modelBox

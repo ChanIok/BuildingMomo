@@ -35,10 +35,7 @@ import {
 } from '@nuan5-pro/render'
 import { matrixTransform, resolvePositiveScaleAxis } from '@/lib/transform/matrixTransform'
 import { decodeVp8lRgba } from '@/lib/environment/decodeVp8l'
-import {
-  applyScaleRenderCompensationToWorldMatrixInPlace,
-  type ScaleCompensationSizes,
-} from '@/lib/transform/scaleRenderCompensation'
+import { applyModelRootOffset } from '@/lib/transform/scaleRenderCompensation'
 import {
   hasActiveRenderContext,
   prepareSceneObject,
@@ -101,7 +98,6 @@ export const HOME_GRASS_DISTANCE_CONFIGS: Readonly<
 export interface GrassFlattenItemInfo {
   readonly size: readonly [number, number, number]
   readonly categoryId?: number
-  readonly compensationSizes?: ScaleCompensationSizes
 }
 
 export interface GrassItemInfoCache {
@@ -1056,7 +1052,6 @@ const GRASS_MOUND_LOD_RANGES: readonly (readonly [number, number])[] = [
   [9500, 15000],
 ]
 const GRASS_MOUND_FINAL_FADE_BAND_CM = 2000
-const DEFAULT_COMPENSATION_SIZES: ScaleCompensationSizes = { sizeX: 100, sizeY: 100 }
 const DIRECT_CALL =
   'RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );'
 
@@ -1888,16 +1883,11 @@ export function buildGrassItemWorldMatrixInto(
   hasModelConfig: boolean,
   info?: GrassFlattenItemInfo | null
 ): Matrix4 {
-  const size = info?.size
-  matrixTransform.buildWorldMatrixFromItemInto(item, out, hasModelConfig, size)
-  const sizes =
-    info?.compensationSizes ??
-    (size ? { sizeX: size[0], sizeY: size[1] } : DEFAULT_COMPENSATION_SIZES)
-  applyScaleRenderCompensationToWorldMatrixInPlace(out, item, sizes)
-  return out
+  matrixTransform.buildWorldMatrixFromItemInto(item, out, hasModelConfig, info?.size)
+  return applyModelRootOffset(out, item)
 }
 
-/** Builds a world-space item matrix matching useModelMode's ScaleRenderCompensation behavior. */
+/** Grass follows the displayed model origin even when the editor shows icons. */
 export function buildGrassItemWorldMatrix(
   item: AppItem,
   hasModelConfig: boolean,
