@@ -245,4 +245,35 @@ describe('O(|selected|) selection helpers and guards', () => {
     expect(bbox).not.toBeNull()
     expect(sizeSpy).toHaveBeenCalledTimes(2)
   })
+
+  it('reactively updates selectionInfo.scale and bboxBounds when furniture scale frames load late', () => {
+    const { store, scheme, selection } = setupScheme()
+    const gameDataStore = useGameDataStore()
+    vi.spyOn(gameDataStore, 'getFurnitureSize').mockReturnValue([100, 100, 100])
+    scheme.items.value = [
+      makeAppItem({
+        internalId: 'scaled',
+        gameId: 705,
+        extra: { Scale: { X: 2, Y: 4, Z: 1 } },
+      }),
+    ]
+    store.triggerSceneUpdate()
+
+    const transform = scope.run(() => useTransformSelection())!
+    selection.updateSelection(['scaled'], false)
+
+    // 目录加载前默认按交换轴显示 (Scale.Y, Scale.X, Scale.Z)。
+    expect(transform.selectionInfo.value?.scale).toEqual({ x: 4, y: 2, z: 1 })
+    const bboxBefore = transform.selectionInfo.value?.bboxBounds
+
+    gameDataStore.syncFurnitureModels([
+      { id: 705, directScale: true, root_offset: { x: 0, y: 0, z: 0 }, meshes: [] } as never,
+    ])
+
+    // 目录同步后，directScale=true 物品应自动刷新为 (Scale.X, Scale.Y, Scale.Z) 并重算 bboxBounds。
+    expect(transform.selectionInfo.value?.scale).toEqual({ x: 2, y: 4, z: 1 })
+    expect(transform.selectionInfo.value?.bboxBounds).not.toEqual(bboxBefore)
+
+    gameDataStore.clearCache()
+  })
 })

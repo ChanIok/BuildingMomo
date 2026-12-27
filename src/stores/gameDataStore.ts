@@ -273,25 +273,32 @@ export const useGameDataStore = defineStore('gameData', () => {
     }
   }
 
+  function syncFurnitureModels(configs: readonly FurnitureModelConfig[], force = false): void {
+    if (isFurnitureDBLoaded.value && !force) return
+
+    const map = new Map<number, FurnitureModelConfig>()
+    for (const config of configs) {
+      map.set(config.id, config)
+    }
+
+    furnitureDB.value = map
+    setFurnitureScaleFrames(map)
+    furnitureDBRevision.value++
+    furnitureDBError.value = null
+    isFurnitureDBLoaded.value = true
+  }
+
   async function loadFurnitureDB(force = false) {
     if (isFurnitureDBLoaded.value && !force) return
 
     try {
       const decoded = await loadFurnitureModels(FURNITURE_ROOT_URL)
-
-      const map = new Map<number, FurnitureModelConfig>()
-      for (const config of decoded) {
-        map.set(config.id, config)
-      }
-
-      furnitureDB.value = map
-      setFurnitureScaleFrames(map)
-      furnitureDBRevision.value++
-      furnitureDBError.value = null
-      isFurnitureDBLoaded.value = true
+      syncFurnitureModels(decoded, force)
     } catch (error) {
-      furnitureDBError.value = error instanceof Error ? error.message : String(error)
-      console.error('[GameDataStore] Failed to load furniture v2 catalog:', error)
+      if (!isFurnitureDBLoaded.value) {
+        furnitureDBError.value = error instanceof Error ? error.message : String(error)
+      }
+      console.error('[GameDataStore] Failed to load furniture catalog:', error)
     }
   }
 
@@ -398,6 +405,7 @@ export const useGameDataStore = defineStore('gameData', () => {
     buildableAreas.value = null
     isBuildableAreaLoaded.value = false
     furnitureDB.value.clear()
+    setFurnitureScaleFrames(new Map())
     furnitureDBRevision.value++
     furnitureDBError.value = null
     isFurnitureDBLoaded.value = false
@@ -433,6 +441,7 @@ export const useGameDataStore = defineStore('gameData', () => {
     getIconUrl,
     getCategoryIconUrl,
     getFurnitureModelConfig,
+    syncFurnitureModels,
     loadFurnitureDB,
     getFurnitureConstraintsMap,
     clearCache,

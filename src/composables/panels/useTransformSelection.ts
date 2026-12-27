@@ -66,6 +66,7 @@ export function useTransformSelection() {
    * 包围盒范围（按需计算：仅在范围模式为 bbox 或调用方读取 bboxBounds 时触发）
    */
   const bboxBounds = computed<SelectionInfo['bboxBounds']>(() => {
+    void gameDataStore.furnitureDBRevision
     const selected = editorStore.selectedItems
     if (selected.length === 0) return null
 
@@ -195,6 +196,7 @@ export function useTransformSelection() {
     }
 
     // 缩放（不受工作坐标系影响）
+    void gameDataStore.furnitureDBRevision
     let scale = { x: 1, y: 1, z: 1 }
     if (selected.length > 0) {
       // 混选时，先按各自的模型轴换算，再取平均。

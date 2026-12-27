@@ -35,6 +35,7 @@ import {
   offscreenRenderPoolCount,
   registerOffscreenRenderReleaser,
 } from '@/composables/renderer/furnitureRenderState'
+import { syncFurnitureCatalogFromLayer } from '@/composables/renderer/useFurnitureRender'
 import { computeHomeBounceEnvironment } from '@/lib/environment/homeEnvironmentData'
 import { computeHomeExposure } from '@/composables/environment/homeOutput'
 import type { SceneEnvironmentLease } from '@/composables/environment/useRenderEnvironment'
@@ -426,6 +427,7 @@ export function createOffscreenSchemePool(
         await entry.layer.setup(
           options.furnitureUrl ?? `${import.meta.env.BASE_URL}assets/furniture-v3/`
         )
+        syncFurnitureCatalogFromLayer(entry.layer)
       }
       entry.initialized = true
     }

@@ -497,7 +497,6 @@ export function useModelMode() {
       model: settingsStore.settings.modelAssetProfile,
       material: settingsStore.settings.materialAssetProfile,
     }
-    const key = `${selection.model}:${selection.material}:${gameDataStore.furnitureDBRevision}`
     const stale = () =>
       signal.aborted ||
       options?.isStale?.() ||
@@ -512,6 +511,7 @@ export function useModelMode() {
     try {
       const layer = await readyFurnitureRender()
       if (stale()) return false
+      const key = `${selection.model}:${selection.material}:${gameDataStore.furnitureDBRevision}`
       const resuming = !layer.root.visible
       const scopeChanged = scope !== renderScope
       const needsVisibilityDiff = projectionDirty || scopeChanged || isCapped || renderWasCapped
