@@ -1167,6 +1167,10 @@ export const enLocale = {
       label: 'Show Recent Furniture',
       hint: 'Show recently selected single furniture items. Click to add another.',
     },
+    continuousNumericInput: {
+      label: 'Continuous Numeric Input',
+      hint: 'Press Enter to apply a value and keep typing to fine-tune it.',
+    },
     duplicateDetection: {
       label: 'Duplicate Detection',
       hint: 'Detect fully overlapping items',

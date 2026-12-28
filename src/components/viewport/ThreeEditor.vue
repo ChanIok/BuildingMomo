@@ -2180,6 +2180,19 @@ function handlePointerMoveWithTooltip(evt: PointerEvent) {
   }
 }
 
+// 中键、右键和滚轮操作不一定会触发浏览器的默认失焦。
+function exitContinuousInput() {
+  const active = document.activeElement
+  if (active instanceof HTMLInputElement && active.hasAttribute('data-waiting-for-number')) {
+    active.blur()
+  }
+}
+
+function handleViewportPointerDownCapture(event: PointerEvent) {
+  exitContinuousInput()
+  handleContainerPointerDownCapture(event)
+}
+
 // 处理容器滚轮事件
 function handleContainerWheel(evt: WheelEvent) {
   // 飞行模式下：滚轮前进后退
@@ -2490,7 +2503,8 @@ onDeactivated(() => {
       @mousedown="handleContainerMouseDown"
       @auxclick="handleContainerAuxClick"
       @touchstart.capture="handleContainerTouchStartCapture"
-      @pointerdown.capture="handleContainerPointerDownCapture"
+      @pointerdown.capture="handleViewportPointerDownCapture"
+      @wheel.capture.passive="exitContinuousInput"
       @pointerdown="handleContainerPointerDown"
       @pointermove="handleContainerPointerMove"
       @pointerup="handleContainerPointerUp"

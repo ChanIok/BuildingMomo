@@ -1114,6 +1114,10 @@ export const zhLocale = {
       label: '显示最近物品栏',
       hint: '显示最近单独选中的家具，点击可再次添加。',
     },
+    continuousNumericInput: {
+      label: '连续数值输入',
+      hint: '按回车应用数值后，可继续输入，方便微调。',
+    },
     duplicateDetection: {
       label: '重复物品检测',
       hint: '自动检测位置、旋转、缩放完全相同的物品，在状态栏显示提示',

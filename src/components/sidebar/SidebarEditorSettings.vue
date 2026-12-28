@@ -10,6 +10,7 @@ import { Slider } from '@/components/ui/slider'
 import { Input } from '@/components/ui/input'
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import SidebarSettingsSection from './SidebarSettingsSection.vue'
 
 const input = useInputStore()
 const settingsStore = useSettingsStore()
@@ -174,27 +175,27 @@ const fmt = (n: number, decimals: number = 0) => {
 </script>
 
 <template>
-  <div class="flex h-full flex-col overflow-hidden p-4 pr-0">
+  <div class="flex h-full flex-col overflow-hidden p-3 pr-0">
     <ScrollArea class="h-full">
-      <div class="flex flex-col gap-4 pr-4">
+      <div class="flex flex-col gap-2.5 pr-3">
         <!-- 步进设置 -->
-        <div class="flex flex-col gap-4">
-          <TooltipProvider>
-            <Tooltip :delay-duration="300">
-              <TooltipTrigger as-child>
-                <h3 class="w-fit cursor-default text-xs font-semibold text-sidebar-foreground">
-                  {{ t('sidebar.snap.label') }}
-                </h3>
-              </TooltipTrigger>
-              <TooltipContent class="text-xs" variant="light">
-                {{
-                  t('sidebar.snap.disableSnapHint', {
-                    key: input.bindings['transform.disableSnap'],
-                  })
-                }}
-              </TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
+        <SidebarSettingsSection>
+          <template #title>
+            <TooltipProvider>
+              <Tooltip :delay-duration="300">
+                <TooltipTrigger as-child>
+                  <span>{{ t('sidebar.snap.label') }}</span>
+                </TooltipTrigger>
+                <TooltipContent class="text-xs" variant="light">
+                  {{
+                    t('sidebar.snap.disableSnapHint', {
+                      key: input.bindings['transform.disableSnap'],
+                    })
+                  }}
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          </template>
 
           <!-- 平移步进滑块 -->
           <div class="flex flex-col gap-2">
@@ -323,16 +324,11 @@ const fmt = (n: number, decimals: number = 0) => {
               class="w-full"
             />
           </div>
-        </div>
-
-        <!-- 分隔线 -->
-        <div class="border-t border-sidebar-border"></div>
+        </SidebarSettingsSection>
 
         <!-- 相机设置 -->
-        <div class="flex flex-col gap-4">
-          <h3 class="text-xs font-semibold text-sidebar-foreground">
-            {{ t('sidebar.camera.label') }}
-          </h3>
+        <SidebarSettingsSection>
+          <template #title>{{ t('sidebar.camera.label') }}</template>
 
           <!-- FOV 滑块 -->
           <div class="flex flex-col gap-2">
@@ -470,16 +466,11 @@ const fmt = (n: number, decimals: number = 0) => {
             </div>
             <Switch v-model="settingsStore.settings.cameraLockHorizontalMovement" />
           </div>
-        </div>
-
-        <!-- 分隔线 -->
-        <div class="border-t border-sidebar-border"></div>
+        </SidebarSettingsSection>
 
         <!-- 编辑辅助 -->
-        <div class="flex flex-col gap-4">
-          <h3 class="text-xs font-semibold text-sidebar-foreground">
-            {{ t('sidebar.editAssist.label') }}
-          </h3>
+        <SidebarSettingsSection>
+          <template #title>{{ t('sidebar.editAssist.label') }}</template>
 
           <div class="flex items-center justify-between">
             <div class="mr-2 space-y-0.5">
@@ -494,6 +485,22 @@ const fmt = (n: number, decimals: number = 0) => {
               id="show-recent-furniture"
               v-model="settingsStore.settings.showRecentFurniture"
               aria-describedby="show-recent-furniture-hint"
+            />
+          </div>
+
+          <div class="flex items-center justify-between">
+            <div class="mr-2 space-y-0.5">
+              <Label for="continuous-numeric-input" class="text-xs">{{
+                t('settings.continuousNumericInput.label')
+              }}</Label>
+              <p id="continuous-numeric-input-hint" class="text-[11px] text-muted-foreground">
+                {{ t('settings.continuousNumericInput.hint') }}
+              </p>
+            </div>
+            <Switch
+              id="continuous-numeric-input"
+              v-model="settingsStore.settings.continuousNumericInput"
+              aria-describedby="continuous-numeric-input-hint"
             />
           </div>
 
@@ -534,7 +541,7 @@ const fmt = (n: number, decimals: number = 0) => {
             </div>
             <Switch v-model="settingsStore.settings.enableLimitDetection" />
           </div>
-        </div>
+        </SidebarSettingsSection>
       </div>
 
       <ScrollBar orientation="vertical" class="!w-1.5" />

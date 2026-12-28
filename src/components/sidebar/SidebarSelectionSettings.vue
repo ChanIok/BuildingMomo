@@ -61,7 +61,7 @@ function setCategoryEnabled(id: SelectionCategoryId, enabled: boolean) {
       <button
         :id="`${panelId}-heading`"
         type="button"
-        class="flex w-full items-center justify-between gap-2 px-4 py-4 text-left text-sm font-semibold outline-none hover:bg-sidebar-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+        class="flex w-full items-center justify-between gap-2 px-4 py-4 text-left text-sm font-semibold transition-colors outline-none hover:bg-sidebar-accent/60 focus-visible:bg-sidebar-accent/60 focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset active:bg-sidebar-accent"
         :aria-expanded="expanded"
         :aria-controls="panelId"
         @click="expanded = !expanded"

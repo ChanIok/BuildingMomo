@@ -181,6 +181,7 @@ export interface AppSettings {
 
   // 编辑辅助
   showRecentFurniture: boolean
+  continuousNumericInput: boolean
   enableDuplicateDetection: boolean
   enableLimitDetection: boolean
   enableAutoSave: boolean
@@ -256,6 +257,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   groupPanelWidth: 280,
   autoUpdateFurniture: true,
   showRecentFurniture: false,
+  continuousNumericInput: false,
   enableDuplicateDetection: true,
   enableLimitDetection: true,
   enableAutoSave: true,
