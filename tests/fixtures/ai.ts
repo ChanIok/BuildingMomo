@@ -75,6 +75,8 @@ export async function workbenchFixture() {
         localLoad: 3,
         combination: false,
         combinationColorPresets: null,
+        tags: ['木质', '框架', '曲面'],
+        hiddenFaces: { bottom: ['木质', '平板', '素面', '大理石纹'] },
       },
       {
         gameId: 2,
@@ -92,6 +94,7 @@ export async function workbenchFixture() {
         localLoad: 6,
         combination: false,
         combinationColorPresets: null,
+        tags: ['石材', '曲面', '雕花'],
       },
     ],
     buildArea: () => ({

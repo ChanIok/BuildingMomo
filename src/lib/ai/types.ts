@@ -220,6 +220,8 @@ export interface CatalogCategory {
   itemCount: number
 }
 /** 完整物品库目录条目；场景里没有的家具也能被检索到。 */
+export type FurnitureHiddenFace = import('@/types/furniture').FurnitureHiddenFace
+
 export interface CatalogEntry {
   gameId: number
   nameZh: string | null
@@ -236,6 +238,8 @@ export interface CatalogEntry {
   localLoad: number
   combination: boolean
   combinationColorPresets: number[] | null
+  tags?: readonly string[]
+  hiddenFaces?: Partial<Record<FurnitureHiddenFace, readonly string[]>>
 }
 export interface BuildAreaPolygon {
   id: string
@@ -312,7 +316,7 @@ export interface RenderPanel {
   camera?: import('@/lib/sceneAnalysis/images').AnalysisCamera
   width?: number
   height?: number
-  layout?: import('@/lib/sceneAnalysis/images').ImageLayout
+  columns?: number
   color?: string
   labels?: boolean | string[]
 }
@@ -356,8 +360,7 @@ export interface EditorHost {
   render(
     schemeId: string | null,
     panels: RenderPanel[],
-    signal: AbortSignal,
-    layout?: import('@/lib/sceneAnalysis/images').ImageLayout
+    signal: AbortSignal
   ): Promise<import('@/lib/sceneAnalysis/images').AnalysisImageOutput>
   apply(schemeId: string, parameters: unknown, version: string): ToolOutput
   verify(edit: EditOutcome): boolean

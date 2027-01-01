@@ -83,7 +83,7 @@ it('stores only the final batch image and attaches it once on the next request',
         'image',
         `
     vars.selected=await api.selection();
-    await api.render([0,90,180].flatMap(azimuth=>vars.selected.map((item,index)=>({items:[item],label:index+" · "+azimuth,camera:{azimuth}}))),{columns:3});
+    await api.render([0,90,180].flatMap(azimuth=>vars.selected.map((item,index)=>({items:[item],label:index+" · "+azimuth,camera:{azimuth}}))));
   `
       ),
     ]),

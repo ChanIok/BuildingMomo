@@ -122,3 +122,10 @@ export interface FurnitureItem {
   /** 区块局部负载（local_block_load；同种重复摆放不折半） */
   localLoad?: number
 }
+
+export type FurnitureHiddenFace = 'bottom' | 'top' | '+X' | '-X' | '+Y' | '-Y'
+
+export interface FurnitureTagEntry {
+  tags: readonly string[]
+  hiddenFaces?: Partial<Record<FurnitureHiddenFace, readonly string[]>>
+}

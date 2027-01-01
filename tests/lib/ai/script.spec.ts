@@ -73,8 +73,7 @@ it('keeps full furniture in vars, returns only explicit output, restores selecti
   expect(f.scene.render).toHaveBeenCalledWith(
     'scheme-1',
     expect.arrayContaining([expect.objectContaining({ members: ['a', 'b'] })]),
-    expect.any(AbortSignal),
-    undefined
+    expect.any(AbortSignal)
   )
 })
 it('rolls back nested vars on script failure and rejects values that cannot survive reload', async () => {
@@ -173,7 +172,7 @@ it('passes two furniture batches and three views as one six-panel request and on
     vars.chairs=items.slice(0,1);vars.tables=items.slice(1);
     const batches=[{name:"椅子",items:vars.chairs},{name:"桌子",items:vars.tables}];
     const views=[{name:"正面",azimuth:0},{name:"侧面",azimuth:90},{name:"背面",azimuth:180}];
-    await api.render(batches.flatMap(batch=>views.map(view=>({items:batch.items,label:batch.name+" · "+view.name,camera:{azimuth:view.azimuth,elevation:25}}))),{columns:3});
+    await api.render(batches.flatMap(batch=>views.map(view=>({items:batch.items,label:batch.name+" · "+view.name,camera:{azimuth:view.azimuth,elevation:25}}))));
   `)
   expect(output.ok).toBe(true)
   expect(output.attachments).toHaveLength(1)
@@ -196,19 +195,18 @@ it('passes two furniture batches and three views as one six-panel request and on
         })
       ),
     ],
-    expect.any(AbortSignal),
-    { columns: 3 }
+    expect.any(AbortSignal)
   )
 })
 
-it('keeps atlas layout separate from board layout and allows mixed scene and atlas panels', async () => {
+it('supports atlas columns and allows mixed scene and atlas panels', async () => {
   const f = await setup()
   const { output } = await f.run(`
     const items=await api.selection();
     await api.render([
       {items,label:"Scene",focus:items.slice(0,1),width:640,height:480,labels:true},
-      {items,label:"Atlas",kind:"atlas",layout:{columns:2,cellWidth:160,cellHeight:180}}
-    ],{columns:1,cellWidth:640,cellHeight:512});
+      {items,label:"Atlas",kind:"atlas",columns:2}
+    ]);
   `)
   expect(output.ok).toBe(true)
   expect(f.scene.render).toHaveBeenCalledWith(
@@ -227,11 +225,10 @@ it('keeps atlas layout separate from board layout and allows mixed scene and atl
         label: 'Atlas',
         kind: 'atlas',
         members: ['a', 'b'],
-        layout: { columns: 2, cellWidth: 160, cellHeight: 180 },
+        columns: 2,
       }),
     ],
-    expect.any(AbortSignal),
-    { columns: 1, cellWidth: 640, cellHeight: 512 }
+    expect.any(AbortSignal)
   )
   expect(output.attachments).toHaveLength(1)
 })
@@ -267,11 +264,11 @@ it.each([
   'await api.render([{items:[],label:"Empty"}])',
   'await api.render([{items,label:"Valid"},{items,label:"Bad",camera:{fov:180}}])',
   'await api.render([{items,label:"Bad",kind:"atlas",camera:{azimuth:0}}])',
-  'await api.render([{items,label:"Bad",layout:{columns:2}}])',
-  'await api.render([{items,label:"Bad",kind:"atlas",layout:{columns:0}}])',
-  'await api.render([{items,label:"Bad",kind:"atlas",layout:{unknown:1}}])',
-  'await api.render([{items,label:"Bad"}],{cellHeight:32})',
-  'await api.render([{items,label:"Bad"}],{columns:1.5})',
+  'await api.render([{items,label:"Bad",columns:2}])',
+  'await api.render([{items,label:"Bad",kind:"atlas",columns:0}])',
+  'await api.render([{items,label:"Bad",kind:"atlas",columns:1.5}])',
+  'await api.render([{items,label:"Bad",kind:"atlas",layout:{columns:2}}])',
+  'await api.render([{items,label:"Bad"}],{columns:4})',
   'await api.render([{items,label:"Bad",focus:await api.items()}])',
   'await api.render([{items,label:"Bad",focus:[]}])',
 ])('rejects invalid render requests before any capture: %s', async (code) => {

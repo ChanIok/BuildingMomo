@@ -132,9 +132,9 @@ it('renders available icons and labelled missing placeholders, closing decoded b
     missingGameIds: [999],
     labels: [{ label: 'F1' }, { label: 'F2' }],
   })
-  expect(canvas).toMatchObject({ width: 960, height: 232 })
+  expect(canvas).toMatchObject({ width: 480, height: 232 })
   expect(context.drawImage).toHaveBeenCalledTimes(1)
-  expect(context.drawImage.mock.calls[0]?.slice(-2)).toEqual([164, 82])
+  expect(context.drawImage.mock.calls[0]?.slice(-2)).toEqual([204, 102])
   expect(context.fillText).toHaveBeenCalledWith(
     'Image unavailable',
     expect.any(Number),
@@ -160,29 +160,6 @@ it('does not classify an aborted icon fetch as a missing image', async () => {
   expect(encode).not.toHaveBeenCalled()
 })
 
-it('honors explicit board layout and closes every bitmap', async () => {
-  const { context } = canvasMock(),
-    close = vi.fn()
-  vi.stubGlobal(
-    'createImageBitmap',
-    vi.fn(async () => ({ width: 1024, height: 768, close }))
-  )
-  const result = await composeBoard(
-    ['Top', 'Side', 'Isolated'].map((label) => ({ label, output: output() })),
-    { signal: new AbortController().signal, assertCurrent() {} },
-    { columns: 2, cellWidth: 1024, cellHeight: 800 }
-  )
-  expect(result).toMatchObject({ width: 2048, height: 1600 })
-  expect(context.drawImage).toHaveBeenCalledTimes(3)
-  expect(context.drawImage.mock.calls[0]?.slice(1)).toEqual([0, 32, 1024, 768])
-  expect(context.fillText).toHaveBeenCalledWith(
-    '2 · Side',
-    expect.any(Number),
-    expect.any(Number),
-    1000
-  )
-  expect(close).toHaveBeenCalledTimes(3)
-})
 it('closes a decoded board bitmap when its operation becomes stale', async () => {
   canvasMock()
   const close = vi.fn(),
@@ -224,26 +201,6 @@ it('reuses an already encoded single WebP without another lossy encode', async (
   })
   expect(createElement).not.toHaveBeenCalled()
   expect(decode).not.toHaveBeenCalled()
-})
-
-it('honors explicit single-panel board sizing instead of silently ignoring layout', async () => {
-  const { canvas } = canvasMock(),
-    close = vi.fn()
-  vi.stubGlobal(
-    'createImageBitmap',
-    vi.fn(async () => ({ width: 10, height: 20, close }))
-  )
-  const result = await composeBoard(
-    [{ label: 'Single', output: output() }],
-    {
-      signal: new AbortController().signal,
-      assertCurrent() {},
-    },
-    { columns: 1, cellWidth: 100, cellHeight: 132 }
-  )
-  expect(result).toMatchObject({ width: 100, height: 132 })
-  expect(canvas).toMatchObject({ width: 100, height: 132 })
-  expect(close).toHaveBeenCalledOnce()
 })
 
 it('does not publish even a single original after cancellation', async () => {

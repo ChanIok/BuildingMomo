@@ -66,8 +66,7 @@ it('reads live camera metadata without capturing an image and renders viewport p
   expect(f.scene.render).toHaveBeenCalledWith(
     null,
     [{ label: '当前画布', kind: 'viewport' }],
-    expect.any(AbortSignal),
-    undefined
+    expect.any(AbortSignal)
   )
   expect(output.attachments).toHaveLength(1)
 })
@@ -188,9 +187,8 @@ it('browses categories, paginates catalog by parent category, and renders catalo
   })
   expect(f.scene.render).toHaveBeenCalledWith(
     null,
-    [{ label: '1', kind: 'atlas', gameIds: [1, 2], layout: undefined }],
-    expect.any(AbortSignal),
-    undefined
+    [{ label: '1', kind: 'atlas', gameIds: [1, 2] }],
+    expect.any(AbortSignal)
   )
 })
 
@@ -347,4 +345,38 @@ it('exposes load values on catalog/items and computes scheme & candidate load re
   const bad = await f.run('await api.load({ maxTotalLoad: 0 })')
   expect(bad.output.ok).toBe(false)
   expect(bad.output.error?.code).toBe('invalid_input')
+})
+
+it('filters catalog by visual tags (AND substring across tags and hiddenFaces) and query hits tags', async () => {
+  const f = await setup()
+  const { output } = await f.run(`
+    const marble = await api.catalog({ tags: ['木质', '大理石'] })
+    const curved = await api.catalog({ tags: '曲面' })
+    const none = await api.catalog({ tags: ['木质', '石材'] })
+    const byQuery = await api.catalog({ query: '素面' })
+    console.log(
+      marble.map((x) => [x.gameId, x.tags, x.hiddenFaces]),
+      curved.map((x) => [x.gameId, 'hiddenFaces' in x]),
+      none.length,
+      byQuery.map((x) => x.gameId)
+    )
+  `)
+  expect(output.ok).toBe(true)
+  expect(output.data).toMatchObject({
+    logs: [
+      [
+        [[1, ['木质', '框架', '曲面'], { bottom: ['木质', '平板', '素面', '大理石纹'] }]],
+        [
+          [1, true],
+          [2, false],
+        ],
+        0,
+        [1],
+      ],
+    ],
+  })
+
+  const emptyTags = await f.run('await api.catalog({ tags: [] })')
+  expect(emptyTags.output.ok).toBe(false)
+  expect(emptyTags.output.error?.code).toBe('invalid_input')
 })

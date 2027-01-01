@@ -45,6 +45,7 @@ const ENTRY_FILES = [
   'assets/furniture-v3/manifest.json',
   'assets/data/building-momo-furniture.json',
   'assets/data/home-buildable-area.json',
+  'assets/data/furniture-tags.json',
   'manifest.webmanifest',
   'registerSW.js',
   'index.html',

@@ -38,6 +38,7 @@ import {
   type CatalogCategory,
   type CatalogEntry,
   type EditorHost,
+  type FurnitureHiddenFace,
   type SchemeSummary,
   type SchemeValidationReport,
 } from '@/lib/ai/types'
@@ -264,6 +265,15 @@ export function useAiEditorHost(
       return Object.entries(game.furnitureData).map(([key, item]) => {
         const gameId = Number(key)
         const category = game.furnitureCategories[item.categoryId]
+        const tagRecord = game.getFurnitureTags(gameId)
+        const hiddenFaces =
+          tagRecord?.hiddenFaces && Object.keys(tagRecord.hiddenFaces).length
+            ? (Object.fromEntries(
+                Object.entries(tagRecord.hiddenFaces)
+                  .filter(([, list]) => Array.isArray(list) && list.length > 0)
+                  .map(([face, list]) => [face, [...list!]])
+              ) as Partial<Record<FurnitureHiddenFace, string[]>>)
+            : undefined
         return {
           gameId,
           nameZh: item.name_cn ?? null,
@@ -282,6 +292,8 @@ export function useAiEditorHost(
           combinationColorPresets: item.combinationColorPresets?.length
             ? item.combinationColorPresets.map((preset) => preset.id)
             : null,
+          ...(tagRecord?.tags?.length ? { tags: [...tagRecord.tags] } : {}),
+          ...(hiddenFaces && Object.keys(hiddenFaces).length ? { hiddenFaces } : {}),
         }
       })
     },
@@ -535,7 +547,7 @@ export function useAiEditorHost(
       if (disposed) return null
       return provider()?.getCamera?.() ?? null
     },
-    async render(id, panels, signal, layout) {
+    async render(id, panels, signal) {
       const hasViewportPanel = panels.some((panel) => panel.kind === 'viewport')
       const hasScenePanel = panels.some((panel) => panel.kind === 'scene')
       const needsCapture = hasScenePanel || hasViewportPanel
@@ -734,9 +746,13 @@ export function useAiEditorHost(
             },
           }
         } else if (panel.kind === 'atlas' && item.entries) {
-          output = await renderCatalogAtlasEntries(item.entries, panel.layout ?? {}, task)
+          output = await renderCatalogAtlasEntries(item.entries, panel.columns, task)
         } else if (panel.kind === 'atlas') {
-          output = await renderAnalysisAtlas(item.batch!.snapshot, panel.layout ?? {}, task)
+          output = await renderAnalysisAtlas(
+            item.batch!.snapshot,
+            panel.columns !== undefined ? { columns: panel.columns } : {},
+            task
+          )
         } else {
           const batch = item.batch!
           const snapshot = batch.snapshot
@@ -795,7 +811,7 @@ export function useAiEditorHost(
         }
         outputs.push({ label: panel.label, output })
       }
-      const board = await composeBoard(outputs, task, layout)
+      const board = await composeBoard(outputs, task)
       task.assertCurrent()
       return board
     },

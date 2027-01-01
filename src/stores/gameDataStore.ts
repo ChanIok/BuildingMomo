@@ -13,6 +13,7 @@ import { normalizeLoadNumber, repeatFurnitureLoad } from '@/lib/scheme/homeLoad'
 import type {
   FurnitureItem,
   FurnitureCategory,
+  FurnitureTagEntry,
   BuildingMomoFurniture,
   RawFurnitureCombinationColorPreset,
   FurnitureCombinationColorPreset,
@@ -23,6 +24,8 @@ import type {
 const FURNITURE_DATA_URL = import.meta.env.BASE_URL + 'assets/data/building-momo-furniture.json'
 // 可建造区域数据
 const BUILDABLE_AREA_URL = import.meta.env.BASE_URL + 'assets/data/home-buildable-area.json'
+// 家具视觉标签索引（AI 跨分类选材与隐藏面检索）
+const FURNITURE_TAGS_URL = import.meta.env.BASE_URL + 'assets/data/furniture-tags.json'
 // 家具模型数据库
 const FURNITURE_ROOT_URL = import.meta.env.BASE_URL + 'assets/furniture-v3/'
 // 本地图标路径
@@ -119,6 +122,10 @@ export const useGameDataStore = defineStore('gameData', () => {
   // ========== 状态 (Buildable Areas) ==========
   const buildableAreas = shallowRef<Record<string, number[][]> | null>(null)
   const isBuildableAreaLoaded = ref(false)
+
+  // ========== 状态 (Furniture Tags) ==========
+  const furnitureTags = shallowRef<Record<string, FurnitureTagEntry>>({})
+  const isFurnitureTagsLoaded = ref(false)
 
   // ========== 状态 (Furniture DB) ==========
   const furnitureDB = ref<Map<number, FurnitureModelConfig>>(new Map())
@@ -273,6 +280,22 @@ export const useGameDataStore = defineStore('gameData', () => {
     }
   }
 
+  // 家具视觉标签索引加载（静态数据文件，失败不阻塞主流程）
+  async function loadFurnitureTags() {
+    if (isFurnitureTagsLoaded.value) return
+
+    try {
+      const response = await fetch(FURNITURE_TAGS_URL)
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)
+      const data = (await response.json()) as { items?: Record<string, FurnitureTagEntry> }
+      furnitureTags.value = data.items && typeof data.items === 'object' ? data.items : {}
+      isFurnitureTagsLoaded.value = true
+      console.log('[GameDataStore] Furniture tags loaded:', Object.keys(furnitureTags.value).length)
+    } catch (error) {
+      console.warn('[GameDataStore] Failed to load furniture tags:', error)
+    }
+  }
+
   function syncFurnitureModels(configs: readonly FurnitureModelConfig[], force = false): void {
     if (isFurnitureDBLoaded.value && !force) return
 
@@ -305,7 +328,12 @@ export const useGameDataStore = defineStore('gameData', () => {
   // ========== 全局初始化 ==========
 
   async function initialize(): Promise<void> {
-    await Promise.all([updateFurnitureData(), loadBuildableAreaData(), loadFurnitureDB()])
+    await Promise.all([
+      updateFurnitureData(),
+      loadBuildableAreaData(),
+      loadFurnitureTags(),
+      loadFurnitureDB(),
+    ])
   }
 
   // ========== 公共方法 (Furniture) ==========
@@ -313,6 +341,10 @@ export const useGameDataStore = defineStore('gameData', () => {
   // 根据 ItemID 获取家具信息
   function getFurniture(itemId: number): FurnitureItem | null {
     return furnitureData.value[itemId.toString()] || null
+  }
+
+  function getFurnitureTags(itemId: number): FurnitureTagEntry | null {
+    return furnitureTags.value[itemId.toString()] ?? null
   }
 
   function getFurnitureSelectionCategoryId(itemId: number): SelectionCategoryId {
@@ -404,6 +436,8 @@ export const useGameDataStore = defineStore('gameData', () => {
     isFurnitureInitialized.value = false
     buildableAreas.value = null
     isBuildableAreaLoaded.value = false
+    furnitureTags.value = {}
+    isFurnitureTagsLoaded.value = false
     furnitureDB.value.clear()
     setFurnitureScaleFrames(new Map())
     furnitureDBRevision.value++
@@ -423,6 +457,10 @@ export const useGameDataStore = defineStore('gameData', () => {
     buildableAreas,
     isBuildableAreaLoaded,
 
+    // 状态 (Furniture Tags)
+    furnitureTags,
+    isFurnitureTagsLoaded,
+
     // 状态 (Furniture DB)
     furnitureDB,
     isFurnitureDBLoaded,
@@ -434,6 +472,8 @@ export const useGameDataStore = defineStore('gameData', () => {
     // 方法
     initialize,
     getFurniture,
+    getFurnitureTags,
+    loadFurnitureTags,
     getFurnitureSelectionCategoryId,
     getFurnitureScaleRange,
     getFurnitureSize,

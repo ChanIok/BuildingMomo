@@ -377,9 +377,7 @@ it('renders six panels in order into one full-resolution board with matching tit
       height: 240,
     }))
   )
-  const result = await actual.host.render(actual.scheme.id, panels, new AbortController().signal, {
-    columns: 3,
-  })
+  const result = await actual.host.render(actual.scheme.id, panels, new AbortController().signal)
   expect(render).toHaveBeenCalledTimes(6)
   expect(snapshot).toHaveBeenCalledTimes(2)
   expect(render.mock.calls[0]![0]).toBe(render.mock.calls[2]![0])
@@ -396,10 +394,10 @@ it('renders six panels in order into one full-resolution board with matching tit
     0, 90, 180, 0, 90, 180,
   ])
   expect(result).toMatchObject({
-    width: 960,
-    height: 544,
+    width: 640,
+    height: 816,
     details: {
-      layout: { columns: 3, cellWidth: 320, cellHeight: 272 },
+      layout: { mode: 'adaptive', columns: 2 },
       panels: panels.map((p, i) => ({
         panel: i + 1,
         label: p.label,
@@ -412,7 +410,7 @@ it('renders six panels in order into one full-resolution board with matching tit
     },
   })
   expect(env.context.drawImage).toHaveBeenCalledTimes(6)
-  expect(env.context.drawImage.mock.calls[5]?.slice(1)).toEqual([640, 304, 320, 240])
+  expect(env.context.drawImage.mock.calls[5]?.slice(1)).toEqual([320, 576, 320, 240])
   expect(env.context.fillText.mock.calls.map(([text]) => text)).toEqual(
     panels.map((p, i) => `${i + 1} · ${p.label}`)
   )
@@ -487,7 +485,7 @@ it('preflights a later inaccessible member set before capturing the first panel'
   expect(provider.render).not.toHaveBeenCalled()
 })
 
-it('composes scene and atlas panels with independent internal and external layouts', async () => {
+it('composes scene and atlas panels with atlas columns and adaptive board packing', async () => {
   const env = imageEnvironment(),
     provider = { render: vi.fn(async () => sceneImage()) }
   const { host, scheme } = setup({ getCaptureProvider: () => provider })
@@ -506,15 +504,15 @@ it('composes scene and atlas panels with independent internal and external layou
     scheme.id,
     [
       { label: 'Shape', kind: 'scene', members: ['a'] },
-      { label: 'Dictionary', kind: 'atlas', members: ['b'], layout: { columns: 1 } },
+      { label: 'Dictionary', kind: 'atlas', members: ['b'], columns: 1 },
     ],
-    new AbortController().signal,
-    { columns: 2 }
+    new AbortController().signal
   )
   expect(result).toMatchObject({
-    width: 640,
-    height: 272,
+    width: 279,
+    height: 542,
     details: {
+      layout: { mode: 'adaptive', columns: 1 },
       panels: [
         { panel: 1, label: 'Shape', rendered: 1 },
         { panel: 2, label: 'Dictionary', labels: [{ gameId: 1170000010, instanceCount: 1 }] },
@@ -523,7 +521,7 @@ it('composes scene and atlas panels with independent internal and external layou
   })
   expect(env.canvases).toMatchObject([
     { width: 240, height: 232 },
-    { width: 640, height: 272 },
+    { width: 279, height: 542 },
   ])
   expect(provider.render).toHaveBeenCalledOnce()
 })
@@ -657,7 +655,7 @@ it('exposes categories, world-space buildArea, full scheme validate, catalog atl
   // Render catalog atlas without a scheme or capture provider
   const atlas = await host.render(
     null,
-    [{ label: '山石', kind: 'atlas', gameIds: [100], layout: { columns: 1 } }],
+    [{ label: '山石', kind: 'atlas', gameIds: [100], columns: 1 }],
     new AbortController().signal
   )
   expect(atlas.details).toMatchObject({
@@ -1060,4 +1058,41 @@ it('uses offscreenRevision for scene panels so unrelated foreground viewport rev
   await expect(
     host.render(null, [{ kind: 'viewport', label: 'Live' }], new AbortController().signal)
   ).rejects.toMatchObject({ code: 'stale' })
+})
+
+it('loads furniture tags into gameDataStore and attaches them onto host.catalog() entries', async () => {
+  const game = useGameDataStore()
+  game.furnitureData = {
+    1170001384: {
+      name_cn: '石制雕饰展台',
+      name_en: 'Stone Pedestal',
+      icon: '',
+      size: [100, 100, 100],
+      scaleRange: [0.5, 2],
+      rotationAllowed: { x: true, y: true, z: true },
+      categoryId: 1,
+    },
+  }
+  const fetchMock = vi.fn(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      version: 1,
+      items: {
+        '1170001384': {
+          tags: ['石材', '平板'],
+          hiddenFaces: { bottom: ['平板', '素面', '大理石纹'] },
+        },
+      },
+    }),
+  }))
+  vi.stubGlobal('fetch', fetchMock)
+
+  await game.loadFurnitureTags()
+  expect(game.isFurnitureTagsLoaded).toBe(true)
+
+  const { host } = setup()
+  const [entry] = host.catalog()
+  expect(entry?.tags).toEqual(['石材', '平板'])
+  expect(entry?.hiddenFaces).toEqual({ bottom: ['平板', '素面', '大理石纹'] })
 })

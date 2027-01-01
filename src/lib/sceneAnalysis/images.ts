@@ -11,11 +11,6 @@ export interface AnalysisCamera {
   distance?: number
   target?: AnalysisVector3
 }
-export interface ImageLayout {
-  columns?: number
-  cellWidth?: number
-  cellHeight?: number
-}
 export interface AnalysisRenderItem {
   readonly itemId: string
   readonly gameId: number

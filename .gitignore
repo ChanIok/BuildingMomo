@@ -28,7 +28,8 @@ desktop/build/
 *.sw?
 
 # Downloaded assets
-public/assets/data/
+public/assets/data/*
+!public/assets/data/furniture-tags.json
 public/assets/furniture-*
 public/assets/terrain/
 # Auto-copied decoder files

@@ -4,7 +4,6 @@ import {
   createAnalysisCanvas,
   type AnalysisImageOutput,
   type AnalysisImageTask,
-  type ImageLayout,
 } from './images'
 
 const heading = 32
@@ -54,16 +53,15 @@ function adaptiveBoard(panels: Panel[]) {
   return best!
 }
 
-/** Automatic packing preserves proportions; explicit layouts retain their grid semantics. */
+/** Automatic packing preserves proportions; single panels pass through without a heading. */
 export async function composeBoard(
   panels: Panel[],
-  task: AnalysisImageTask,
-  layout: ImageLayout = {}
+  task: AnalysisImageTask
 ): Promise<AnalysisImageOutput> {
   assertImageTask(task)
   if (!panels.length) throw new Error('A board needs at least one panel')
   // Single panels keep their dimensions and metadata; PNG inputs receive one final WebP encode.
-  if (panels.length === 1 && !Object.keys(layout).length) {
+  if (panels.length === 1) {
     const { label, output } = panels[0]!
     let blob = output.blob
     if (blob.type !== 'image/webp') {
@@ -80,33 +78,9 @@ export async function composeBoard(
     }
     return { ...output, blob, details: { panels: [{ ...output.details, panel: 1, label }] } }
   }
-  let frames: Frame[], width: number, height: number, details: Record<string, unknown>
-  if (Object.keys(layout).length) {
-    const columns = layout.columns ?? Math.ceil(Math.sqrt(panels.length))
-    const cellWidth = layout.cellWidth ?? Math.max(...panels.map((p) => p.output.width))
-    const cellHeight =
-      layout.cellHeight ?? Math.max(...panels.map((p) => p.output.height)) + heading
-    if (
-      ![columns, cellWidth, cellHeight].every((v) => Number.isSafeInteger(v) && v > 0) ||
-      cellHeight <= heading
-    )
-      throw new Error('Invalid board layout; cellHeight must leave room for the 32px heading')
-    width = columns * cellWidth
-    height = Math.ceil(panels.length / columns) * cellHeight
-    frames = panels.map((_, i) => ({
-      x: (i % columns) * cellWidth,
-      y: Math.floor(i / columns) * cellHeight,
-      width: cellWidth,
-      height: cellHeight,
-    }))
-    details = { columns, cellWidth, cellHeight }
-  } else {
-    const packed = adaptiveBoard(panels)
-    frames = packed.frames
-    width = packed.width
-    height = packed.height
-    details = { mode: 'adaptive', columns: packed.columns }
-  }
+  const packed = adaptiveBoard(panels)
+  const { frames, width, height } = packed
+  const details = { mode: 'adaptive', columns: packed.columns }
   const { canvas, context } = createAnalysisCanvas(width, height)
   context.fillStyle = '#edf0f4'
   context.fillRect(0, 0, canvas.width, canvas.height)

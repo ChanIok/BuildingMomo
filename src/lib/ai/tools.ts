@@ -16,7 +16,7 @@ import {
   type ToolRecord,
 } from './types'
 import { readObject, readString, readVector } from '@/lib/sceneAnalysis/validation'
-import type { AnalysisCamera, ImageLayout } from '@/lib/sceneAnalysis/images'
+import type { AnalysisCamera } from '@/lib/sceneAnalysis/images'
 
 const defaultScenePanelSize = 768
 const maxScenePanelSize = 1024
@@ -42,20 +42,19 @@ api.structure(schemeId?) → {groups:[{...,originInstanceId}],collections}，现
 api.refresh(items) → 按原成员及顺序重读当前数据；成员缺失、隐藏或锁定时整次报错。
 api.camera() → 纯数据读取当前 3D 视口相机 {projection,position,forward,azimuth,elevation,fov?,viewMatrix,projectionMatrix}（无 3D 视口时返回 null）；不截图、不占图片预算。
 api.categories() → 背包家具分类树 [{id,name,parentId,itemCount}]（含子分类累计数量）。
-api.catalog({query?,categoryId?,gameIds?,offset?,limit?}) → 宿主端按关键词、分类（自动包含子分类）或精确 gameId 筛选；至少传三者之一，单次上限 100 条（超限时显式传 offset/limit 分页）。返回 {gameId,name,categoryId,sizeCm,scaleRange,rotationAllowed,colors,load,localLoad,combination,combinationColorPresets?}；sizeCm 为 [长,宽,高]（cm），scaleRange 约束视觉 x/y/z 各轴，colors 为 {区域号:可选色盘编号数组} 或 null，组合预制（combination:true）的 load/localLoad 为其独立展开后的参考总值（实际增量取决于场景已有同种家具）。
+api.catalog({query?,tags?,categoryId?,gameIds?,offset?,limit?}) → 宿主端筛选目录，至少传 query/tags/categoryId/gameIds 之一，单次上限 100 条（超限时显式传 offset/limit 分页）。query（字符串或数组）为 OR 子串匹配（名称、分类及标签）；tags（字符串或数组）为 AND 子串匹配，同时覆盖可见标签与隐藏面。返回 {gameId,name,categoryId,sizeCm,scaleRange,rotationAllowed,colors,load,localLoad,combination,combinationColorPresets?,tags?,hiddenFaces?}；sizeCm 为 [长,宽,高]（cm），scaleRange 约束视觉 x/y/z 各轴，colors 为 {区域号:可选色盘编号数组} 或 null，组合预制（combination:true）的 load/localLoad 为其独立展开后的参考总值（实际增量取决于场景已有同种家具）；hiddenFaces 稀疏记录缩略图不可见且存在显著差异的规整面，键名 bottom/top/+X/-X/+Y/-Y 对应默认朝向下的世界方向（可直接配合 api.render 视角观察）。常用标签：形态（平板/块体/细长条/框架/镂空/曲面/拱形/圆柱/方柱/球体/阶梯/垂挂/长方形/方形/圆形/椭圆形/圆盘/环形/圆角/弧形/尖顶/层叠/自然不规则）、材质（木质/石材/砖砌/瓦片/金属/玻璃/水晶/布艺/皮革/绒面/陶瓷/藤编/绳编/植物/草皮/水体）、质感与纹样（发光/反光/半透明/素面/粗糙/木纹/石纹/拼板/雕花/浮雕/彩绘/边框/镶边/线脚/格栅/软包/褶皱/流苏/波浪边/条纹/格纹/菱形纹/几何纹/放射纹/同心圆/星空纹/星纹/花簇），也可用其他简短中文词子串检索。
 api.buildArea() → 世界空间可建造区域 {loaded,coordinateSystem,zRange,maxGroupSize,bounds,polygons}。
 api.validate(schemeIdOrOptions?,options?) → 实时校验越界、缩放、染色、重复家具，以及可选的旋转轴限制（checkRotation）与单组 50 件上限（checkGroupSize）。可传 schemeId、{schemeId?,checkRotation?,checkGroupSize?} 或 (schemeId,{checkRotation?,checkGroupSize?})；后两项默认随编辑器限制开关，也可显式覆盖。
 api.load(target?,options?) → 默认统计完整方案（含隐藏、锁定）；可传 schemeId、候选 [{gameId,position?,count?}] 或选项对象 {schemeId?,items?,mode?,maxTotalLoad?,topCells?,topSpecies?}。返回 totalLoad、totalOverLimit、local.hotCells 和 topSpecies。家园未指定上限时总量超限未知（null）；大世界固定 10 万，无局部负载。
 
 ## 渲染（唯一出图入口）
-api.render(panels,layout?) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图。panels 为非空数组，支持渲染前台或任意后台方案（可跨方案拼图）：
+api.render(panels) → {imageId,width,height,details:{panels,...}}，生成并附上一张合图（单面板保持原尺寸，多面板自动紧凑排版不裁切）。panels 为非空数组，支持渲染前台或任意后台方案（可跨方案拼图）：
 - scene（默认）：{items?,schemeId?,label?,focus?,camera?,todMinute?,width?,height?,color?,labels?}。items 或 schemeId 至少传其一。传 items 仅渲染指定家具，否则渲染方案全部可见家具；focus 必须是渲染对象的子集，仅控制取景，不隐藏其他家具；labels=true 标出 InstanceID；默认 ${defaultScenePanelSize}px、长边上限 ${maxScenePanelSize}px。camera={azimuth?,elevation?,fov?,distance?,target?}：azimuth 0=相机在 +X 朝内看、90=在 +Y 朝内看，elevation>0 为俯视，默认 45°/25°/45° 自动取景。实景默认跟随编辑器显示设置；todMinute 可指定家园时间（0..1440 分钟），不影响视口。回执 environment 包含实际光照模式、时间、阴影及家具灯光档位。
-- atlas：{items|gameIds,label?,kind:'atlas',layout?}。items（场景家具）与 gameIds（目录候选，无需先摆放或打开方案）二选一；不接受 width/height/labels/camera；默认 4 列、240×232 单元格。
+- atlas：{items|gameIds,label?,kind:'atlas',columns?}。items（场景家具）与 gameIds（目录候选，无需先摆放或打开方案）二选一；不接受 width/height/labels/camera；默认 4 列。
 - viewport：{label?,kind:'viewport'}。捕获用户当前带地形/天空/阴影的 3D 实景画布，仅接受 label 与 kind；可与 scene/atlas 面板拼在同一张合图。
-layout={columns?,cellWidth?,cellHeight?}（面板内仅用于 atlas；外层省略时自动紧凑排版不裁切，显式指定时外层 cellHeight 须大于 32）。
 
 ## 编辑与回查
-每次写入都是一笔可撤销的正式事务，直接生效；任何写入都会使旧家具引用过期（stale），同一脚本连续写入须先 api.refresh(items) 或改用 place/duplicate 返回的新数组。脚本后续失败不会回滚已完成写入，结果不明时先用 api.history() 回查。写入允许任意家具自由 XYZ 旋转、不拦截地图边界，缩放硬上下限随编辑器限制开关生效；建完用 api.validate() 自检。
+每次写入都是一笔可撤销的正式事务，直接生效；任何写入都会使旧家具引用过期（stale），同一脚本连续写入须先 api.refresh(items) 或改用 place/duplicate 返回的新数组。脚本后续失败不会回滚已完成写入，结果不明时先用 api.history() 回查。写入不拦截旋转轴与地图边界，缩放硬上下限随编辑器限制开关生效；搭建默认遵守 rotationAllowed / scaleRange 并用 api.validate() 自检。
 api.edit(items) → 写回修改后的 position/rotation/scale/colors/gameId/groupId；可直接修改读取到的家具对象或传 {ref, ...要改的字段}，省略的字段保持原状。
 api.place(items,schemeId?) → [{gameId,position,rotation?,scale?,groupId?,colors?,colorPresetId?}]，新增家具并返回新家具数组。目录组合预设（combination:true）会自动展开为同组子家具：摆放时仅接受默认旋转/缩放与整组配色 colorPresetId（不可传 colors，省略时自动套用预设 0），如需旋转/缩放或单件改色请在展开后对返回的子家具操作。
 api.remove(items) → 删除给定家具数组。
@@ -78,7 +77,7 @@ api.math.inViewport(items,camera,{margin?}?) → {item,screen:{x,y},distance}[]�
 
 ## 常用工作流与示例
 - 定位修改：目标已被选中、在命名组中或按名称/方位描述时，单轮读 selection()/structure()/items() 筛候选并按需带 labels:true 渲染；仅在用户指着眼前画布时用 api.camera()+inViewport() 筛前景再出图；目标唯一明确时可直接改后验收。
-- 选材与试色：先 categories → catalog → atlas(gameIds) 看缩略图初筛；需确认 3D 形态、朝向或具体染色效果时，在空旷处临时 place（试色可按单个区域排开不同色盘）→ render 看图 → remove 清理。
+- 选材与试色：自由搭建时不要局限于家具原始名称和分类，按三维造型与材质构件跨分类选材：先 catalog({tags}) 初筛（留意 hiddenFaces）→ api.render([{kind:'atlas',gameIds}]) 看缩略图；需试摆、试色或搭组合原型时，用 createScheme(name,{activate:false}) 建后台试验方案操作并保留定稿作素材库，后续可通过 schemes()/items(schemeId) 回读复用。
 批量合图：
 const panels=vars.batches.flatMap(batch=>batch.views.map(view=>({items:batch.items,label:batch.name+" · "+view.name,camera:view.camera})));
 await api.render(panels);
@@ -93,18 +92,6 @@ export const workbenchTools = {
     inputSchema: executeInput,
   },
 } satisfies ToolSet
-
-function readLayout(value: unknown, board = false): ImageLayout | undefined {
-  if (value === undefined) return undefined
-  const layout = readObject(value, ['columns', 'cellWidth', 'cellHeight'])
-  for (const [key, n] of Object.entries(layout))
-    if (!Number.isSafeInteger(n) || (n as number) <= (board && key === 'cellHeight' ? 32 : 0))
-      throw new AiError(
-        'invalid_input',
-        `${board ? 'board' : 'atlas'} layout.${key} must be an integer greater than ${board && key === 'cellHeight' ? 32 : 0}`
-      )
-  return layout as ImageLayout
-}
 
 export function describeVariables(records: ConversationRecords) {
   return Object.fromEntries(
@@ -649,12 +636,13 @@ export function createWorkbenchTools(
           return serializeData(refs.map((r) => refreshed.get(`${r.schemeId}:${r.internalId}`)!))
         }
         if (method === 'render') {
+          if (args.length > 1)
+            throw new AiError('invalid_input', 'render only accepts a panels array')
           if (!Array.isArray(args[0]) || !args[0].length)
             throw new AiError(
               'invalid_input',
               'render expects a nonempty panels array, e.g. [{items:vars.selected,label:"Selection"}]'
             )
-          const layout = readLayout(args[1], true)
           const referencedSchemes = new Set<string>()
           let knownGameIds: Set<number> | null = null
           const sceneOnlyKeys = [
@@ -675,7 +663,7 @@ export function createWorkbenchTools(
                 'gameIds',
                 'label',
                 'kind',
-                'layout',
+                'columns',
                 ...sceneOnlyKeys,
               ])
               const label =
@@ -695,25 +683,24 @@ export function createWorkbenchTools(
                     : ('scene' as const)
               if (
                 kind === 'viewport' &&
-                ['items', 'gameIds', 'layout', ...sceneOnlyKeys].some((key) => p[key] !== undefined)
+                ['items', 'gameIds', 'columns', ...sceneOnlyKeys].some(
+                  (key) => p[key] !== undefined
+                )
               )
                 throw new AiError('invalid_input', 'viewport only accepts label and kind')
               if (kind === 'viewport') return { label, kind }
               if (kind === 'atlas' && sceneOnlyKeys.some((key) => p[key] !== undefined))
                 throw new AiError(
                   'invalid_input',
-                  'atlas only accepts items/gameIds, label, kind and layout'
+                  'atlas only accepts items/gameIds, label, kind and columns'
                 )
               if (kind === 'scene' && p.gameIds !== undefined)
                 throw new AiError(
                   'invalid_input',
                   'scene panels require items or schemeId, not gameIds'
                 )
-              if (kind === 'scene' && p.layout !== undefined)
-                throw new AiError(
-                  'invalid_input',
-                  'scene does not accept panel.layout; pass the board layout as the second argument'
-                )
+              if (kind === 'scene' && p.columns !== undefined)
+                throw new AiError('invalid_input', 'columns is only supported on atlas panels')
               const todMinute = p.todMinute
               if (
                 todMinute !== undefined &&
@@ -723,7 +710,12 @@ export function createWorkbenchTools(
                   todMinute > 1440)
               )
                 throw new AiError('invalid_input', 'todMinute must be a finite number in 0..1440')
-              const atlasLayout = readLayout(p.layout)
+              if (
+                p.columns !== undefined &&
+                (!Number.isSafeInteger(p.columns) || (p.columns as number) <= 0)
+              )
+                throw new AiError('invalid_input', 'atlas columns must be a positive integer')
+              const columns = p.columns as number | undefined
               if (kind === 'atlas' && p.gameIds !== undefined) {
                 if (p.items !== undefined)
                   throw new AiError(
@@ -751,7 +743,7 @@ export function createWorkbenchTools(
                   label,
                   kind,
                   gameIds: uniqueGameIds,
-                  layout: atlasLayout,
+                  ...(columns !== undefined ? { columns } : {}),
                 }
               }
 
@@ -842,7 +834,7 @@ export function createWorkbenchTools(
                 color: p.color as string | undefined,
                 labels: p.labels as boolean | undefined,
                 todMinute,
-                layout: atlasLayout,
+                ...(columns !== undefined ? { columns } : {}),
               }
             } catch (error) {
               throw new AiError(
@@ -852,7 +844,7 @@ export function createWorkbenchTools(
             }
           })
           const singleSchemeId = referencedSchemes.size === 1 ? [...referencedSchemes][0]! : null
-          const image = await host.render(singleSchemeId, panels, controller.signal, layout)
+          const image = await host.render(singleSchemeId, panels, controller.signal)
           assertNotAborted(controller.signal)
           const imageId = `asset:${records.conversation.id}:${crypto.randomUUID()}`
           attachments.push({
@@ -868,7 +860,7 @@ export function createWorkbenchTools(
           const filter =
             args[0] === undefined
               ? {}
-              : readObject(args[0], ['query', 'categoryId', 'gameIds', 'offset', 'limit'])
+              : readObject(args[0], ['query', 'tags', 'categoryId', 'gameIds', 'offset', 'limit'])
           const queries =
             filter.query === undefined
               ? []
@@ -877,6 +869,18 @@ export function createWorkbenchTools(
                     readString(query, 'catalog query').toLocaleLowerCase()
                   )
                 : [readString(filter.query, 'catalog query').toLocaleLowerCase()]
+          const requiredTags =
+            filter.tags === undefined
+              ? []
+              : Array.isArray(filter.tags)
+                ? (() => {
+                    if (!filter.tags.length)
+                      throw new AiError('invalid_input', 'catalog tags must be nonempty')
+                    return filter.tags.map((tag) =>
+                      readString(tag, 'catalog tag').toLocaleLowerCase()
+                    )
+                  })()
+                : [readString(filter.tags, 'catalog tag').toLocaleLowerCase()]
           let categoryIds: Set<number> | null = null
           if (filter.categoryId !== undefined) {
             if (
@@ -934,17 +938,32 @@ export function createWorkbenchTools(
               'invalid_input',
               `catalog offset must be >= 0 and limit must be an integer in 1..${maxPageSize}`
             )
-          if (!queries.length && !categoryIds && !gameIds)
+          if (!queries.length && !requiredTags.length && !categoryIds && !gameIds)
             throw new AiError(
               'invalid_input',
-              'catalog requires query, categoryId or gameIds; call api.categories() to browse categories'
+              'catalog requires query, tags, categoryId or gameIds; call api.categories() to browse categories'
             )
           const matches = host.catalog().filter((entry) => {
             if (gameIds && !gameIds.has(entry.gameId)) return false
             if (categoryIds && (entry.categoryId === null || !categoryIds.has(entry.categoryId)))
               return false
+            const allTags = [
+              ...(entry.tags ?? []),
+              ...Object.values(entry.hiddenFaces ?? {}).flat(),
+            ].map((value) => value.toLocaleLowerCase())
+            if (
+              requiredTags.length &&
+              !requiredTags.every((wanted) => allTags.some((tag) => tag.includes(wanted)))
+            )
+              return false
             if (!queries.length) return true
-            const haystack = [entry.nameZh, entry.nameEn, entry.categoryZh, entry.categoryEn]
+            const haystack = [
+              entry.nameZh,
+              entry.nameEn,
+              entry.categoryZh,
+              entry.categoryEn,
+              ...allTags,
+            ]
               .filter((value): value is string => Boolean(value))
               .map((value) => value.toLocaleLowerCase())
             return queries.some((query) => haystack.some((value) => value.includes(query)))
@@ -969,6 +988,10 @@ export function createWorkbenchTools(
               combination: entry.combination,
               ...(entry.combinationColorPresets
                 ? { combinationColorPresets: entry.combinationColorPresets }
+                : {}),
+              ...(entry.tags?.length ? { tags: entry.tags } : {}),
+              ...(entry.hiddenFaces && Object.keys(entry.hiddenFaces).length
+                ? { hiddenFaces: entry.hiddenFaces }
                 : {}),
             }))
           )

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Furniture Tag Studio (WebGPU, Dev Only)</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #20232a;
+        color: #e5e7eb;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #status {
+        padding: 12px 16px;
+        font-size: 13px;
+      }
+      #host-gl {
+        display: none;
+      }
+      #viewport-gpu {
+        display: block;
+        width: 384px;
+        height: 384px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="status">Initializing WebGPU Furniture Tag Studio...</div>
+    <canvas id="host-gl" width="16" height="16"></canvas>
+    <canvas id="viewport-gpu" width="384" height="384"></canvas>
+    <script type="module" src="./studio.mjs"></script>
+  </body>
+</html>
