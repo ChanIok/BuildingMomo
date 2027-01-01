@@ -1551,8 +1551,10 @@ export const enLocale = {
     absolute: 'Absolute',
     relative: 'Relative',
     workingCoord: '(Working Coord)',
+    workingPositionTip: 'Position uses the working coordinate system, rotated by {angle}.',
     workingCoordTip: 'Showing rotation in working coordinate system<br />Coord rotation: {angle}',
     localCoord: '(Local Space)',
+    localPositionTip: "Move along the object's local axes, as shown by the gizmo.",
     localCoordTip:
       "Showing rotation in object's local coordinate system, relative to object's current orientation",
     range: 'Range',

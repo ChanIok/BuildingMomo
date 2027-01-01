@@ -508,7 +508,7 @@ export function useClipboard() {
     const items = applyRelativeSelectionTransform(
       clipboardData.items,
       {
-        positionDelta: uiStore.workingDeltaToData(config.positionDelta),
+        positionDelta: uiStore.workingDeltaToData(config.positionDelta, workingRotation),
         rotationDelta: { ...config.rotationDelta },
         scaleFactors: { ...config.scaleMultiplier },
       },

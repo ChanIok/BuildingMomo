@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useEditorStore } from '@/stores/editorStore'
+import { useUIStore } from '@/stores/uiStore'
 import { useCloudSchemeStore } from '@/stores/cloudSchemeStore'
 import { useTabStore } from '@/stores/tabStore'
 import { useClipboard } from '@/composables/editor/useClipboard'
@@ -643,6 +644,32 @@ it('copies virtual unclassified groups without requiring pre-existing group meta
   expect(
     scheme.collectionTree.value.groups.find((group) => group.groupId === 12)!.collectionId
   ).toBeNull()
+})
+
+it('步进复制按每轮开始时副本的局部轴平移，不受当前选区影响', () => {
+  const { store, scheme, clipboard } = setup()
+  const ui = useUIStore()
+  ui.gizmoSpace = 'local'
+  ui.setWorkingCoordinateSystem(true, { x: 0, y: 0, z: -90 })
+  scheme.selectedItemIds.value = new Set(['loose'])
+  clipboard.copy()
+  scheme.selectedItemIds.value = new Set(['roof', 'wall'])
+  const { newIds } = clipboard.advancedPaste({
+    mode: 'stepRepeat',
+    stepRepeat: {
+      repeatCount: 2,
+      positionDelta: { x: 10, y: 0, z: 0 },
+      rotationDelta: { x: 0, y: 0, z: 90 },
+      scaleMultiplier: { x: 1, y: 1, z: 1 },
+    },
+  })
+  const first = store.itemsMap.get(newIds[0]!)!
+  const second = store.itemsMap.get(newIds[1]!)!
+  expect(first.x).toBeCloseTo(10)
+  expect(first.y).toBeCloseTo(0)
+  // 第二轮绕固定原点旋转至 (0, 10)，再沿上一轮的局部 X 轴平移 10。
+  expect(second.x).toBeCloseTo(0)
+  expect(second.y).toBeCloseTo(20)
 })
 
 it('step copies independent full subtrees with transformed furniture in a single transaction', () => {

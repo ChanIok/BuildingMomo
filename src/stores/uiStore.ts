@@ -9,15 +9,10 @@ import type {
 import {
   convertPositionWorkingToGlobal,
   convertPositionGlobalToWorking,
+  type Position,
+  type Rotation,
 } from '@/lib/transform/coordinateTransform'
 import { matrixTransform } from '@/lib/transform/matrixTransform'
-
-// 位置类型定义
-interface Position {
-  x: number
-  y: number
-  z: number
-}
 
 export interface ActiveSlidePathPoint {
   itemId: string
@@ -283,27 +278,21 @@ export const useUIStore = defineStore('ui', () => {
     return matrixTransform.worldPositionToData(worldPos)
   }
 
-  /**
-   * 位置增量转换：工作坐标系增量 -> 数据空间增量
-   *
-   * 用于将 UI 输入的相对位移转换为数据空间的位移
-   * 注意：增量转换不需要考虑原点，只需要旋转
-   *
-   * @param workingDelta 工作坐标系下的位移增量
-   * @returns 数据空间下的位移增量
-   */
-  function workingDeltaToData(workingDelta: Position): Position {
-    if (!workingCoordinateSystem.value.enabled) {
-      return workingDelta
-    }
-    // 增量转换：先将 UI 输入（数据空间语义）转为世界空间语义
-    const worldSemanticDelta = matrixTransform.dataPositionToWorld(workingDelta)
-    // 应用工作坐标系旋转
+  function getWorkingRotation(): Rotation | null {
+    const { enabled, rotation } = workingCoordinateSystem.value
+    return enabled ? rotation : null
+  }
+
+  /** 省略旋转时按工作坐标系转换范围、对齐等增量；显式 null 表示全局坐标系。 */
+  function workingDeltaToData(
+    delta: Position,
+    rotation: Rotation | null = getWorkingRotation()
+  ): Position {
+    if (!rotation) return delta
     const worldDelta = convertPositionWorkingToGlobal(
-      worldSemanticDelta,
-      workingCoordinateSystem.value.rotation
+      matrixTransform.dataPositionToWorld(delta),
+      rotation
     )
-    // 转回数据空间
     return matrixTransform.worldPositionToData(worldDelta)
   }
 
@@ -424,37 +413,13 @@ export const useUIStore = defineStore('ui', () => {
   function getEffectiveCoordinateRotation(
     selectedIds: Set<string>,
     itemsMap: Map<string, any>
-  ): { x: number; y: number; z: number } | null {
-    // 1. Local 模式
-    if (gizmoSpace.value === 'local') {
-      // 单选：使用物品自身旋转
-      if (selectedIds.size === 1) {
-        const itemId = Array.from(selectedIds)[0]
-        const item = itemId ? itemsMap.get(itemId) : null
-        if (item) {
-          return matrixTransform.dataRotationToVisual({
-            x: item.rotation.x,
-            y: item.rotation.y,
-            z: item.rotation.z,
-          })
-        }
-      }
-
-      // 多选：回退到 Working（如启用）
-      if (workingCoordinateSystem.value.enabled) {
-        return workingCoordinateSystem.value.rotation
-      }
-
-      // 否则回退到 World
-      return null
+  ): Rotation | null {
+    if (gizmoSpace.value === 'local' && selectedIds.size === 1) {
+      const [itemId] = selectedIds
+      const item = itemId ? itemsMap.get(itemId) : null
+      if (item) return matrixTransform.dataRotationToVisual(item.rotation)
     }
-
-    // 2. World 模式
-    if (workingCoordinateSystem.value.enabled) {
-      return workingCoordinateSystem.value.rotation
-    }
-
-    return null
+    return getWorkingRotation()
   }
 
   return {

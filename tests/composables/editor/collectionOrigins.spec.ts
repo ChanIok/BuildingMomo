@@ -2,7 +2,8 @@ import { useEditorRemoval } from '@/composables/editor/useEditorRemoval'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { buildDisplayWorldMatrixFromItem } from '@/lib/transform/scaleRenderCompensation'
 import { useGameDataStore } from '@/stores/gameDataStore'
-import { Matrix4, Object3D } from 'three'
+import { Matrix4, Object3D, Vector3 } from 'three'
+import { matrixTransform } from '@/lib/transform/matrixTransform'
 import { useThreeTransformGizmo } from '@/composables/viewport/gizmo/useThreeTransformGizmo'
 import { createPinia, setActivePinia } from 'pinia'
 import { effectScope, nextTick, ref, shallowRef, type EffectScope } from 'vue'
@@ -241,6 +242,60 @@ it('remaps copied origins, preserves them in snapshots, and restores references 
   expect(
     restored.items.value.find((item) => item.internalId === original.originItemId)!.instanceId
   ).toBe(1000)
+})
+
+it.each([
+  ['x', false],
+  ['x', true],
+  ['y', true],
+  ['z', true],
+] as const)('单选相对位移 %s 跟随 Gizmo，工作坐标系启用：%s', (axis, working) => {
+  const { store, scheme, manipulation, history } = setup()
+  const ui = useUIStore()
+  ui.gizmoSpace = 'local'
+  ui.setWorkingCoordinateSystem(working, { x: 0, y: 0, z: 90 })
+  useEditorSelection().updateSelection(['c'], false)
+  manipulation.setSelectedRotation({ x: 25, y: 35, z: -63.54 })
+  const pivot = new Object3D()
+  scope.run(() => useThreeTransformGizmo(shallowRef(pivot), vi.fn(), ref(false)))
+  const before = store.itemsMap.get('c')!
+  const count = scheme.history.value!.transactionUndoStack.length
+  const delta = { x: 0, y: 0, z: 0, [axis]: 200 }
+  const expected = new Vector3()
+    .copy(matrixTransform.dataPositionToWorld(delta))
+    .applyQuaternion(pivot.quaternion)
+
+  manipulation.translateSelectedItemsRelative(delta)
+  const actual = new Vector3()
+    .copy(matrixTransform.dataPositionToWorld(store.itemsMap.get('c')!))
+    .sub(matrixTransform.dataPositionToWorld(before))
+  expect(actual.distanceTo(expected)).toBeCloseTo(0)
+  expect(scheme.history.value!.transactionUndoStack).toHaveLength(count + 1)
+  history.undo()
+  expect(store.itemsMap.get('c')).toEqual(before)
+})
+
+it('局部模式下绝对位置保持外部参考系，多选平移回退到工作轴或全局轴', () => {
+  const { store, manipulation, transform, select } = setup()
+  const ui = useUIStore()
+  ui.setWorkingCoordinateSystem(true, { x: 0, y: 0, z: 90 })
+  useEditorSelection().updateSelection(['c'], false)
+  const center = transform.selectionInfo.value!.center
+  ui.gizmoSpace = 'local'
+  expect(transform.selectionInfo.value!.center).toEqual(center)
+  manipulation.setSelectedPosition(ui.workingToData({ ...center, x: 20 }))
+  expect(store.itemsMap.get('c')!.y).toBeCloseTo(20)
+  expect(transform.selectionInfo.value!.center.x).toBeCloseTo(20)
+
+  select('house')
+  const delta = { x: 10, y: 0, z: 0 }
+  manipulation.translateSelectedItemsRelative(delta)
+  expect(store.itemsMap.get('a')!.y).toBeCloseTo(10)
+  expect(store.itemsMap.get('c')!.y).toBeCloseTo(30)
+  ui.setWorkingCoordinateSystem(false, { x: 0, y: 0, z: 90 })
+  manipulation.translateSelectedItemsRelative(delta)
+  expect(store.itemsMap.get('a')!.x).toBeCloseTo(20)
+  expect(store.itemsMap.get('c')!.x).toBeCloseTo(80)
 })
 
 it('单选局部轴优先，成组相对缩放回退工作轴，绝对值显示家具自身尺寸', () => {

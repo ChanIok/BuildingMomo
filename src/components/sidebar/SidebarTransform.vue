@@ -20,6 +20,7 @@ const settingsStore = useSettingsStore()
 const { t } = useI18n()
 const {
   translateSelectedItems,
+  translateSelectedItemsRelative,
   setSelectedPosition,
   scaleSelectedItemsRelative,
   setSelectedScale,
@@ -123,21 +124,8 @@ function updatePosition(axis: 'x' | 'y' | 'z', value: number) {
   if (!editorStore.activeScheme) return
 
   if (isPositionRelative.value) {
-    // 相对模式：值为增量
-    const delta = value
-    if (delta === 0) return
-
-    // 构造工作坐标系下的增量向量
-    const workingDelta = { x: 0, y: 0, z: 0 }
-    workingDelta[axis] = delta
-
-    // 使用 uiStore 统一转换：工作坐标系增量 -> 数据空间增量
-    const dataDelta = uiStore.workingDeltaToData(workingDelta)
-
-    // 通过明确的平移入口提交数据空间增量。
-    translateSelectedItems(dataDelta)
-
-    // 重置输入为0
+    if (value === 0) return
+    translateSelectedItemsRelative({ x: 0, y: 0, z: 0, [axis]: value })
     positionState.value[axis] = 0
   } else {
     // 绝对模式
@@ -216,8 +204,11 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
             <label class="text-xs font-semibold text-sidebar-foreground">{{
               t('transform.position')
             }}</label>
-            <!-- Local 模式提示 (单选时显示) -->
-            <TooltipProvider v-if="uiStore.gizmoSpace === 'local' && selectionInfo?.count === 1">
+            <TooltipProvider
+              v-if="
+                isPositionRelative && uiStore.gizmoSpace === 'local' && selectionInfo.count === 1
+              "
+            >
               <Tooltip :delay-duration="300">
                 <TooltipTrigger as-child>
                   <span class="cursor-help text-[10px] text-primary">{{
@@ -225,7 +216,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
                   }}</span>
                 </TooltipTrigger>
                 <TooltipContent class="text-xs" variant="light">
-                  {{ t('transform.localCoordTip') }}
+                  {{ t('transform.localPositionTip') }}
                 </TooltipContent>
               </Tooltip>
             </TooltipProvider>
@@ -238,13 +229,7 @@ function updateBounds(axis: 'x' | 'y' | 'z', type: 'min' | 'max', value: number)
                   }}</span>
                 </TooltipTrigger>
                 <TooltipContent class="text-xs" variant="light">
-                  <div
-                    v-html="
-                      t('transform.workingCoordTip', {
-                        angle: formatWorkingRotation(),
-                      })
-                    "
-                  ></div>
+                  {{ t('transform.workingPositionTip', { angle: formatWorkingRotation() }) }}
                 </TooltipContent>
               </Tooltip>
             </TooltipProvider>

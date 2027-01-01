@@ -20,6 +20,7 @@ import { rotateItemsInWorkingCoordinate } from '@/lib/transform/rotationTransfor
 import {
   convertRotationGlobalToWorking,
   convertRotationWorkingToGlobal,
+  type Position,
 } from '@/lib/transform/coordinateTransform'
 
 export function useEditorManipulation() {
@@ -119,7 +120,7 @@ export function useEditorManipulation() {
   /**
    * 按数据空间增量平移当前选择。
    */
-  function translateSelectedItems(delta: { x: number; y: number; z: number }) {
+  function translateSelectedItems(delta: Position) {
     if (!activeScheme.value || (delta.x === 0 && delta.y === 0 && delta.z === 0)) return
 
     recordTransaction('transform.translate', () => {
@@ -128,6 +129,15 @@ export function useEditorManipulation() {
       // 第二步：通过共享平移纯函数生成结果并统一写回。
       replaceSelectedItems(selectedIds, translateItems(store.selectedItems, delta))
     })
+  }
+
+  /** 沿当前选区的 Gizmo 轴平移，位移方向不受 Pivot 位置影响。 */
+  function translateSelectedItemsRelative(delta: Position) {
+    const selectedIds = activeScheme.value?.selectedItemIds.value
+    if (!selectedIds?.size) return
+
+    const rotation = uiStore.getEffectiveCoordinateRotation(selectedIds, store.itemsMap)
+    translateSelectedItems(uiStore.workingDeltaToData(delta, rotation))
   }
 
   /**
@@ -704,6 +714,7 @@ export function useEditorManipulation() {
     getSelectedItemsCenter,
     getRotationCenter,
     translateSelectedItems,
+    translateSelectedItemsRelative,
     setSelectedPosition,
     rotateSelectedItemsRelative,
     setSelectedRotation,
